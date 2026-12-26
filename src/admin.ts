@@ -1,5 +1,18 @@
 import type { Block, BlockResponse, FormField } from "@emdash-cms/blocks/server";
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
+import {
+  addProposal,
+  decideProposal,
+  isPendingProposal,
+  MAX_PENDING_PROPOSALS,
+  MAX_PROPOSAL_DECISIONS,
+  readProposalLedger,
+  type DecisionResult,
+  type PendingProposal,
+  type ProposalDecision,
+  type ProposalLedger,
+  type ProposalVerdict,
+} from "../shared/proposals.js";
 
 /** EmDash Editor role (40) and Administrator role (50). */
 const EDITOR = 40;
@@ -56,14 +69,13 @@ export interface ActiveTurn {
   lastUpdate: string;
 }
 
-export interface PendingProposal {
-  proposalId: string;
-  model: string;
-  collection?: string;
-  entryId?: string;
-  summary: string;
-  targetTool: string;
-  createdAt: string;
+/** What the Approval Queue tab can show from the stored proposal record. */
+export interface ProposalQueue {
+  available: boolean;
+  pending: PendingProposal[];
+  decisions: ProposalDecision[];
+  /** Stored entries this version cannot read. They are kept, not removed. */
+  unreadable: number;
 }
 
 interface Action {
@@ -924,11 +936,128 @@ async function executeModelTurn(
   };
 }
 
-async function loadProposals(ctx: PluginContext): Promise<PendingProposal[]> {
-  if (!ctx.kv) return [];
-  const raw = await ctx.kv.get("pending_proposals");
-  if (!Array.isArray(raw)) return [];
-  return raw as PendingProposal[];
+const PROPOSALS_KEY = "pending_proposals";
+/** Block Kit caps a response at 2,000 nodes, so long queues are shown in part. */
+const VISIBLE_PROPOSALS = 20;
+/** Position of the Approval Queue panel in `workspacePage`. */
+const APPROVAL_TAB = 2;
+
+function proposalQueue(ledger: ProposalLedger | null): ProposalQueue {
+  if (!ledger) return { available: false, pending: [], decisions: [], unreadable: 0 };
+  const pending = ledger.pending.filter(isPendingProposal);
+  return {
+    available: true,
+    pending,
+    decisions: ledger.decisions,
+    unreadable: ledger.pending.length - pending.length,
+  };
+}
+
+async function loadProposals(ctx: PluginContext): Promise<ProposalQueue> {
+  if (!ctx.kv) return proposalQueue(null);
+  try {
+    return proposalQueue(readProposalLedger(await ctx.kv.get(PROPOSALS_KEY)));
+  } catch {
+    return proposalQueue(null);
+  }
+}
+
+type ProposalWrite = "saved" | "kept" | "no_storage" | "unreadable" | "conflict" | "uncertain";
+
+/** Applies one versioned write. Only "saved" means the change was stored. */
+async function updateProposals(
+  ctx: PluginContext,
+  update: (ledger: ProposalLedger) => ProposalLedger | null,
+): Promise<ProposalWrite> {
+  if (!ctx.kv) return "no_storage";
+  let unreadable = false;
+  try {
+    const result = await mutateKey<unknown>(ctx, PROPOSALS_KEY, current => {
+      const ledger = readProposalLedger(current);
+      unreadable = ledger === null;
+      return (ledger && update(ledger)) ?? "keep";
+    });
+    if (result === "stored") return "saved";
+    if (result === "kept") return unreadable ? "unreadable" : "kept";
+    return "conflict";
+  } catch {
+    // The host may have applied the write before the call failed.
+    return "uncertain";
+  }
+}
+
+function proposalWriteError(result: Exclude<ProposalWrite, "saved" | "kept">): string {
+  switch (result) {
+    case "no_storage":
+      return "Plugin storage is unavailable, so nothing was saved.";
+    case "unreadable":
+      return "The stored approval queue could not be read, so it was left unchanged.";
+    case "conflict":
+      return "The approval queue kept changing, so nothing was saved. Try again.";
+    case "uncertain":
+      return "Storage failed, so the save could not be confirmed. Check the approval queue before trying again.";
+  }
+}
+
+async function reviewProposal(
+  ctx: PluginContext,
+  value: unknown,
+  verdict: ProposalVerdict,
+  reviewerId: string | undefined,
+): Promise<{ queue: ProposalQueue; toast: NonNullable<BlockResponse["toast"]> }> {
+  if (!reviewerId) {
+    return {
+      queue: await loadProposals(ctx),
+      toast: { type: "error", message: "Sign in to review this proposal. No decision was recorded." },
+    };
+  }
+  const proposalId = cleanText(value, 120);
+  if (!proposalId) {
+    return {
+      queue: await loadProposals(ctx),
+      toast: { type: "error", message: "No proposal was selected, so no decision was recorded." },
+    };
+  }
+  let outcome: DecisionResult = { status: "not_found" };
+  const result = await updateProposals(ctx, ledger => {
+    outcome = decideProposal(ledger, proposalId, verdict, new Date().toISOString(), reviewerId);
+    return outcome.status === "recorded" ? outcome.ledger : null;
+  });
+  // Assigned inside the callback, which control-flow analysis cannot see.
+  const decided = outcome as DecisionResult;
+  if (result === "saved" && decided.status === "recorded") {
+    return {
+      queue: proposalQueue(decided.ledger),
+      toast: {
+        type: "success",
+        message: `${verdict === "approved" ? "Approval" : "Rejection"} recorded. No content was changed.`,
+      },
+    };
+  }
+  const queue = await loadProposals(ctx);
+  if (result !== "saved" && result !== "kept") {
+    return { queue, toast: { type: "error", message: proposalWriteError(result) } };
+  }
+  if (decided.status === "already_decided") {
+    const { decision, decidedAt } = decided.previous;
+    return {
+      queue,
+      toast:
+        decision === verdict
+          ? { type: "info", message: `This proposal was already ${decision} at ${decidedAt}.` }
+          : {
+              type: "error",
+              message: `This proposal was already ${decision} at ${decidedAt}. Your decision was not recorded.`,
+            },
+    };
+  }
+  return {
+    queue,
+    toast: {
+      type: "error",
+      message: "This proposal is no longer in the queue, so no decision was recorded.",
+    },
+  };
 }
 
 async function loadActiveTurn(ctx: PluginContext): Promise<ActiveTurn | null> {
@@ -1092,7 +1221,7 @@ export function setupPage(
 export function workspacePage(
   connection: PiDurableConnection,
   collections: Array<{ slug: string; label: string }>,
-  proposals: PendingProposal[],
+  proposals: ProposalQueue,
   activeTurn: ActiveTurn | null,
   isAdmin: boolean,
   replyText?: string,
@@ -1108,6 +1237,7 @@ export function workspacePage(
     // Keep full string if URL parsing fails.
   }
 
+  const pendingCount = proposals.pending.length + proposals.unreadable;
   const subAuth = connection.subscriptionAuth;
   const blocks: Block[] = [
     header("Pi Assistant"),
@@ -1130,10 +1260,13 @@ export function workspacePage(
         },
         {
           label: "Approval Queue",
-          value: proposals.length,
-          description:
-            proposals.length === 0 ? "No pending mutations" : "Awaiting WAITING_FOR_HUMAN review",
-          trend: proposals.length > 0 ? "up" : "neutral",
+          value: proposals.available ? pendingCount : "Unavailable",
+          description: !proposals.available
+            ? "Could not read the queue"
+            : pendingCount === 0
+              ? "No pending reviews"
+              : "Awaiting your review",
+          trend: pendingCount > 0 ? "up" : "neutral",
         },
       ],
     },
@@ -1223,18 +1356,45 @@ export function workspacePage(
     });
   }
 
-  const approvalBlocks: Block[] =
-    proposals.length === 0
-      ? [
-          {
-            type: "empty",
-            size: "base",
-            title: "No Pending Approval Cards",
-            description:
-              "When Pi Assistant proposes content edits or site actions, WAITING_FOR_HUMAN cards appear here for one-click approval.",
-          },
-        ]
-      : proposals.flatMap(proposal => [
+  const approvalBlocks: Block[] = [];
+  if (!proposals.available) {
+    approvalBlocks.push(
+      banner(
+        "error",
+        "Approval queue unavailable",
+        "The stored queue could not be read, so pending proposals may be missing here. Reload to try again.",
+      ),
+    );
+  } else if (pendingCount === 0) {
+    approvalBlocks.push({
+      type: "empty",
+      size: "base",
+      title: "No Pending Approval Cards",
+      description:
+        "When Pi Assistant proposes content edits or site actions, WAITING_FOR_HUMAN cards appear here for review.",
+    });
+  } else {
+    approvalBlocks.push(
+      context("Approving or rejecting records your review. It does not change or publish content."),
+    );
+    if (proposals.unreadable > 0) {
+      approvalBlocks.push(
+        banner(
+          "alert",
+          "Some proposals cannot be shown",
+          `${proposals.unreadable} stored proposal(s) could not be read. They were kept in the queue.`,
+        ),
+      );
+    }
+    if (proposals.pending.length > VISIBLE_PROPOSALS) {
+      approvalBlocks.push(
+        context(
+          `Showing the oldest ${VISIBLE_PROPOSALS} of ${proposals.pending.length} proposals. Review these to see the rest.`,
+        ),
+      );
+    }
+    approvalBlocks.push(
+      ...proposals.pending.slice(0, VISIBLE_PROPOSALS).flatMap((proposal): Block[] => [
           fields(
             ["Proposal", proposal.summary],
             ["Tool / Action", proposal.targetTool],
@@ -1253,7 +1413,7 @@ export function workspacePage(
             elements: [
               {
                 type: "button" as const,
-                label: "Approve action",
+                label: "Approve",
                 action_id: "approve_proposal",
                 value: proposal.proposalId,
                 style: "primary" as const,
@@ -1268,7 +1428,29 @@ export function workspacePage(
             ],
           },
           { type: "divider" as const },
-        ]);
+        ]),
+    );
+  }
+  if (proposals.decisions.length > 0) {
+    approvalBlocks.push(
+      header("Recent Decisions"),
+      context(`The last ${MAX_PROPOSAL_DECISIONS} review decisions are kept, newest first.`),
+      {
+        type: "table",
+        page_action_id: "proposal_decisions_noop",
+        columns: [
+          { key: "decision", label: "Decision", format: "badge" },
+          { key: "summary", label: "Proposal" },
+          { key: "decidedAt", label: "Reviewed", format: "relative_time" },
+        ],
+        rows: proposals.decisions.map(({ proposal, decision, decidedAt }) => ({
+          decision: decision === "approved" ? "Approved" : "Rejected",
+          summary: proposal.summary,
+          decidedAt,
+        })),
+      },
+    );
+  }
 
   const oauthLeftBlocks: Block[] = [];
   if (subAuth) {
@@ -1492,7 +1674,7 @@ export function workspacePage(
         blocks: subscriptionBlocks,
       },
       {
-        label: `Approval Queue (${proposals.length})`,
+        label: proposals.available ? `Approval Queue (${pendingCount})` : "Approval Queue (unavailable)",
         blocks: approvalBlocks,
       },
       {
@@ -1603,6 +1785,31 @@ export async function piDurableAdmin(
   if (event.type === "block_action" && event.action_id === "disconnect" && isAdmin) {
     await ctx.settings.delete("connection");
     return setupPage(true, collections);
+  }
+
+  if (
+    event.type === "block_action" &&
+    (event.action_id === "approve_proposal" || event.action_id === "reject_proposal")
+  ) {
+    const reviewed = await reviewProposal(
+      ctx,
+      event.value,
+      event.action_id === "approve_proposal" ? "approved" : "rejected",
+      route.user?.id,
+    );
+    // A failed turn read must not hide the outcome of the decision.
+    const turn = await loadActiveTurn(ctx).catch(() => null);
+    return workspacePage(
+      connection,
+      collections,
+      reviewed.queue,
+      turn,
+      isAdmin,
+      undefined,
+      reviewed.toast,
+      undefined,
+      APPROVAL_TAB,
+    );
   }
 
   const proposals = await loadProposals(ctx);
@@ -2334,23 +2541,6 @@ export async function piDurableAdmin(
     });
   }
 
-  if (
-    event.type === "block_action" &&
-    (event.action_id === "approve_proposal" || event.action_id === "reject_proposal")
-  ) {
-    const proposalId = cleanText(event.value, 120);
-    await mutateKey<PendingProposal[]>(ctx, "pending_proposals", current => {
-      const list = Array.isArray(current) ? current : [];
-      return list.filter(item => item.proposalId !== proposalId);
-    });
-    const remaining = await loadProposals(ctx);
-    const verb = event.action_id === "approve_proposal" ? "Approved" : "Rejected";
-    return workspacePage(connection, collections, remaining, activeTurn, isAdmin, undefined, {
-      type: "success",
-      message: `${verb} proposal ${proposalId ?? ""}.`,
-    });
-  }
-
   if (event.type === "form_submit" && event.action_id === "steer_agent" && activeTurn) {
     const steerMessage = cleanText(event.values.steerMessage, 500);
     const seenId = activeTurn.turnId;
@@ -2523,29 +2713,48 @@ export async function piDurableEditorPanel(
   const event = parseInteraction(route.input);
   if (event?.type === "form_submit" && event.action_id === "collaborate_entry") {
     const instruction = cleanText(event.values.instruction, 500);
-    if (instruction) {
-      const proposal: PendingProposal = {
-        proposalId: `prop_pi_${randomId()}`,
-        model: connection.model,
-        collection,
-        entryId,
-        summary: `${collection}/${entryId}: ${instruction}`,
-        targetTool: "content:collaborate",
-        createdAt: new Date().toISOString(),
+    if (!instruction) {
+      return {
+        blocks: [
+          banner(
+            "alert",
+            "Nothing was queued",
+            "Enter an instruction of up to 500 characters to collaborate on this entry.",
+          ),
+        ],
       };
-      await mutateKey<PendingProposal[]>(ctx, "pending_proposals", current => {
-        const list = Array.isArray(current) ? current : [];
-        return [...list, proposal];
-      });
+    }
+    const proposal: PendingProposal = {
+      proposalId: `prop_pi_${randomId()}`,
+      model: connection.model,
+      collection,
+      entryId,
+      summary: `${collection}/${entryId}: ${instruction}`,
+      targetTool: "content:collaborate",
+      createdAt: new Date().toISOString(),
+    };
+    const result = await updateProposals(ctx, ledger => addProposal(ledger, proposal));
+    if (result !== "saved") {
+      const reason =
+        result === "kept"
+          ? `The approval queue is full (${MAX_PENDING_PROPOSALS} proposals), so nothing was saved. Review some proposals first.`
+          : proposalWriteError(result);
+      return {
+        blocks: [
+          banner(
+            "error",
+            result === "uncertain" ? "Request not confirmed" : "Request not queued",
+            `${reason} Your instruction: "${instruction}"`,
+          ),
+        ],
+      };
     }
     return {
       blocks: [
         banner(
           "default",
-          "Sent to Pi",
-          instruction
-            ? `Queued collaboration request for ${collection}/${entryId}: "${instruction}". Review proposals on the Pi Assistant page.`
-            : "Enter an instruction to collaborate on this entry.",
+          "Queued for review",
+          `Queued collaboration request for ${collection}/${entryId}: "${instruction}". Review it on the Pi Assistant page. No content was changed.`,
         ),
       ],
     };

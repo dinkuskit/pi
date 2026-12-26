@@ -1,15 +1,13 @@
-# Companion Cloudflare Worker + Durable Object (`@earendil-works/pi-durable`)
+# Companion Cloudflare Worker
 
-This directory houses the companion Cloudflare Worker + Durable Object template
-that deploys alongside an EmDash CMS Worker.
+The [Worker](src/index.ts) forwards requests to a Durable Object. The object
+stores provider settings and incoming turns in SQLite. A turn marked
+`running` means the request was recorded. No model has run at that point.
 
-## Runtime shape
+## Planned execution
 
-- **Durable Object class:** `@earendil-works/pi-durable` + `@mariozechner/pi-agent-core`
-  using Durable Object SQLite (`ctx.storage.sql`) and `whenBusy: "steer"`.
-- **Subscription models:** Supports Pi-compatible subscriptions/API keys
-  (`openai-codex/gpt-6.1-sol:high`, `anthropic/claude-opus-4.6:high`,
-  `google/gemini-3.1-pro:high`, `xai/grok-4.7:high`, `meta/muse-wonder-1.0:high`).
-- **EmDash integration:** Connects back to the site's permissioned EmDash MCP
-  server and posts `WAITING_FOR_HUMAN` approval cards to the `dinkus-pi`
-  Block Kit admin page before executing any mutation.
+Use [Pi Durable](https://earendil.com/posts/pi-durable-on-cloudflare/) to run
+the agent and connect to the store through its permissioned EmDash tools.
+Keep proposal reviews in the [store admin](../README.md#review-and-execution).
+A model response alone cannot authorize a change. A draft edit needs its own
+permission check, revision check and confirmed save.

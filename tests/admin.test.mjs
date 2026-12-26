@@ -559,8 +559,15 @@ test("applies both concurrent proposal decisions instead of restoring a stale qu
   await admin(route({ type: "block_action", action_id: "reject_proposal", value: "proposal-b" }), ctx);
   releaseFirst();
   await first;
-  const remaining = await ctx.kv.get("pending_proposals");
-  assert.deepEqual(remaining, []);
+  const ledger = await ctx.kv.get("pending_proposals");
+  assert.deepEqual(ledger.pending, []);
+  assert.deepEqual(
+    ledger.decisions.map(item => [item.proposal.proposalId, item.decision]),
+    [
+      ["proposal-a", "approved"],
+      ["proposal-b", "rejected"],
+    ],
+  );
 });
 
 test("reports a failed connection save when the version check does not apply", async () => {
@@ -757,9 +764,230 @@ test("does not restore a proposal removed while a collaboration request was savi
   await originalSet("pending_proposals", []);
   releaseWrite();
   await collab;
-  const remaining = await ctx.kv.get("pending_proposals");
-  assert.equal(remaining.some(item => item.proposalId === "proposal-a"), false);
-  assert.equal(remaining.length, 1);
+  const { pending } = await ctx.kv.get("pending_proposals");
+  assert.equal(pending.some(item => item.proposalId === "proposal-a"), false);
+  assert.equal(pending.length, 1);
+});
+
+const sampleProposal = (id, extra = {}) => ({
+  proposalId: id,
+  model: "anthropic/claude-opus-4.6:high",
+  collection: "pages",
+  entryId: "about",
+  summary: `pages/about: change ${id}`,
+  targetTool: "content:collaborate",
+  createdAt: "2026-01-01T00:00:00.000Z",
+  ...extra,
+});
+const review = (host, verb, value) =>
+  admin(host.route({ type: "block_action", action_id: `${verb}_proposal`, value }), host.ctx);
+const collaborate = (host, instruction) =>
+  editorPanel(
+    host.route(
+      { type: "form_submit", action_id: "collaborate_entry", values: { instruction } },
+      { collection: "pages", id: "about", locale: "en", version: 1 },
+    ),
+    host.ctx,
+  );
+const approvalPanel = response => response.blocks.find(b => b.type === "tab").panels[2];
+
+test("records the exact proposal, decision and time in the write that removes it from a legacy queue", async () => {
+  for (const [verb, decision] of [
+    ["approve", "approved"],
+    ["reject", "rejected"],
+  ]) {
+    const target = sampleProposal("a", { legacyNote: "kept" });
+    const other = sampleProposal("b");
+    const host = connectedHost({}, { initialProposals: [target, other] });
+    const writes = [];
+    const originalCas = host.ctx.kv.compareAndSet;
+    host.ctx.kv.compareAndSet = async (name, revision, value) => {
+      writes.push(name);
+      return originalCas(name, revision, value);
+    };
+    const before = Date.now();
+    const response = await review(host, verb, "a");
+    assert.doesNotThrow(() => validateBlockResponse(response));
+    assert.equal(response.toast.type, "success");
+    assert.match(response.toast.message, /recorded\. No content was changed/);
+    assert.deepEqual(writes, ["pending_proposals"]);
+
+    const ledger = await host.ctx.kv.get("pending_proposals");
+    assert.equal(ledger.version, 1);
+    assert.deepEqual(ledger.pending, [other]);
+    assert.equal(ledger.decisions.length, 1);
+    assert.deepEqual(ledger.decisions[0].proposal, target);
+    assert.equal(ledger.decisions[0].decision, decision);
+    assert.equal(ledger.decisions[0].reviewerId, "u1");
+    assert.ok(Date.parse(ledger.decisions[0].decidedAt) >= before);
+
+    const reloaded = await admin(host.route({ type: "page_load" }), host.ctx);
+    const history = approvalPanel(reloaded).blocks.find(b => b.type === "table");
+    assert.equal(history.rows[0].summary, target.summary);
+    assert.equal(history.rows[0].decision.toLowerCase(), decision);
+  }
+});
+
+test("does not report success when every versioned proposal write loses", async () => {
+  const host = connectedHost({}, { initialProposals: [sampleProposal("a")] });
+  let attempts = 0;
+  host.ctx.kv.compareAndSet = async () => {
+    attempts += 1;
+    return { applied: false };
+  };
+  for (const verb of ["approve", "reject"]) {
+    attempts = 0;
+    const response = await review(host, verb, "a");
+    assert.equal(attempts, 5);
+    assert.equal(response.toast.type, "error");
+    assert.match(approvalPanel(response).label, /\(1\)/);
+  }
+  attempts = 0;
+  const created = await collaborate(host, "Tighten the headline");
+  assert.equal(attempts, 5);
+  assert.equal(created.blocks[0].variant, "error");
+  assert.match(created.blocks[0].description, /nothing was saved.*Tighten the headline/);
+  assert.deepEqual(await host.ctx.kv.get("pending_proposals"), [sampleProposal("a")]);
+});
+
+test("does not report success when proposal storage is missing or throws", async () => {
+  const fail = async () => {
+    throw new Error("storage offline");
+  };
+  const breakages = {
+    missing: ctx => delete ctx.kv,
+    "write throws": ctx => (ctx.kv.compareAndSet = fail),
+    "reads throw": ctx => Object.assign(ctx.kv, { get: fail, getVersioned: fail }),
+  };
+  for (const [name, breakStorage] of Object.entries(breakages)) {
+    const host = connectedHost({}, { initialProposals: [sampleProposal("a")] });
+    breakStorage(host.ctx);
+    for (const verb of ["approve", "reject"]) {
+      const response = await review(host, verb, "a");
+      assert.doesNotThrow(() => validateBlockResponse(response));
+      assert.equal(response.toast.type, "error", name);
+      if (name !== "write throws") assert.match(approvalPanel(response).label, /unavailable/, name);
+    }
+    const created = await collaborate(host, "Tighten the headline");
+    assert.equal(created.blocks[0].variant, "error", name);
+    assert.deepEqual(host.kv.get("pending_proposals").value, [sampleProposal("a")], name);
+  }
+});
+
+test("does not record a decision or a proposal for empty input or an unknown ID", async () => {
+  const host = connectedHost({}, { initialProposals: [sampleProposal("a")] });
+  for (const value of [undefined, "", "   ", 7, "missing"]) {
+    for (const verb of ["approve", "reject"]) {
+      const response = await review(host, verb, value);
+      assert.equal(response.toast.type, "error");
+      assert.match(response.toast.message, /no decision was recorded/);
+    }
+  }
+  for (const instruction of [undefined, "  ", "x".repeat(501)]) {
+    const response = await collaborate(host, instruction);
+    assert.equal(response.blocks[0].title, "Nothing was queued");
+  }
+  assert.deepEqual(await host.ctx.kv.get("pending_proposals"), [sampleProposal("a")]);
+});
+
+test("a lost save response leaves one review that can be recovered on another device", async () => {
+  const host = connectedHost({}, { initialProposals: [sampleProposal("a")] });
+  const commit = host.ctx.kv.compareAndSet;
+  let writes = 0;
+  host.ctx.kv.compareAndSet = async (...args) => {
+    writes++;
+    assert.equal((await commit(...args)).applied, true);
+    throw new Error("Acknowledgement lost after write");
+  };
+  const first = await review(host, "approve", "a");
+  assert.equal(first.toast.type, "error");
+  assert.match(first.toast.message, /could not be confirmed/);
+  const second = host.route({ type: "block_action", action_id: "reject_proposal", value: "a" });
+  second.user.id = "u2";
+  const replay = await admin(second, host.ctx);
+  assert.match(replay.toast.message, /already approved/);
+  assert.equal(writes, 1);
+  const { decisions } = await host.ctx.kv.get("pending_proposals");
+  assert.deepEqual(decisions.map(d => [d.reviewerId, d.decision]), [["u1", "approved"]]);
+});
+
+test("does not overwrite a stored review it cannot read", async () => {
+  const host = connectedHost();
+  const original = { version: 1, pending: [sampleProposal("a")], decisions: [{ unknown: true }] };
+  await host.ctx.kv.set("pending_proposals", original);
+  assert.equal((await review(host, "approve", "a")).toast.type, "error");
+  assert.deepEqual(await host.ctx.kv.get("pending_proposals"), original);
+});
+
+test("records only the first of two competing decisions on the same proposal", async () => {
+  for (const [late, expectedToast] of [
+    ["approve", "error"],
+    ["reject", "info"],
+  ]) {
+    const host = connectedHost({}, { initialProposals: [sampleProposal("a")] });
+    let release;
+    const gate = new Promise(resolve => {
+      release = resolve;
+    });
+    let attempts = 0;
+    const originalCas = host.ctx.kv.compareAndSet;
+    host.ctx.kv.compareAndSet = async (...args) => {
+      attempts += 1;
+      if (attempts === 1) await gate;
+      return originalCas(...args);
+    };
+    const loser = review(host, late, "a");
+    await waitUntil(() => attempts === 1);
+    const winner = await review(host, "reject", "a");
+    release();
+    assert.equal(winner.toast.type, "success");
+    const lost = await loser;
+    assert.equal(lost.toast.type, expectedToast);
+    assert.match(lost.toast.message, /already rejected/);
+    const { decisions } = await host.ctx.kv.get("pending_proposals");
+    assert.deepEqual(decisions.map(item => item.decision), ["rejected"]);
+  }
+});
+
+test("refuses new proposals at the queue limit, keeps pending work, and stays renderable", async () => {
+  const initial = Array.from({ length: 100 }, (_, index) => sampleProposal(`p${index}`));
+  const host = connectedHost({}, { initialProposals: initial });
+  const full = await collaborate(host, "One more");
+  assert.equal(full.blocks[0].variant, "error");
+  assert.match(full.blocks[0].description, /queue is full/);
+  assert.deepEqual(await host.ctx.kv.get("pending_proposals"), initial);
+
+  let response;
+  for (let index = 0; index < 25; index += 1) {
+    response = await review(host, "approve", `p${index}`);
+    assert.equal(response.toast.type, "success");
+  }
+  assert.doesNotThrow(() => validateBlockResponse(response));
+  assert.match(JSON.stringify(approvalPanel(response)), /oldest 20 of 75/);
+  const ledger = await host.ctx.kv.get("pending_proposals");
+  assert.deepEqual(ledger.pending, initial.slice(25));
+  assert.equal(ledger.decisions.length, 20);
+  assert.equal(ledger.decisions[0].proposal.proposalId, "p24");
+
+  const queued = await collaborate(host, "Now there is room");
+  assert.equal(queued.blocks[0].title, "Queued for review");
+  assert.equal((await host.ctx.kv.get("pending_proposals")).pending.length, 76);
+});
+
+test("leaves unknown stored shapes untouched and keeps unreadable entries", async () => {
+  const future = { version: 2, items: [sampleProposal("a")] };
+  const unknown = connectedHost({}, { initialKv: { pending_proposals: future } });
+  assert.equal((await review(unknown, "approve", "a")).toast.type, "error");
+  assert.equal((await collaborate(unknown, "Tighten")).blocks[0].variant, "error");
+  assert.deepEqual(await unknown.ctx.kv.get("pending_proposals"), future);
+
+  const broken = { proposalId: "broken" };
+  const mixed = connectedHost({}, { initialProposals: [null, broken, sampleProposal("a")] });
+  const response = await review(mixed, "approve", "a");
+  assert.doesNotThrow(() => validateBlockResponse(response));
+  assert.equal(response.toast.type, "success");
+  assert.match(JSON.stringify(approvalPanel(response)), /2 stored proposal\(s\) could not be read/);
+  assert.deepEqual((await mixed.ctx.kv.get("pending_proposals")).pending, [null, broken]);
 });
 
 test("does not cancel a newer OAuth session when an older cancel finishes late", async () => {

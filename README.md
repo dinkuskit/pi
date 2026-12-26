@@ -6,39 +6,40 @@ contains the `@dinkuskit/pi` plugin and its `@dinkuskit/pi-worker` companion.
 The planned agent runtime uses [Pi Durable](https://earendil.com/posts/pi-durable-on-cloudflare/)
 on Cloudflare Workers and Durable Objects.
 
-## Intended architecture
+## Where work lives
 
-1. **Sandboxed EmDash Registry Plugin (`src/` → `dinkus-pi`):**
-   - Declarative Block Kit admin page (`/_emdash/admin/pi`) where site
-     owners connect their companion Worker URL, pick a Pi subscription model,
-     send prompts/steers, and review `WAITING_FOR_HUMAN` approval cards.
-   - Uses capability-gated host APIs (`schema:read`, `content:read`,
-     `admin.editor-draft:read`, `admin.editor-draft:patch`, `network:request`)
-     and fits comfortably within the `128 KiB` Registry `backend.js` bundle cap.
-2. **Companion Cloudflare Worker + Durable Object (`worker/`):**
-   - Runs `@earendil-works/pi-durable` backed by Durable Object SQLite
-     (`ctx.storage.sql`) and tool-boundary steering (`whenBusy: "steer"`).
-   - Connects back to the EmDash site's native MCP server so it can work with
-     core CMS content or any installed DinkusKit plugins (`Commerce`,
-     `Payments`, `Ship`) without sandbox plugin-to-plugin coupling.
+The [DinkusKit vision](https://github.com/dinkuskit/.github/blob/main/VISION.md)
+calls for an operator to be able to pick up work across devices. The first
+step here is keeping proposal reviews in the store independently of a chat
+or browser session. The store admin is the primary interface on desktop and
+phone browsers. Roam will have its own build and dependencies so merchants
+can use the EmDash plugin without it.
 
-## Optional clients
+| Directory | Responsibility |
+| --- | --- |
+| [`src/`](src/) | EmDash admin, editor panel and store-side persistence |
+| [`worker/`](worker/README.md) | Companion Worker and Durable Object for provider and turn state |
+| [`shared/`](shared/) | Proposal data and review rules, independent of the UI and model |
+| [`roam/`](roam/README.md) | Design and acceptance criteria for an optional Roam client |
+| [`tests/`](tests/) | Admin and Worker behavior, including concurrent requests |
 
-The store admin is the primary interface on desktop and mobile browsers.
-A future [Pi Roam plugin](https://docs.earendil.com/pi/latest/roam) can live
-in `roam/` in this repository. It would open the same store-owned work through
-the store's permissions. Keep its dependencies and build separate so installing
-the EmDash plugin never requires Roam.
+### Review and execution
+
+A review records what the merchant decided about a particular proposal.
+It never saves a page, publishes a change or calls an external service.
+A future draft writer must check current permission and the approved content
+revision, then confirm the saved result. If the outcome is uncertain, check
+the original operation before offering a retry.
 
 ## Verification
 
 ```sh
-npm install
+npm ci --ignore-scripts
 npm run verify:quick
 ```
 
 ## Status
 
 Unpublished scaffold (`0.0.0`, `private: true`). The Worker records incoming
-turns. End-to-end agent execution, saved draft approvals and the optional
-Roam client are still planned. MIT.
+turns. Running the agent, applying approved edits to drafts and connecting
+Roam are still planned. MIT.
