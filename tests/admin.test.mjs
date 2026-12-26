@@ -172,12 +172,12 @@ test("does not let a late prompt completion overwrite a newer active turn", asyn
     },
   );
   const first = admin(
-    route({ type: "form_submit", action_id: "ask_agent", values: { prompt: "Prompt A" } }),
+    route({ type: "form_submit", action_id: await promptButton({ctx,route}), values: { prompt: "Prompt A" } }),
     ctx,
   );
   await waitUntil(() => started === 1);
   const second = await admin(
-    route({ type: "form_submit", action_id: "ask_agent", values: { prompt: "Prompt B" } }),
+    route({ type: "form_submit", action_id: await promptButton({ctx,route}), values: { prompt: "Prompt B" } }),
     ctx,
   );
   assert.match(JSON.stringify(second), /Prompt B/);
@@ -700,8 +700,13 @@ test("an administrator can reconnect the new plugin to the existing Worker and r
   assert.ok(!JSON.stringify(reloaded.blocks).includes("pi-connect-form"));
 });
 
-const ask = (host, prompt) =>
-  admin(host.route({ type: "form_submit", action_id: "ask_agent", values: { prompt } }), host.ctx);
+async function promptButton({ ctx, route }) {
+  const page = await admin(route({type:"page_load"}),ctx);
+  const panel = page.blocks.find(block=>block.type==="tab").panels[0];
+  return panel.blocks[0].columns[0].find(block=>block.block_id==="pi-prompt-form").submit.action_id;
+}
+const ask = async (host, prompt) =>
+  admin(host.route({ type: "form_submit", action_id: await promptButton(host), values: { prompt } }), host.ctx);
 const testSubscription = { id: "current", providerId: "anthropic", label: "Anthropic", authType: "api_key" };
 function answer(reply, status = "completed") {
   return Response.json({ ok: true, binding: "sample-worker-binding", id: "current", model: "claude-opus-4.6:high", status, reply });
@@ -1278,4 +1283,33 @@ test("an interrupted reply remains a partial draft after reload without another 
     assert.notEqual(page.toast?.type,"success");
   }
   assert.equal(sends,1);
+});
+
+test("a stale prompt cannot cross a model, account or Worker change", async () => {
+  for (const change of [{ model:"anthropic/other" }, { provider:{ ...testSubscription, id:"other" } },
+    {workerBinding:"new-worker-binding"}, {provider:undefined}]) {
+    let requests=0;
+    const host = connectedHost({provider:testSubscription}, {role:40,httpFetch:async () => {
+      requests++;
+      return answer("wrong destination");
+    }});
+    const original = await promptButton(host);
+    const row = await host.ctx.settings.getVersioned("connection");
+    const next = { ...JSON.parse(row.value), ...change };
+    await host.ctx.settings.compareAndSet("connection", row.revision, JSON.stringify(next));
+    const result = await submit(host, original, {prompt:"Private draft"});
+    assert.equal(requests,0);
+    assert.equal(result.toast?.type,"error");
+    assert.match(result.toast.message,/reload/i);
+    assert.equal(await host.ctx.kv.get("active_turn"),null);
+  }
+});
+
+test("a prompt rendered before login cannot use a newly selected provider", async () => {
+  let requests=0;
+  const host = connectedHost({provider:testSubscription},{httpFetch:async () => {requests++;return answer("wrong");}});
+  const result = await submit(host,"ask_agent",{prompt:"Private draft"});
+  assert.equal(requests,0);
+  assert.equal(result.toast?.type,"error");
+  assert.equal(await host.ctx.kv.get("active_turn"),null);
 });

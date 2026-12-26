@@ -633,6 +633,15 @@ async function detachedReply(
   return blocks;
 }
 
+// Pin the Send button to the non-secret destination shown in this tab.
+// Older unbound buttons may only save a local task with no provider.
+function promptAction(connection: PiDurableConnection): string {
+  const { provider, workerBinding, model } = connection;
+  if (!provider) return "ask_agent";
+  const destination = JSON.stringify([workerBinding, provider.id, provider.providerId, model]);
+  return "ask_agent_" + base64urlEncode(new TextEncoder().encode(destination));
+}
+
 export function workspacePage(
   connection: PiDurableConnection,
   collections: Array<{ slug: string; label: string }>,
@@ -711,7 +720,7 @@ export function workspacePage(
           placeholder: "Can you see my product collection? Draft a headline...",
         },
       ],
-      submit: { label: "Send to Pi", action_id: "ask_agent" },
+      submit: { label: "Send to Pi", action_id: promptAction(connection) },
     },
   ];
 
@@ -1123,7 +1132,8 @@ export async function piDurableAdmin(
   }
 
   const proposals = await loadProposals(ctx);
-  const asking = event.type === "form_submit" && event.action_id === "ask_agent";
+  const asking = event.type === "form_submit" &&
+    (event.action_id === "ask_agent" || event.action_id.startsWith("ask_agent_"));
   // A prompt reads the versioned task below. Avoid a duplicate read to
   // reserve one call for a displaced reply.
   const activeTurn = asking ? null : await loadActiveTurn(ctx);
@@ -1268,7 +1278,10 @@ export async function piDurableAdmin(
     });
   }
 
-  if (event.type === "form_submit" && event.action_id === "ask_agent") {
+  if (asking) {
+    if (event.action_id !== promptAction(connection)) {
+      return taskError("The provider or model changed. Reload before sending. The prompt was not sent.");
+    }
     const prompt = cleanText(event.values.prompt, 500);
     if (!prompt) return taskError("Enter a prompt for your Pi assistant.");
     if (!ctx.kv) return taskError("Task storage is unavailable. The prompt was not sent.");
@@ -1281,8 +1294,8 @@ export async function piDurableAdmin(
     const seen = await ctx.kv.getVersioned<ActiveTurn>("active_turn");
     const settings = await ctx.settings.getVersioned<string>("connection");
     const current = parseStoredConnection(settings?.value);
-    if (!settings || !current || current.model !== connection.model ||
-        current.workerBinding !== connection.workerBinding || current.provider?.id !== connection.provider?.id) {
+    if (!settings || !current || promptAction(current) !== event.action_id ||
+        current.workerBinding !== connection.workerBinding || current.model !== connection.model) {
       return taskError("The model or connection changed. Reload before sending the prompt.");
     }
     const turn: ActiveTurn = {
