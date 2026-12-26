@@ -466,6 +466,16 @@ test("two EmDash users keep separate choices and must opt into shared API billin
     const limited=await submit(owner,form(personal,"pi-api-provider"),{providerId});
     assert.equal(form(limited,"pi-api-key"),undefined);
   }
+  for (const [providerId,accountId,pattern] of [
+    ["cloudflare-workers-ai","123",/32 hexadecimal characters/],
+    ["cloudflare-ai-gateway","b".repeat(32),/Gateway ID must/],
+  ]) {
+    const screen=await submit(owner,form(personal,"pi-api-provider"),{providerId});
+    const retry=await submit(owner,form(screen,"pi-api-key"),{accountId,gatewayId:"private/gateway",secret:"sample-api-key"},true);
+    assert.match(JSON.stringify(retry[1]),pattern);
+    assert.doesNotMatch(JSON.stringify(retry),/private\/gateway|bbbbbbbbbbbbbbbb/);
+    assert.equal(form(retry,"pi-api-key"),form(screen,"pi-api-key"));
+  }
   const details=await submit(owner,form(personal,"pi-api-provider"),{providerId:"anthropic"});
   const key=form(details,"pi-api-key");
   const value={secret:"sample-api-key"};

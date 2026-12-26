@@ -918,7 +918,7 @@ test("failed writes never confirm a prompt, steer, or clear", async () => {
 
 test("long replies stay readable after supersession or a failed active-task save", async () => {
   for (const displaced of [true, false]) {
-    for (const text of ["🌿".repeat(23_000), "X".repeat(300_000) + "end"]) {
+    for (const text of ["Q".repeat(70 * 1024), "🌿".repeat(23_000), "X".repeat(300_000) + "end"]) {
       let sends = 0;
       const host = connectedHost({ provider: testSubscription }, {
         httpFetch: async () => {
@@ -934,6 +934,7 @@ test("long replies stay readable after supersession or a failed active-task save
       let page = await ask(host, "Original");
       const active = await host.ctx.kv.get("active_turn");
       assert.equal(active.prompt, displaced ? "Other" : "Original");
+      assert.ok((await host.ctx.kv.get("reply_copy:u1"))?.text === text);
       let received = "";
       let discard;
       for (let i = 0; i < 8; i++) {

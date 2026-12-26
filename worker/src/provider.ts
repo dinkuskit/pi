@@ -21,6 +21,7 @@ export type ProviderView = {
   };
   pending?: { busy: boolean; url?: string; code?: string };
   failed?: "sign_in";
+  invalidField?: "accountId" | "gatewayId";
   modelPage?: number;
   confirmCopilot?: boolean;
   keyForm?: { providerId: string; actor: string };

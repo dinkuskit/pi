@@ -132,10 +132,10 @@ export class NativePi {
 
     const details: string[] = [];
     if (provider === "cloudflare-workers-ai" || provider === "cloudflare-ai-gateway") {
-      if (typeof input.accountId !== "string" || !/^[a-f0-9]{32}$/i.test(input.accountId)) throw new Error("Account ID required");
+      if (typeof input.accountId !== "string" || !/^[a-f0-9]{32}$/i.test(input.accountId)) return "accountId" as const;
       details.push(input.accountId);
       if (provider === "cloudflare-ai-gateway") {
-        if (typeof input.gatewayId !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(input.gatewayId)) throw new Error("Gateway ID required");
+        if (typeof input.gatewayId !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(input.gatewayId)) return "gatewayId" as const;
         details.push(input.gatewayId);
       }
     }
@@ -285,7 +285,8 @@ export class NativePi {
       if (providerId === "github-copilot" && input.secret === undefined && input.allowModelChanges !== true) {
         return invalid;
       }
-      await this.start(key, actor, providerId, input, input.secret);
+      const invalidField = await this.start(key, actor, providerId, input, input.secret);
+      if (invalidField) return { ...await this.view(key, binding, actor, scope), invalidField };
     } else if (action === "logout" && grant) {
       await runtime(this.store(key, grant.id)).logout(grant.providerId);
       this.failed.delete(key);

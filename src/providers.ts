@@ -106,6 +106,8 @@ export function providerBlocks(connection: PiDurableConnection, isAdmin: boolean
     const selected = keys.find(p => p.id === providerId);
     if (!selected) throw new Error("Provider unavailable");
     blocks.push({ type: "header", text: selected.name });
+    if (view.invalidField === "accountId") blocks.push(hint("Enter a Cloudflare account ID with 32 hexadecimal characters."));
+    if (view.invalidField === "gatewayId") blocks.push(hint("Gateway ID must contain 1–64 letters, numbers, hyphens or underscores."));
     if (selected.keyLimit) {
       return [...blocks, hint(selected.keyLimit), button("Back to providers", prefix + "list")];
     }
@@ -193,8 +195,8 @@ export async function providerAction(
     if (!view.active || view.revision !== revision || index * PAGE_SIZE >= view.active.models.length) throw new Error("Catalog changed");
     view.modelPage = index;
   }
-  if (chooseKey) {
-    const providerId = event.values.providerId;
+  if (chooseKey || view.invalidField) {
+    const providerId = chooseKey ? event.values.providerId : body.providerId;
     if (view.active || view.pending || view.revision !== revision || typeof providerId !== "string" ||
         !view.providers.some(p => p.id === providerId && p.key)) throw new Error("Select a provider");
     view.keyForm = { actor, providerId };
