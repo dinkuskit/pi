@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `c209a8661ebbd7869e3d8553f4c21359878f15e8`
+Head: `258de40cc5b1773f1c193013fa55c25047105105`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -11,8 +11,8 @@ request implementations.
 
 ## Checks on this revision
 
-- `bin/verify-pi quick` ran type checking, the registry build and 57 passing
-  tests on Node 24.22.1. The EmDash backend was 34,237 bytes.
+- `bin/verify-pi quick` ran type checking, the registry build and 59 passing
+  tests on Node 24.22.1. The EmDash backend was 34,502 bytes.
 - After installing the Worker dependencies, `bin/verify-pi full` also ran
   13 [bundled Worker tests](../../worker/tests/native.test.mjs) in Miniflare.
   The Worker was built locally using Wrangler's dry run. All provider
@@ -73,6 +73,14 @@ copy and keep it when clearing the stalled task. An interrupted model
 stream retained its partial answer with a warning. A separate local check
 sent a text delta and then held the fixture open beyond the 25-second
 deadline. The Worker returned the partial text as interrupted.
+
+## Stale prompt protection
+
+The previous revision sent a prompt when a tab opened before a change
+to the selected model. In the new tests, forms submitted after a model,
+account or Worker change, sign-out or first login made zero requests and
+reserved no task. The provider panel still matched both capture hashes
+from source `c209a8661ebbd7869e3d8553f4c21359878f15e8`.
 
 ## Repeat the upgrade
 
