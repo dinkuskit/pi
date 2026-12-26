@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `0d3ff5d20f33e399bdb6d001c11da814bc86a1dc`
+Head: `3eb9ed513511e528884d209f38a42f9a611daf86`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -11,8 +11,8 @@ copies and a change to the meaning of Meta sign-in fields.
 
 ## What passed
 
-- `bin/verify-pi quick` ran type checking, the registry build and 87 passing
-  tests with Node 24.22.1. The backend bundle was 54,232 bytes.
+- `bin/verify-pi quick` ran type checking, the registry build and 90 passing
+  tests with Node 24.22.1. The backend bundle was 55,308 bytes.
 - [Admin tests](../../tests/admin.test.mjs) exercised the compiled plugin
   against versioned store fixtures. Two competing reviews saved one
   decision. Rejecting every write did not show success. Losing a response
@@ -131,9 +131,9 @@ reported a mismatch for an advertised EmDash 1.4.0 and accepted 1.8.0.
 The registry does not report the host's adapter version or custom limits.
 
 The compiled admin fixture counts schema, settings, KV and HTTP calls
-against a simulated 30-call ceiling. A fresh key used 14 calls, an OAuth
-refresh used 21, and refresh with four failed conditional settings writes
-used 29. Each sent one prompt and saved a completed task. A separate
+against a simulated 30-call ceiling. A fresh key used 13 calls, an OAuth
+refresh used 20, and refresh with four failed conditional settings writes
+used 28. Each sent one prompt and saved a completed task. A separate
 10-call simulation blocked both uncontended requests. These checks cover
 the specified paths with a simulated provider. They do not measure a
 deployed site or establish a bound for arbitrary combinations of retries.
@@ -180,6 +180,22 @@ recovery guidance. A 200 HTML page, empty response, rejected write and
 mismatched acknowledgements left the local save intact without confirming
 a Worker copy. The matching acknowledgement confirmed it. The 25 refresh
 and fallback cases still fit the host budget.
+
+### Reading replies after another task takes over
+
+The original 93,000-character response lost its ending when a second
+browser submitted a task or when the conditional save failed. Both
+fixtures now display the complete answer without changing the newer task.
+The 300,003-character case verifies paging, refusal of another user's
+request and conditional removal of the separate copy. A refresh followed
+by three fallbacks and a replacement immediately after save used 30 calls
+including storage of the separate copy. Complete storage failure still
+limits what can be shown in a single response.
+
+The sign-in panel describes the current plugin flow. A local credential
+save does not establish a live connection. The Meta sign-in fixture
+reports that Muse chat remains unavailable. This change does not
+implement Pi's native provider login.
 
 ## Repeat the upgrade
 
