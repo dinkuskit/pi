@@ -1340,6 +1340,39 @@ test("Codex fallback must still own the task and cannot retry a billing refusal"
   }
 });
 
+test("a terminal Codex stream refusal preserves billing guidance without replay or raw error text", async () => {
+  let calls = 0;
+  const host = connectedHost({
+    model: "openai-codex/gpt-6.1-sol:high",
+    subscriptionAuth: { ...testSubscription, providerId: "openai-codex" },
+  }, { httpFetch: async () => {
+    calls++;
+    return new Response('data: {"type":"response.failed","response":{"error":{"code":"insufficient_quota","message":"private-fixture"}}}');
+  } });
+  const page = await ask(host, "Diagnostic");
+  const reload = await admin(host.route({ type: "page_load" }), host.ctx);
+  assert.equal((await host.ctx.kv.get("active_turn")).status, "failed");
+  for (const visible of [page.toast.message, JSON.stringify(reload.blocks)]) {
+    assert.match(visible, /billing/i);
+    assert.doesNotMatch(visible, /unconfirmed|private-fixture|HTTP 200/i);
+  }
+  assert.equal(calls, 1);
+});
+
+test("Claude output at the token limit keeps its text and truncation warning across reload", async () => {
+  const host = connectedHost({ subscriptionAuth: testSubscription }, {
+    httpFetch: async () => Response.json({ stop_reason: "max_tokens", content: [{ text: "Partial draft" }] }),
+  });
+  const page = await ask(host, "Diagnostic");
+  const reload = await admin(host.route({ type: "page_load" }), host.ctx);
+  assert.notEqual(page.toast.type, "success");
+  assert.equal((await host.ctx.kv.get("active_turn")).status, "truncated");
+  for (const result of [page, reload]) {
+    assert.match(JSON.stringify(result.blocks), /truncated/i);
+    assert.match(JSON.stringify(result.blocks), /Partial draft/);
+  }
+});
+
 test("a prompt past its deadline warns on reload without retrying or losing a late reply", async () => {
   const started = Promise.withResolvers();
   const reply = Promise.withResolvers();
@@ -1720,6 +1753,40 @@ test("a note entered during a model call survives alongside the response", async
   validateBlockResponse(reload);
   assert.match(JSON.stringify(reload.blocks), /Keep me/);
   assert.match(JSON.stringify(reload.blocks), /Model reply/);
+});
+
+test("OAuth completion and cancellation cannot both win the pending revision", async () => {
+  for (const cancelFirst of [false, true]) {
+    const gate = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    let syncs = 0;
+    const host = connectedHost({}, {
+      initialKv: { pending_oauth: {
+        providerId: "xai", flow: "device_code", deviceCode: "sample", userCode: "TEST",
+        verificationUri: "https://example.test", generation: 7,
+      } },
+      httpFetch: async url => {
+        if (url.endsWith("/auth/store")) { syncs++; return Response.json({}); }
+        if (cancelFirst) { started.resolve(); await gate.promise; }
+        return Response.json({ access_token: "sample", expires_in: 3600 });
+      },
+    });
+    const set = host.ctx.settings.compareAndSet;
+    host.ctx.settings.compareAndSet = async (...args) => {
+      if (!cancelFirst) { started.resolve(); await gate.promise; }
+      return set(...args);
+    };
+    const action = action_id => admin(host.route({ type: "block_action", action_id, value: "7" }), host.ctx);
+    const completing = action("poll_oauth_device");
+    await started.promise;
+    const cancel = await action("cancel_oauth");
+    gate.resolve();
+    const result = await completing;
+    assert.equal(/Cancelled pending/.test(cancel.toast.message), cancelFirst);
+    assert.equal(result.toast.type === "success", !cancelFirst);
+    assert.equal(Boolean(JSON.parse(await host.ctx.settings.get("connection")).subscriptionAuth), !cancelFirst);
+    assert.equal(syncs, cancelFirst ? 0 : 1);
+  }
 });
 
 test("a legacy sign-in can finish only before the first versioned credential is saved", async () => {

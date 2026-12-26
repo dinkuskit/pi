@@ -69,7 +69,7 @@ export interface PendingOAuthSession {
 export interface ActiveTurn {
   turnId: string;
   prompt: string;
-  status: "running" | "steered" | "completed" | "failed" | "unconfirmed";
+  status: "running" | "steered" | "completed" | "failed" | "unconfirmed" | "truncated";
   lastUpdate: string;
   deadlineAt?: number;
   note?: string;
@@ -495,9 +495,10 @@ async function allocateGeneration(
   return result === "stored" ? issued : null;
 }
 
-async function deletePendingRevision(ctx: PluginContext, revision: string | null): Promise<void> {
-  if (!ctx.kv || !revision) return;
-  await ctx.kv.compareAndDelete("pending_oauth", revision);
+async function takePendingRevision(ctx: PluginContext, revision: string | null): Promise<boolean> {
+  if (!ctx.kv || !revision) return false;
+  const result = await ctx.kv.compareAndDelete("pending_oauth", revision);
+  return result.applied;
 }
 
 async function savePendingOAuth(
@@ -579,8 +580,9 @@ async function finishOAuth(
   label: string,
   credential: { access: string; refresh: string; expires: number },
 ): Promise<{ status: "stored" | "stale" | "failed"; connection: PiDurableConnection }> {
-  const latest = await loadPendingVersioned(ctx, connection);
-  if (!latest || latest.revision !== pendingRevision) {
+  // Both Cancel and Finish consume the same pending revision. Only the
+  // winner may proceed, even if storing the credential takes a long time.
+  if (!await takePendingRevision(ctx, pendingRevision)) {
     return { status: "stale", connection };
   }
   // Never assign a new attempt number at completion. The conditional write
@@ -606,7 +608,6 @@ async function finishOAuth(
       : { status: "stale", connection: saved.connection };
   }
   const sync = await syncCredentialToWorker(ctx, saved.connection);
-  await deletePendingRevision(ctx, pendingRevision);
   return { status: sync === "changed" ? "stale" : "stored", connection: saved.connection };
 }
 
@@ -775,7 +776,7 @@ function extractOpenAIAccountId(accessToken: string): string | undefined {
   }
 }
 
-function parseCodexSSEText(rawSse: string): string {
+function parseCodexStream(rawSse: string): TurnResult {
   let deltas = "";
   let completedText = "";
   let finished = false;
@@ -794,7 +795,7 @@ function parseCodexSSEText(rawSse: string): string {
         deltas += evt.delta;
       } else if (evt.type === "response.completed" || evt.type === "response.done") {
         const respObj = evt.response as { status?: string; output?: Array<Record<string, unknown>> } | undefined;
-        if (respObj?.status && respObj.status !== "completed") return "";
+        if (respObj?.status && respObj.status !== "completed") return UNCONFIRMED;
         finished = true;
         if (Array.isArray(respObj?.output)) {
           for (const item of respObj.output) {
@@ -808,15 +809,19 @@ function parseCodexSSEText(rawSse: string): string {
             }
           }
         }
-      } else if (evt.type === "error" || evt.error ||
-          evt.type === "response.failed" || evt.type === "response.incomplete") {
-        return "";
+      } else if (evt.type === "response.incomplete") {
+        return UNCONFIRMED;
+      } else if (evt.type === "error" || evt.error || evt.type === "response.failed") {
+        const response = evt.response;
+        return rejectionGuidance(null, response && typeof response === "object"
+          ? response as Record<string, unknown> : evt);
       }
     } catch {
-      return "";
+      return UNCONFIRMED;
     }
   }
-  return finished ? (completedText || deltas).trim() : "";
+  const reply = (completedText || deltas).trim();
+  return finished && reply ? { status: "completed", reply } : UNCONFIRMED;
 }
 
 function providerMatchesModel(connection: PiDurableConnection): boolean {
@@ -833,14 +838,21 @@ const UNCONFIRMED: TurnResult = {
 async function providerFailure(response: Response): Promise<TurnResult & { modelUnavailable?: boolean }> {
   const { status } = response;
   if (status < 400 || status >= 500 || status === 408) return UNCONFIRMED;
+  return rejectionGuidance(status, await readJsonObject(response));
+}
+
+function rejectionGuidance(
+  status: number | null, body: Record<string, unknown> | null,
+): TurnResult & { modelUnavailable?: boolean } {
   // Classify locally. Provider messages can quote the submitted text or key.
   // Only our own recovery instructions and the HTTP status leave this helper.
-  const body = await readJsonObject(response);
   const error = body?.error;
   const detail = error && typeof error === "object" ? error as Record<string, unknown> : body;
   const reason = [detail?.code, detail?.type, detail?.message, error]
     .filter(field => typeof field === "string").join(" ").toLowerCase().replace(/[_-]/g, " ");
-  const failed = (message: string): TurnResult => ({ status: "failed", reply: `${message} (HTTP ${status})` });
+  const failed = (message: string): TurnResult => ({
+    status: "failed", reply: status === null ? message : `${message} (HTTP ${status})`,
+  });
   if (status === 401 || /authentication|invalid api key/.test(reason)) {
     return failed("Authentication failed. Sign in again or check the provider key.");
   }
@@ -850,13 +862,14 @@ async function providerFailure(response: Response): Promise<TurnResult & { model
   if (status === 403 || /permission/.test(reason)) {
     return failed("Permission denied. Check access to this model in the provider account.");
   }
-  if (status === 429) return failed("Provider rate limit reached. Wait before retrying.");
+  if (status === 429 || /rate limit/.test(reason)) return failed("Provider rate limit reached. Wait before retrying.");
   if (status === 413 || /context length|too many tokens|prompt is too long/.test(reason)) {
     return failed("The request is too long. Shorten the prompt before retrying.");
   }
   if (status === 404 || /model (not found|is not supported|is unavailable)|unsupported model/.test(reason)) {
     return { ...failed("The model is unavailable. Select a supported model and check access."), modelUnavailable: true };
   }
+  if (status === null && !/invalid request/.test(reason)) return UNCONFIRMED;
   return failed("Invalid request. Check the selected model and prompt before retrying.");
 }
 
@@ -930,8 +943,7 @@ async function executeModelTurn(
         }
         // An accepted prompt with a missing or partial stream must not
         // trigger another model request.
-        const reply = parseCodexSSEText(await resp.text());
-        return reply ? { status: "completed", reply } : UNCONFIRMED;
+        return parseCodexStream(await resp.text());
       }
       return { status: "failed", reply: "OpenAI Codex rejected the request." };
     }
@@ -953,8 +965,9 @@ async function executeModelTurn(
         }),
       });
       if (!resp.ok) return providerFailure(resp);
-      const data = (await resp.json()) as { content?: Array<{ text?: string }> };
+      const data = (await resp.json()) as { content?: Array<{ text?: string }>; stop_reason?: string };
       const text = data.content?.map(c => c.text ?? "").join("").trim();
+      if (text && data.stop_reason === "max_tokens") return { status: "truncated", reply: text };
       return text ? { status: "completed", reply: text } : UNCONFIRMED;
     }
 
@@ -1357,17 +1370,21 @@ export function workspacePage(
 
   const assistantRight: Block[] = [];
   if (activeTurn?.note) assistantRight.push(context(`Steering note: ${activeTurn.note}`));
-  if (activeTurn?.status === "completed") {
+  const hasReply = activeTurn?.status === "completed" || activeTurn?.status === "truncated";
+  if (activeTurn && hasReply) {
     assistantRight.push(context(`Prompt: ${activeTurn.prompt}`));
+  }
+  if (activeTurn?.status === "truncated") {
+    assistantRight.push(banner("alert", "Response truncated", "The model reached its output limit. This draft is incomplete."));
   }
   if (replyText) {
     assistantRight.push(banner("default", `Model Response (${modelLabel})`, replyText));
-  } else if (activeTurn && activeTurn.status === "completed") {
+  } else if (activeTurn && hasReply) {
     assistantRight.push(
       banner("default", `Model Response (${modelLabel})`, activeTurn.lastUpdate),
     );
   }
-  if (activeTurn && activeTurn.status !== "completed") {
+  if (activeTurn && !hasReply) {
     const uncertain = activeTurn.status === "unconfirmed" ||
       (activeTurn.deadlineAt !== undefined && activeTurn.deadlineAt <= Date.now());
     const update = uncertain ? UNCONFIRMED.reply : activeTurn.lastUpdate;
@@ -1890,9 +1907,7 @@ export async function piDurableAdmin(
   }
 
   if (event.type === "block_action" && event.action_id === "cancel_oauth" && isAdmin) {
-    if (pendingState?.revision && ctx.kv) {
-      await ctx.kv.compareAndDelete("pending_oauth", pendingState.revision);
-    }
+    const cancelled = await takePendingRevision(ctx, pendingState?.revision ?? null);
     const remainingOAuth = (await loadPendingVersioned(ctx, connection))?.session ?? null;
     return workspacePage(
       connection,
@@ -1902,10 +1917,9 @@ export async function piDurableAdmin(
       isAdmin,
       undefined,
       {
-        type: "info",
-        message: remainingOAuth
-          ? "A newer sign-in is still in progress."
-          : "Cancelled pending OAuth sign-in.",
+        type: cancelled ? "info" : "error",
+        message: cancelled ? "Cancelled pending OAuth sign-in."
+          : "The sign-in changed or is already finishing. Reload to check the result.",
       },
       remainingOAuth,
       1,
@@ -2218,7 +2232,7 @@ export async function piDurableAdmin(
     const pending = pendingState.session;
     const pendingRevision = pendingState.revision;
     const oauthError = async (message: string, clear: boolean): Promise<BlockResponse> => {
-      if (clear) await deletePendingRevision(ctx, pendingRevision);
+      if (clear) await takePendingRevision(ctx, pendingRevision);
       return workspacePage(
         connection,
         collections,
@@ -2336,12 +2350,10 @@ export async function piDurableAdmin(
       if (!credential) return oauthError("The token response did not include an access token.", false);
       const finished = await finishOAuth(ctx, connection, pending, pendingRevision, label, credential);
       if (finished.status !== "stored") {
-        return oauthError(
-          finished.status === "stale"
-            ? "A newer sign-in replaced this attempt."
-            : "Could not store the OAuth token. Try completing sign-in again.",
-          false,
-        );
+        return workspacePage(connection, collections, proposals, activeTurn, isAdmin, undefined,
+          { type: "error", message: finished.status === "stale"
+            ? "This sign-in is no longer active. Reload to check the current attempt."
+            : "Could not store the OAuth token. Start a new sign-in." }, null, 1);
       }
       const success =
         pending.providerId === "openai-codex"
@@ -2476,10 +2488,10 @@ export async function piDurableAdmin(
             type: "error",
             message:
               finished.status === "stale"
-                ? "A newer sign-in replaced this attempt."
-                : "Could not store the Anthropic OAuth token. Try again.",
+                ? "This sign-in is no longer active. Reload to check the current attempt."
+                : "Could not store the Anthropic OAuth token. Start a new sign-in.",
           },
-          pendingOAuth,
+          null,
           1,
         );
       }
@@ -2700,7 +2712,8 @@ export async function piDurableAdmin(
     const saved = await mutateKey<ActiveTurn>(ctx, "active_turn", current =>
       current?.turnId === turn.turnId ? { ...current, ...updated } : "keep",
     ).catch(() => "unavailable");
-    const answer = result.status === "completed" ? result.reply : undefined;
+    const answer = result.status === "completed" ? result.reply :
+      result.status === "truncated" ? `Truncated response · ${result.reply}` : undefined;
     // Keep a completed answer in the submitting request even if a different
     // prompt now owns the workspace. Never pair it with the other task's controls.
     if (saved === "unavailable") {
@@ -2716,10 +2729,10 @@ export async function piDurableAdmin(
           : `The active task changed. ${result.reply}`,
       });
     }
-    return workspacePage(current, collections, proposals, visible, isAdmin, answer,
+    return workspacePage(current, collections, proposals, visible, isAdmin, undefined,
       result.status === "completed"
         ? { type: "success", message: "Pi Assistant responded." }
-        : { type: "info", message: result.reply });
+        : { type: "info", message: result.status === "truncated" ? "The response was truncated." : result.reply });
   }
 
   return workspacePage(
