@@ -1205,6 +1205,51 @@ const testSubscription = {
   providerId: "anthropic", authType: "api_key", apiKey: "sample", label: "Example", connectedAt: "2026-01-01",
 };
 
+test("prompts fit the EmDash 1.8 Cloudflare budget even with refresh and settings retries", async () => {
+  for (const [expired, conflicts] of [[false, 0], [true, 0], [true, 4]]) {
+    let sends = 0;
+    let refreshes = 0;
+    const subscriptionAuth = expired
+      ? { providerId: "anthropic", authType: "oauth", access: "old", refresh: "sample", expires: 1, generation: 1 }
+      : testSubscription;
+    const host = connectedHost({ subscriptionAuth }, {
+      httpFetch: async url => {
+        if (url.endsWith("/auth/store")) return Response.json({ ok: true });
+        if (url.endsWith("/oauth/token")) {
+          refreshes++;
+          return Response.json({ access_token: "current", expires_in: 3600 });
+        }
+        sends++;
+        return Response.json({ content: [{ text: "Reply" }] });
+      },
+    });
+    let remaining = conflicts;
+    const write = host.ctx.settings.compareAndSet;
+    host.ctx.settings.compareAndSet = async (...args) => {
+      if (remaining === 0) return write(...args);
+      remaining--;
+      return { applied: false };
+    };
+    const calls = [];
+    for (const area of ["schema", "settings", "kv", "http"]) {
+      for (const [name, handler] of Object.entries(host.ctx[area])) {
+        host.ctx[area][name] = async (...args) => {
+          calls.push(`${area}.${name}`);
+          if (calls.length > 30) throw new Error("Cloudflare subrequest limit exceeded");
+          return handler(...args);
+        };
+      }
+    }
+    const result = await ask(host, "Check the draft");
+    assert.ok(calls.length <= 30, calls.join(", "));
+    assert.equal(result.toast.type, "success");
+    assert.equal(host.kv.get("active_turn").value.status, "completed");
+    assert.equal(remaining, 0);
+    assert.equal(refreshes, Number(expired));
+    assert.equal(sends, 1);
+  }
+});
+
 test("a delayed task reservation cannot send after the task or settings changed", async () => {
   for (const change of ["task", "settings"]) {
     let calls = 0;

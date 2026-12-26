@@ -6,6 +6,15 @@ contains the `@dinkuskit/pi` plugin and its `@dinkuskit/pi-worker` companion.
 The planned agent runtime uses [Pi Durable](https://earendil.com/posts/pi-durable-on-cloudflare/)
 on Cloudflare Workers and Durable Objects.
 
+## Host requirements
+
+Before installing or upgrading Pi, pin both `emdash` and
+`@emdash-cms/cloudflare` to **1.8.0** in the host site. Keep the Cloudflare
+sandbox's [30-subrequest limit](https://docs.emdashcms.com/deployment/plugin-sandbox/#resource-limits).
+The 10-call limit in the 1.4.0 adapter can interrupt a prompt before Pi
+saves the reply. The registry checks the advertised EmDash version.
+Check the adapter version and any custom limits in the host separately.
+
 ## Where work lives
 
 The [DinkusKit vision](https://github.com/dinkuskit/.github/blob/main/VISION.md)
