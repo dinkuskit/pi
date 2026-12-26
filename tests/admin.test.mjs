@@ -1205,6 +1205,20 @@ const testSubscription = {
   providerId: "anthropic", authType: "api_key", apiKey: "sample", label: "Example", connectedAt: "2026-01-01",
 };
 
+function meterPrompt(host) {
+  const calls = [];
+  for (const area of ["schema", "settings", "kv", "http"]) {
+    for (const [name, handler] of Object.entries(host.ctx[area])) {
+      host.ctx[area][name] = async (...args) => {
+        calls.push(`${area}.${name}`);
+        if (calls.length > 30) throw new Error("Cloudflare subrequest limit exceeded");
+        return handler(...args);
+      };
+    }
+  }
+  return calls;
+}
+
 test("prompts fit the EmDash 1.8 Cloudflare budget even with refresh and settings retries", async () => {
   for (const [expired, conflicts] of [[false, 0], [true, 0], [true, 4]]) {
     let sends = 0;
@@ -1230,16 +1244,7 @@ test("prompts fit the EmDash 1.8 Cloudflare budget even with refresh and setting
       remaining--;
       return { applied: false };
     };
-    const calls = [];
-    for (const area of ["schema", "settings", "kv", "http"]) {
-      for (const [name, handler] of Object.entries(host.ctx[area])) {
-        host.ctx[area][name] = async (...args) => {
-          calls.push(`${area}.${name}`);
-          if (calls.length > 30) throw new Error("Cloudflare subrequest limit exceeded");
-          return handler(...args);
-        };
-      }
-    }
+    const calls = meterPrompt(host);
     const result = await ask(host, "Check the draft");
     assert.ok(calls.length <= 30, calls.join(", "));
     assert.equal(result.toast.type, "success");
@@ -1247,6 +1252,37 @@ test("prompts fit the EmDash 1.8 Cloudflare budget even with refresh and setting
     assert.equal(remaining, 0);
     assert.equal(refreshes, Number(expired));
     assert.equal(sends, 1);
+  }
+});
+
+test("Codex reserves a reply save across refresh conflicts and model fallbacks", async () => {
+  for (const [claimConflicts, saveConflicts, expectedSends] of [[0, 0, 4], [1, 0, 3], [0, 4, 1], [4, 4, 0]]) {
+    const conflicts = [claimConflicts, saveConflicts];
+    let sends = 0;
+    const host = connectedHost({
+      model: "openai-codex/gpt-6.1-sol:high",
+      subscriptionAuth: { providerId: "openai-codex", authType: "oauth", access: "old", refresh: "sample", expires: 1 },
+    }, { httpFetch: async url => {
+      if (url.endsWith("/auth/store")) return Response.json({ ok: true });
+      if (url.endsWith("/oauth/token")) return Response.json({ access_token: "current", expires_in: 3600 });
+      if (++sends === 4) return new Response('data: {"type":"response.output_text.delta","delta":"Done"}\n\ndata: [DONE]');
+      return Response.json({ error: { code: "model_not_found" } }, { status: 404 });
+    } });
+    const write = host.ctx.settings.compareAndSet;
+    host.ctx.settings.compareAndSet = async (...args) => {
+      if (conflicts[0] > 0) {
+        conflicts[0]--;
+        return { applied: false };
+      }
+      conflicts.shift();
+      return write(...args);
+    };
+    const calls = meterPrompt(host);
+    const result = await ask(host, "Try supported models");
+    assert.ok(calls.length <= 30, calls.join(", "));
+    assert.equal(sends, expectedSends);
+    assert.equal(host.kv.get("active_turn")?.value.status, sends === 4 ? "completed" : sends ? "failed" : undefined);
+    if (!sends) assert.match(result.toast.message, /not sent/);
   }
 });
 
@@ -1365,6 +1401,48 @@ test("an exhausted Codex model fallback preserves the final rejection category",
   assert.equal(saved.status, "failed");
   assert.match(saved.lastUpdate, /HTTP 404/);
   assert.doesNotMatch(JSON.stringify(saved), /private-fixture/);
+});
+
+test("Codex saves completed refusals once and requires a terminal event", async () => {
+  for (const end of ["content", "both", "delta", "interrupted"]) {
+    const output = [{ content: [{ type: "refusal", refusal: "Cannot answer" }] }];
+    const events = end === "content" ? [] : [{ type: "response.refusal.delta", delta: "Cannot answer" }];
+    if (end !== "interrupted") {
+      events.push({ type: "response.completed", response: { model: "resolved-model", output: end === "delta" ? [] : output } });
+    }
+    const host = connectedHost({
+      model: "openai-codex/gpt-6.1-sol:high",
+      subscriptionAuth: { ...testSubscription, providerId: "openai-codex" },
+    }, { httpFetch: async () => new Response(events.map(e => "data: " + JSON.stringify(e)).join("\n")) });
+    await ask(host, "Diagnostic");
+    const saved = await host.ctx.kv.get("active_turn");
+    assert.equal(saved.status, end === "interrupted" ? "unconfirmed" : "completed");
+    if (end !== "interrupted") {
+      assert.equal(saved.lastUpdate, "Cannot answer");
+      assert.equal(saved.responseModel, "resolved-model");
+    }
+  }
+});
+
+test("a saved reply retains its responding model across a fallback and a settings change", async () => {
+  let calls = 0;
+  const host = connectedHost({
+    model: "openai-codex/gpt-6.1-sol:high",
+    subscriptionAuth: { ...testSubscription, providerId: "openai-codex" },
+  }, { httpFetch: async () => ++calls === 1
+    ? Response.json({ error: { code: "model_not_found" } }, { status: 404 })
+    : new Response('data: {"type":"response.output_text.delta","delta":"Done"}\n\ndata: [DONE]') });
+  const page = await ask(host, "Diagnostic");
+  assert.match(JSON.stringify(page.blocks), /Model Response \(gpt-5\.3-codex\)/);
+  const row = host.stored.get("connection");
+  row.value = JSON.stringify({ ...JSON.parse(row.value), model: "xai/grok-4.7:high" });
+  const reload = await admin(host.route({ type: "page_load" }), host.ctx);
+  assert.match(JSON.stringify(reload.blocks), /Model Response \(gpt-5\.3-codex\)/);
+  const legacy = await host.ctx.kv.get("active_turn");
+  delete legacy.responseModel;
+  await host.ctx.kv.set("active_turn", legacy);
+  const oldPage = await admin(host.route({ type: "page_load" }), host.ctx);
+  assert.match(JSON.stringify(oldPage.blocks), /Model Response"/);
 });
 
 test("Codex fallback must still own the task and cannot retry a billing refusal", async () => {

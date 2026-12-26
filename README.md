@@ -58,6 +58,12 @@ guidance for resolving issues such as insufficient credit or missing
 model access. It omits the raw error because providers may echo private
 prompt text or parts of a credential.
 
+For an unavailable Codex model, Pi may try another model if the task
+and connection are still current and enough calls remain to save the
+result. A saved reply shows the model reported by the provider, or the
+model used in that request if the provider omitted it. Older replies
+without a model keep a generic label.
+
 The settings record remains authoritative when the companion is offline.
 To keep provider credentials in the store, leave the Worker token blank.
 To sync copies, configure `PI_WORKER_TOKEN` on the Worker and enter the

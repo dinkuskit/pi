@@ -69,10 +69,10 @@ export class EmDashPiDurableAgent {
     if (request.method === "POST" && url.pathname === "/auth/store") {
       const body = await readJsonBody(request);
       if (!body) return Response.json({ ok: false, error: "INVALID_BODY" }, { status: 400 });
-      const providerId =
-        typeof body.providerId === "string" && body.providerId.length > 0
-          ? body.providerId
-          : "openai-codex";
+      const providerId = body.providerId === undefined ? "openai-codex" : body.providerId;
+      if (typeof providerId !== "string" || !providerId.trim() || providerId.trim() !== providerId) {
+        return Response.json({ ok: false, error: "INVALID_PROVIDER" }, { status: 400 });
+      }
       const authType =
         typeof body.authType === "string" && body.authType.length > 0 ? body.authType : "oauth";
       // Legacy clients omit the version. They may update legacy rows only.

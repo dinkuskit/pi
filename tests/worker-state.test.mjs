@@ -48,6 +48,18 @@ test("rejects a stale credential write and keeps the newer stored credential", a
   assert.deepEqual(JSON.parse(row.credential_json), { access: "newer" });
 });
 
+test("only an omitted provider defaults to the legacy Codex row", async t => {
+  const { agent, db } = createAgent(t);
+  assert.equal((await store(agent, { credential: { access: "original" }, writtenAt: 1 })).status, 200);
+  for (const providerId of ["", "  ", null, false, 7, {}]) {
+    assert.equal((await store(agent, { providerId, writtenAt: 2 })).status, 400);
+  }
+  const rows = db.prepare("SELECT provider_id, credential_json FROM subscription_auth").all();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].provider_id, "openai-codex");
+  assert.deepEqual(JSON.parse(rows[0].credential_json), { access: "original" });
+});
+
 test("returns a client error for an unreadable auth body instead of throwing", async t => {
   const { agent } = createAgent(t);
   const response = await agent.fetch(

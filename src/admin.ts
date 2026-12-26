@@ -71,6 +71,7 @@ export interface ActiveTurn {
   prompt: string;
   status: "running" | "steered" | "completed" | "failed" | "unconfirmed" | "truncated";
   lastUpdate: string;
+  responseModel?: string;
   deadlineAt?: number;
   note?: string;
 }
@@ -223,11 +224,18 @@ type ConnectionUpdate =
   | { action: "keep" }
   | { action: "abort" };
 
+// A prompt has one shared Cloudflare allowance. Settings conflicts cost
+// another read and write. Finish saving a rotated credential even if that
+// leaves too few calls to start inference.
+type PromptBudget = { spare: number };
+
 async function persistConnection(
   ctx: PluginContext,
   update: (current: PiDurableConnection | null) => ConnectionUpdate,
+  budget?: PromptBudget,
 ): Promise<{ status: "written" | "kept"; connection: PiDurableConnection } | { status: "aborted" }> {
   for (let attempt = 0; attempt < 5; attempt += 1) {
+    if (attempt > 0 && budget) budget.spare -= 2;
     const existing = await ctx.settings.getVersioned<string>("connection");
     const current = parseStoredConnection(existing?.value);
     const decision = update(current);
@@ -465,10 +473,15 @@ async function mutateKey<T>(
   ctx: PluginContext,
   key: string,
   update: (current: T | null) => KvMutation<T>,
+  budget?: PromptBudget,
 ): Promise<"stored" | "kept" | "deleted" | "unavailable"> {
   const kv = ctx.kv;
   if (!kv) return "unavailable";
   for (let attempt = 0; attempt < 5; attempt += 1) {
+    if (attempt > 0 && budget) {
+      if (budget.spare < 2) return "unavailable";
+      budget.spare -= 2;
+    }
     const row = await kv.getVersioned<T>(key);
     const current = row ? row.value : null;
     const revision = row?.revision ?? null;
@@ -676,20 +689,24 @@ async function clearRefreshClaim(
   ctx: PluginContext,
   connection: PiDurableConnection,
   claimId: string,
+  budget: PromptBudget,
 ): Promise<PiDurableConnection> {
   const saved = await persistConnection(ctx, current => {
     const auth = current?.subscriptionAuth;
     if (!auth?.refreshClaim || auth.refreshClaim.id !== claimId) return { action: "keep" };
     return { action: "write", value: { ...(current ?? connection), subscriptionAuth: withoutClaim(auth) } };
-  });
+  }, budget);
   return saved.status === "aborted" ? connection : saved.connection;
 }
 
 async function ensureFreshSubscription(
   ctx: PluginContext,
   connection: PiDurableConnection,
+  budget: PromptBudget,
 ): Promise<{ connection: PiDurableConnection; error?: string }> {
   if (!needsRefresh(connection.subscriptionAuth)) return { connection };
+  // Claim and save (two calls each), refresh, and check and sync the Worker.
+  budget.spare -= 7;
   const claimId = randomId();
   const until = Date.now() + REFRESH_CLAIM_MS;
   const claim = await persistConnection(ctx, current => {
@@ -703,7 +720,7 @@ async function ensureFreshSubscription(
       action: "write",
       value: { ...current, subscriptionAuth: { ...auth, refreshClaim: { id: claimId, until } } },
     };
-  });
+  }, budget);
   if (claim.status === "aborted") {
     return { connection, error: "Could not refresh the subscription token. Try again." };
   }
@@ -717,7 +734,7 @@ async function ensureFreshSubscription(
   try {
     const refreshed = await refreshFromProvider(ctx, auth.providerId, previousRefresh);
     if (!refreshed) {
-      const cleared = await clearRefreshClaim(ctx, claim.connection, claimId);
+      const cleared = await clearRefreshClaim(ctx, claim.connection, claimId, budget);
       if (auth.expires && Date.now() >= auth.expires) {
         return { connection: cleared, error: "Subscription token expired and refresh failed. Sign in again." };
       }
@@ -742,7 +759,7 @@ async function ensureFreshSubscription(
           }),
         },
       };
-    });
+    }, budget);
     if (saved.status === "aborted") {
       return {
         connection: claim.connection,
@@ -757,7 +774,7 @@ async function ensureFreshSubscription(
     }
     return { connection: saved.connection };
   } catch (err) {
-    const cleared = await clearRefreshClaim(ctx, claim.connection, claimId);
+    const cleared = await clearRefreshClaim(ctx, claim.connection, claimId, budget);
     return {
       connection: cleared,
       error: `Subscription refresh failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -783,9 +800,14 @@ function extractOpenAIAccountId(accessToken: string): string | undefined {
   }
 }
 
-function parseCodexStream(rawSse: string): TurnResult {
+function reportedModel(value: unknown, requested: string): string {
+  return typeof value === "string" && /^[a-zA-Z0-9_./:@-]{1,80}$/.test(value) ? value : requested;
+}
+
+function parseCodexStream(rawSse: string, requested: string): TurnResult {
   let deltas = "";
   let completedText = "";
+  let responseModel = requested;
   let finished = false;
   for (const line of rawSse.split("\n")) {
     const trimmed = line.trim();
@@ -798,15 +820,20 @@ function parseCodexStream(rawSse: string): TurnResult {
     if (!payload) continue;
     try {
       const evt = JSON.parse(payload) as Record<string, unknown>;
-      if (evt.type === "response.output_text.delta" && typeof evt.delta === "string") {
+      if ((evt.type === "response.output_text.delta" || evt.type === "response.refusal.delta") &&
+          typeof evt.delta === "string") {
         deltas += evt.delta;
+      } else if (evt.type === "response.refusal.done" && typeof evt.refusal === "string") {
+        if (!deltas) deltas = evt.refusal;
       } else if (evt.type === "response.completed" || evt.type === "response.done" ||
           evt.type === "response.incomplete") {
         const respObj = evt.response as {
           status?: string;
+          model?: string;
           incomplete_details?: { reason?: string };
           output?: Array<Record<string, unknown>>;
         } | undefined;
+        responseModel = reportedModel(respObj?.model, requested);
         const limited = respObj?.incomplete_details?.reason === "max_output_tokens";
         if (!limited && (evt.type === "response.incomplete" ||
             (respObj?.status && respObj.status !== "completed"))) return UNCONFIRMED;
@@ -817,6 +844,8 @@ function parseCodexStream(rawSse: string): TurnResult {
               for (const part of content) {
                 if ((!part.type || part.type === "output_text") && typeof part.text === "string") {
                   completedText += part.text;
+                } else if (part.type === "refusal" && typeof part.refusal === "string") {
+                  completedText += part.refusal;
                 }
               }
             }
@@ -824,7 +853,7 @@ function parseCodexStream(rawSse: string): TurnResult {
         }
         if (limited) {
           const reply = (completedText || deltas).trim();
-          return reply ? { status: "truncated", reply } : UNCONFIRMED;
+          return reply ? { status: "truncated", reply, responseModel } : UNCONFIRMED;
         }
         finished = true;
       } else if (evt.type === "error" || evt.error || evt.type === "response.failed") {
@@ -837,7 +866,7 @@ function parseCodexStream(rawSse: string): TurnResult {
     }
   }
   const reply = (completedText || deltas).trim();
-  return finished && reply ? { status: "completed", reply } : UNCONFIRMED;
+  return finished && reply ? { status: "completed", reply, responseModel } : UNCONFIRMED;
 }
 
 function providerMatchesModel(connection: PiDurableConnection): boolean {
@@ -845,7 +874,7 @@ function providerMatchesModel(connection: PiDurableConnection): boolean {
     connection.model.split("/")[0] === connection.subscriptionAuth.providerId;
 }
 
-type TurnResult = Pick<ActiveTurn, "status"> & { reply: string };
+type TurnResult = Pick<ActiveTurn, "status" | "responseModel"> & { reply: string };
 const UNCONFIRMED: TurnResult = {
   status: "unconfirmed",
   reply: "The provider may have received this prompt. Check before retrying to avoid sending it twice.",
@@ -959,12 +988,13 @@ async function executeModelTurn(
         }
         // An accepted prompt with a missing or partial stream must not
         // trigger another model request.
-        return parseCodexStream(await resp.text());
+        return parseCodexStream(await resp.text(), candidateModel);
       }
       return { status: "failed", reply: "OpenAI Codex rejected the request." };
     }
 
     if (subAuth.providerId === "anthropic") {
+      const model = "claude-sonnet-4-20250514";
       const resp = await pluginFetch(ctx, "https://api.anthropic.com/v1/messages", {
         method: "POST",
         headers: {
@@ -975,19 +1005,21 @@ async function executeModelTurn(
             : { "x-api-key": token }),
         },
         body: JSON.stringify({
-          model: "claude-sonnet-4-20250514",
+          model,
           max_tokens: 512,
           messages: [{ role: "user", content: prompt }],
         }),
       });
       if (!resp.ok) return providerFailure(resp);
-      const data = (await resp.json()) as { content?: Array<{ text?: string }>; stop_reason?: string };
+      const data = (await resp.json()) as { model?: string; content?: Array<{ text?: string }>; stop_reason?: string };
+      const responseModel = reportedModel(data.model, model);
       const text = data.content?.map(c => c.text ?? "").join("").trim();
-      if (text && data.stop_reason === "max_tokens") return { status: "truncated", reply: text };
-      return text ? { status: "completed", reply: text } : UNCONFIRMED;
+      if (text && data.stop_reason === "max_tokens") return { status: "truncated", reply: text, responseModel };
+      return text ? { status: "completed", reply: text, responseModel } : UNCONFIRMED;
     }
 
     if (subAuth.providerId === "xai") {
+      const model = "grok-3-mini";
       const resp = await pluginFetch(ctx, "https://api.x.ai/v1/chat/completions", {
         method: "POST",
         headers: {
@@ -995,18 +1027,20 @@ async function executeModelTurn(
           authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          model: "grok-3-mini",
+          model,
           messages: [{ role: "user", content: prompt }],
         }),
       });
       if (!resp.ok) return providerFailure(resp);
       const data = (await resp.json()) as {
+        model?: string;
         choices?: Array<{ message?: { content?: string }; finish_reason?: string }>;
       };
+      const responseModel = reportedModel(data.model, model);
       const choice = data.choices?.[0];
       const text = choice?.message?.content?.trim();
-      if (text && choice?.finish_reason === "length") return { status: "truncated", reply: text };
-      return text ? { status: "completed", reply: text } : UNCONFIRMED;
+      if (text && choice?.finish_reason === "length") return { status: "truncated", reply: text, responseModel };
+      return text ? { status: "completed", reply: text, responseModel } : UNCONFIRMED;
     }
   } catch {
     return UNCONFIRMED;
@@ -1398,11 +1432,10 @@ export function workspacePage(
     assistantRight.push(banner("alert", "Response truncated", "The model reached its output limit. This draft is incomplete."));
   }
   if (replyText) {
-    assistantRight.push(banner("default", `Model Response (${modelLabel})`, replyText));
+    assistantRight.push(banner("default", "Model Response", replyText));
   } else if (activeTurn && hasReply) {
-    assistantRight.push(
-      banner("default", `Model Response (${modelLabel})`, activeTurn.lastUpdate),
-    );
+    const model = reportedModel(activeTurn.responseModel, "");
+    assistantRight.push(banner("default", model ? `Model Response (${model})` : "Model Response", activeTurn.lastUpdate));
   }
   if (activeTurn && !hasReply) {
     const uncertain = activeTurn.status === "unconfirmed" ||
@@ -2679,10 +2712,17 @@ export async function piDurableAdmin(
     // Reserve this task before dispatch. A slower response may only complete
     // its own reservation, even if the next prompt has already been cleared.
     const seen = await ctx.kv.getVersioned<ActiveTurn>("active_turn");
-    const fresh = await ensureFreshSubscription(ctx, connection);
+    // The first attempt needs 14 bridge calls including reservation,
+    // dispatch checks, inference, conditional reply save and reload.
+    const budget = { spare: 30 - 14 };
+    const fresh = await ensureFreshSubscription(ctx, connection, budget);
     if (fresh.error) {
       return workspacePage(fresh.connection, collections, proposals, activeTurn, isAdmin,
         undefined, { type: "info", message: fresh.error });
+    }
+    if (budget.spare < 0) {
+      return workspacePage(fresh.connection, collections, proposals, activeTurn, isAdmin,
+        undefined, { type: "error", message: "Too many settings changes. The prompt was not sent. Try again." });
     }
     // Refresh can wait for Worker sync. Both previous snapshots may now be
     // obsolete. Read the current destination, then pin it across reservation.
@@ -2719,18 +2759,26 @@ export async function piDurableAdmin(
       const reason = "The task or connection changed. The prompt was not sent.";
       await mutateKey<ActiveTurn>(ctx, "active_turn", task =>
         task?.turnId === turn.turnId ? { ...task, deadlineAt: undefined, lastUpdate: reason } : "keep",
+        budget,
       ).catch(() => "unavailable");
       return taskError(reason);
     }
-    const result = await executeModelTurn(ctx, current, prompt, collections, canDispatch);
+    const result = await executeModelTurn(ctx, current, prompt, collections, async () => {
+      // Each fallback must recheck task and settings before the next HTTP call.
+      if (budget.spare < 3) return false;
+      budget.spare -= 3;
+      return canDispatch();
+    });
     const updated: ActiveTurn = {
       ...turn,
       status: result.status,
       deadlineAt: undefined,
       lastUpdate: result.reply,
+      responseModel: result.responseModel,
     };
     const saved = await mutateKey<ActiveTurn>(ctx, "active_turn", current =>
       current?.turnId === turn.turnId ? { ...current, ...updated } : "keep",
+      budget,
     ).catch(() => "unavailable");
     const answer = result.status === "completed" ? result.reply :
       result.status === "truncated" ? `Truncated response · ${result.reply}` : undefined;
