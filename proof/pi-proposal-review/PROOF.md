@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `273b692a102f0d4e88ad5aa225c37d61e22d231c`
+Head: `a4946746721c2538b20ee05043432e0980a48a81`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -11,8 +11,8 @@ copies and a change to the meaning of Meta sign-in fields.
 
 ## What passed
 
-- `bin/verify-pi quick` ran type checking, the registry build and 57 passing
-  tests with Node 24.22.1. The backend bundle was 48,146 bytes.
+- `bin/verify-pi quick` ran type checking, the registry build and 61 passing
+  tests with Node 24.22.1. The backend bundle was 48,964 bytes.
 - [Admin tests](../../tests/admin.test.mjs) exercised the compiled plugin
   against versioned store fixtures. Two competing reviews saved one
   decision. Rejecting every write did not show success. Losing a response
@@ -75,6 +75,17 @@ now preserves the newer key and session. Tests for all three device
 flows cover changes to Worker settings and cancellation of a newer
 sign-in. A failed attempt reservation makes no provider call. A missing
 counter recovers from the version on an existing session.
+
+Three mismatched model and provider combinations made no HTTP requests.
+A model change during token refresh prevented task reservation and
+inference. The matching Anthropic fixture still refreshed once. These
+tests address selection of the provider. They do not verify which models
+a live provider offers.
+
+Buttons from an older page could cancel or check a newer sign-in.
+Tests use the rendered buttons to verify that stale attempts leave the
+current session intact and make no request. The new buttons work for
+each device flow and for cancellation of a pending Claude sign-in.
 
 ## Repeat the upgrade
 
