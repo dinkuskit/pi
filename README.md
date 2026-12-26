@@ -75,6 +75,13 @@ Use **Read more** to page through long saved replies without contacting
 the provider again. When Codex exhausts its output limit before returning
 any text, the task suggests asking for a shorter response.
 
+If a reply arrives after a different task takes over, copy it before
+reloading. If the whole reply cannot fit on that screen, Pi keeps one
+separate copy per signed-in user in store storage. Use **Read more** to
+continue, then **Discard copy** to remove it. The next such copy replaces
+the previous one. If storage is unavailable, Pi warns when it can only
+display part of the answer.
+
 The settings record remains authoritative when the companion is offline.
 To keep provider credentials in the store, leave the Worker token blank.
 To sync copies, configure `PI_WORKER_TOKEN` on the Worker and enter the

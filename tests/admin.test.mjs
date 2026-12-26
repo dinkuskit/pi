@@ -184,7 +184,7 @@ test("stores steering notes locally and supports enabled editor collections", as
   assert.equal(pagesPanel.blocks.some(b => b.type === "form" && b.block_id === "pi-entry-form"), true);
 });
 
-test("supports Subscription & OAuth sign-in and credential sync from the admin panel", async () => {
+test("the admin reports a local credential save without claiming a live connection", async () => {
   const { ctx, route } = createHost({
     role: 50,
     initialConnection: {
@@ -211,7 +211,8 @@ test("supports Subscription & OAuth sign-in and credential sync from the admin p
   assert.equal(savedKey.toast?.type, "success");
   const statsBlock = savedKey.blocks.find(b => b.type === "stats");
   assert.ok(statsBlock);
-  assert.match(String(statsBlock.items[0].value), /Connected/);
+  assert.equal(statsBlock.items[0].value, "Saved (openai-codex)");
+  assert.match(savedKey.toast.message, /saved.*locally/i);
 });
 
 function connectedHost(overrides = {}, options = {}) {
@@ -510,6 +511,14 @@ test("sends a prompt to the signed-in provider and refreshes an expired Anthropi
   assert.equal(stored.subscriptionAuth.writtenAt, syncedVersion);
 });
 
+test("provider setup distinguishes this plugin from Pi login and makes no billing promise", async () => {
+  const host = connectedHost();
+  const page = await admin(host.route({ type: "page_load" }), host.ctx);
+  const text = JSON.stringify(page.blocks);
+  assert.match(text, /separately from Pi’s \/login/);
+  assert.doesNotMatch(text, /auth\.json|no separate API billing|using @earendil-works\/pi-ai OAuth/);
+});
+
 test("preserves Meta OAuth field meanings on device sign-in", async () => {
   const calls = [];
   const { ctx, route } = connectedHost(
@@ -543,6 +552,7 @@ test("preserves Meta OAuth field meanings on device sign-in", async () => {
   const stored = JSON.parse(await ctx.settings.get("connection"));
   assert.equal(stored.subscriptionAuth.access, "identity-token");
   assert.equal(stored.subscriptionAuth.refresh, "refresh-only");
+  assert.match(response.toast.message, /Muse chat is not available/);
   assert.equal(calls.includes("https://api.meta.ai/muse-code/key"), false);
 });
 
@@ -1920,6 +1930,81 @@ test("explicit OAuth denial and expiry override OpenAI pending status codes", as
     assert.equal(result.toast?.type, error ? "error" : "info");
     assert.equal(Boolean(await host.ctx.kv.get("pending_oauth")), !error);
   }
+});
+
+test("long replies stay readable after supersession or a failed active-task save", async () => {
+  for (const displaced of [true, false]) {
+    for (const text of ["🌿".repeat(23_000), "X".repeat(300_000) + "end"]) {
+      let sends = 0;
+      const host = connectedHost({ subscriptionAuth: testSubscription }, {
+        httpFetch: async () => {
+          sends++;
+          if (displaced) {
+            await host.ctx.kv.set("active_turn", { turnId: "next", prompt: "Other", status: "running", lastUpdate: "Waiting" });
+          } else {
+            host.ctx.kv.compareAndSet = async () => ({ applied: false });
+          }
+          return Response.json({ content: [{ text }] });
+        },
+      });
+      let page = await ask(host, "Original");
+      const active = await host.ctx.kv.get("active_turn");
+      assert.equal(active.prompt, displaced ? "Other" : "Original");
+      let received = "";
+      let discard;
+      for (let i = 0; i < 8; i++) {
+        assert.equal(validateBlockResponse(page).valid, true);
+        const column = page.blocks.find(b => b.type === "tab").panels[0].blocks.find(b => b.type === "columns").columns[1];
+        received += column.filter(b => b.title === "Model Response").map(b => b.description).join("");
+        const buttons = column.flatMap(b => b.elements ?? []);
+        assert.equal(buttons.some(b => b.action_id === "check_status"), false);
+        const more = buttons.find(b => b.label === "Read more");
+        discard = buttons.find(b => b.label === "Discard copy");
+        if (!more) break;
+        const action = { type: "block_action", action_id: more.action_id, value: more.value };
+        const other = host.route(action);
+        other.user.id = "u2";
+        assert.equal((await admin(other, host.ctx)).toast.type, "error");
+        page = await admin(host.route(action), host.ctx);
+      }
+      assert.ok(received === text);
+      if (discard) {
+        const clear = { type: "block_action", action_id: discard.action_id, value: discard.value };
+        assert.equal((await admin(host.route(clear), host.ctx)).toast.type, "success");
+        assert.equal((await admin(host.route(clear), host.ctx)).toast.type, "error");
+      }
+      assert.equal(sends, 1);
+      assert.deepEqual(await host.ctx.kv.get("active_turn"), active);
+    }
+  }
+});
+
+test("the last fallback can still recover a displaced reply within 30 calls", async () => {
+  let sends = 0;
+  const host = connectedHost({
+    model: "openai-codex/gpt-6.1-sol:high",
+    subscriptionAuth: { providerId: "openai-codex", authType: "oauth", access: "old", refresh: "sample", expires: 1 },
+  }, { httpFetch: async url => {
+    if (url.endsWith("/auth/store")) return Response.json({ ok: true, providerId: "openai-codex", authType: "oauth" });
+    if (url.endsWith("/oauth/token")) return Response.json({ access_token: "current", expires_in: 3600 });
+    if (++sends < 4) return Response.json({ error: { code: "model_not_found" } }, { status: 404 });
+    const delta = { type: "response.output_text.delta", delta: "D".repeat(160_000) };
+    return new Response("data: " + JSON.stringify(delta) + "\n\ndata: [DONE]");
+  } });
+  const write = host.ctx.kv.compareAndSet;
+  const replace = host.ctx.kv.set;
+  host.ctx.kv.compareAndSet = async (...args) => {
+    const saved = await write(...args);
+    if (args[2].status === "completed") await replace("active_turn", { turnId: "next", status: "running" });
+    return saved;
+  };
+  const calls = meterPrompt(host);
+  const page = await ask(host, "Original");
+  assert.equal(sends, 4);
+  assert.ok(calls.length <= 30);
+  assert.equal(host.kv.get("active_turn").value.turnId, "next");
+  assert.match(JSON.stringify(page.blocks), /Read more/);
+  assert.equal(validateBlockResponse(page).valid, true);
 });
 
 test("a lost reply save reports uncertainty and never calls the provider twice", async () => {

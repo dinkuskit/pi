@@ -1356,13 +1356,50 @@ export function setupPage(
   return { blocks };
 }
 
+type RecoveryCopy = { turnId: string; text: string };
+
+// An answer can arrive after another browser has taken the active slot.
+// Fit two blocks inline if possible. Only larger replies need a separate copy.
+async function detachedReply(
+  ctx: PluginContext, key: string | undefined, copy: RecoveryCopy, offset = 0,
+): Promise<Block[]> {
+  const blocks: Block[] = [];
+  let position = offset;
+  let bytes = 0;
+  while (position < copy.text.length && blocks.length < 2) {
+    const part = replyPart(copy.text.slice(position));
+    bytes += new TextEncoder().encode(JSON.stringify(part)).length;
+    if (bytes > 144 * 1024 && blocks.length) break;
+    blocks.push({ type: "banner", variant: "default", title: "Model Response", description: part });
+    position += part.length;
+  }
+  const more = position < copy.text.length;
+  if (!more && !offset) return blocks;
+  if (!offset) {
+    const stored = key && ctx.kv && await ctx.kv.set(key, copy).then(() => true, () => false);
+    if (!stored) {
+      blocks.push(context("Storage unavailable. Only part of the reply fits here. Copy the visible text before leaving."));
+      return blocks;
+    }
+  }
+  if (more) blocks.push(context("Copy each part before continuing. Only your latest overflow copy is retained."));
+  blocks.push({
+    type: "actions",
+    elements: [
+      ...(more ? [{ type: "button" as const, label: "Read more", action_id: `copy_part_${position}`, value: copy.turnId }] : []),
+      { type: "button", label: "Discard copy", action_id: "discard_copy", value: copy.turnId },
+    ],
+  });
+  return blocks;
+}
+
 export function workspacePage(
   connection: PiDurableConnection,
   collections: Array<{ slug: string; label: string }>,
   proposals: ProposalQueue,
   activeTurn: ActiveTurn | null,
   isAdmin: boolean,
-  replyText?: string,
+  replyBlocks?: Block[],
   toast?: BlockResponse["toast"],
   pendingOAuth?: PendingOAuthSession | null,
   defaultTab?: number,
@@ -1385,9 +1422,9 @@ export function workspacePage(
       items: [
         {
           label: "Subscription Auth",
-          value: subAuth ? `Connected (${subAuth.label})` : "Not Signed In",
+          value: subAuth ? `Saved (${subAuth.label})` : "Not Signed In",
           description: subAuth
-            ? `Saved via ${subAuth.authType === "oauth" ? "Pi OAuth" : "API Key"}`
+            ? `Saved via ${subAuth.authType === "oauth" ? "provider sign-in" : "API key"}`
             : "Open 'Subscription & OAuth' tab to sign in",
           trend: subAuth ? "up" : "down",
         },
@@ -1415,16 +1452,16 @@ export function workspacePage(
     blocks.push(
       banner(
         "alert",
-        "Worker connected — sign in to your Pi subscription next",
-        "Your Cloudflare Worker is connected, but your model subscription is not authenticated yet. Use the 'Subscription & OAuth' tab below to sign in with OpenAI ChatGPT/Codex, Anthropic Claude Pro/Max, or xAI Grok.",
+        "Connect a provider",
+        "An administrator can connect a provider under Subscription & OAuth.",
       ),
     );
   } else if (!subAuth.access && !subAuth.apiKey) {
     blocks.push(
       banner(
         "alert",
-        "Click 'Sign in with OpenAI' once more in 'Subscription & OAuth' to cache your live token",
-        "Your subscription was verified before local encrypted token caching was enabled. Re-verify once in the 'Subscription & OAuth' tab so 'Send to Pi' streams live model responses.",
+        "Sign in again",
+        "Ask an administrator to reconnect this provider under Subscription & OAuth.",
       ),
     );
   }
@@ -1454,8 +1491,8 @@ export function workspacePage(
   if (activeTurn?.status === "truncated") {
     assistantRight.push(banner("alert", "Response truncated", "The model reached its output limit. This draft is incomplete."));
   }
-  if (replyText) {
-    assistantRight.push(banner("default", "Model Response", replyText));
+  if (replyBlocks) {
+    assistantRight.push(...replyBlocks);
   } else if (activeTurn && hasReply) {
     const model = reportedModel(activeTurn.responseModel, "");
     const part = replyPart(activeTurn.lastUpdate.slice(replyOffset));
@@ -1511,7 +1548,7 @@ export function workspacePage(
         style: "primary",
       }],
     });
-  } else if (!replyText) {
+  } else if (!replyBlocks) {
     assistantRight.push({
       type: "empty",
       size: "sm",
@@ -1623,7 +1660,7 @@ export function workspacePage(
       banner(
         "default",
         `Subscription saved — ${subAuth.label}`,
-        `Connected via ${subAuth.authType === "oauth" ? "Pi OAuth" : "API Key"} (${subAuth.connectedAt}). Model availability depends on your provider.`,
+        `Saved via ${subAuth.authType === "oauth" ? "provider sign-in" : "API key"} (${subAuth.connectedAt}). Model availability depends on your provider.`,
       ),
     );
   }
@@ -1634,7 +1671,7 @@ export function workspacePage(
         size: "sm",
         title: `1. Copy Code & Authorize (${pendingOAuth.providerId})`,
         description:
-          "1) Click the copy icon to copy the code. 2) Click 'Open Sign-In Page' and approve in that browser tab (note: OpenAI's device page will NOT auto-redirect back here). 3) Return to this tab and click 'Complete OAuth Sign-In'.",
+          "Copy the code and open the sign-in page. Approve the request there, then return here and select Complete OAuth Sign-In.",
         command_line: pendingOAuth.userCode,
         actions: [
           {
@@ -1700,9 +1737,9 @@ export function workspacePage(
     }
   } else {
     oauthLeftBlocks.push(
-      header("Option 1 — 1-Click Pi Subscription OAuth"),
+      header("Connect a provider"),
       context(
-        "Authenticate your existing AI subscription directly from EmDash using @earendil-works/pi-ai OAuth (no separate API billing needed).",
+        "This experimental plugin handles provider sign-in separately from Pi’s /login. Usage and billing depend on your provider. Meta sign-in does not enable Muse chat yet.",
       ),
       {
         type: "actions",
@@ -1739,7 +1776,7 @@ export function workspacePage(
   const oauthRightBlocks: Block[] = [
     header("Option 2 — Paste API Key or Token Directly"),
     context(
-      "Prefer a direct API key (OpenAI, Anthropic, Gemini, xAI) or a token from ~/.pi/agent/auth.json? Save it directly to your Worker here.",
+      "The store saves this credential. If Worker sync is configured, the store also sends a copy to your Worker. API usage may be billed separately.",
     ),
     {
       type: "form",
@@ -1985,10 +2022,12 @@ export async function piDurableAdmin(
   }
 
   const proposals = await loadProposals(ctx);
-  const activeTurn = await loadActiveTurn(ctx);
+  const asking = event.type === "form_submit" && event.action_id === "ask_agent";
+  // A prompt reads the versioned task below. Avoid a duplicate read to
+  // reserve one call for a displaced reply, even after model fallbacks.
+  const activeTurn = asking ? null : await loadActiveTurn(ctx);
   // A prompt doesn't use the pending sign-in. Save that bridge call for the legacy queue.
-  const pendingState = event.type === "form_submit" && event.action_id === "ask_agent"
-    ? null : await loadPendingVersioned(ctx, connection);
+  const pendingState = asking ? null : await loadPendingVersioned(ctx, connection);
   const pendingOAuth = pendingState?.session ?? null;
 
   if (isAdmin && event.type === "block_action" &&
@@ -2453,7 +2492,7 @@ export async function piDurableAdmin(
           ? "Signed in with OpenAI (ChatGPT Plus/Pro) and cached encrypted OAuth token!"
           : pending.providerId === "xai"
             ? "Signed in with xAI (SuperGrok) and cached encrypted OAuth token!"
-            : "Signed in with Meta Muse and cached encrypted OAuth token!";
+            : "Meta sign-in saved. Muse chat is not available yet.";
       return workspacePage(
         finished.connection,
         collections,
@@ -2713,6 +2752,26 @@ export async function piDurableAdmin(
     workspacePage(connection, collections, proposals, await loadActiveTurn(ctx).catch(() => null),
       isAdmin, undefined, { type: "error", message });
 
+  const copyKey = route.user?.id ? `reply_copy:${route.user.id}` : undefined;
+  if (event.type === "block_action" &&
+      (event.action_id === "discard_copy" || event.action_id.startsWith("copy_part_"))) {
+    if (!copyKey || !ctx.kv) return taskError("Reply storage is unavailable.");
+    const row = await ctx.kv.getVersioned<RecoveryCopy>(copyKey).catch(() => null);
+    if (!row || row.value.turnId !== event.value) return taskError("That reply copy is no longer available.");
+    if (event.action_id === "discard_copy") {
+      const removed = await ctx.kv.compareAndDelete(copyKey, row.revision).catch(() => null);
+      if (!removed?.applied) return taskError("Could not confirm removal of this reply copy.");
+      return workspacePage(connection, collections, proposals, activeTurn, isAdmin, undefined,
+        { type: "success", message: "Reply copy discarded." });
+    }
+    const offset = Number(event.action_id.slice("copy_part_".length));
+    if (!Number.isSafeInteger(offset) || offset <= 0 || offset >= row.value.text.length) {
+      return taskError("Invalid reply position.");
+    }
+    return workspacePage(connection, collections, proposals, null, isAdmin,
+      await detachedReply(ctx, copyKey, row.value, offset));
+  }
+
   if (event.type === "block_action" && event.action_id.startsWith("reply_part_")) {
     const offset = Number(event.action_id.slice("reply_part_".length));
     if (!activeTurn || event.value !== activeTurn.turnId ||
@@ -2763,16 +2822,16 @@ export async function piDurableAdmin(
     // Reserve this task before dispatch. A slower response may only complete
     // its own reservation, even if the next prompt has already been cleared.
     const seen = await ctx.kv.getVersioned<ActiveTurn>("active_turn");
-    // The first attempt needs 14 bridge calls including reservation,
-    // dispatch checks, inference, conditional reply save and reload.
+    // Reserve 13 calls for the first attempt through reload plus one
+    // for a separate reply copy if another task takes over.
     const budget = { spare: 30 - 14 };
     const fresh = await ensureFreshSubscription(ctx, connection, budget);
     if (fresh.error) {
-      return workspacePage(fresh.connection, collections, proposals, activeTurn, isAdmin,
+      return workspacePage(fresh.connection, collections, proposals, seen?.value ?? null, isAdmin,
         undefined, { type: "info", message: fresh.error });
     }
     if (budget.spare < 0) {
-      return workspacePage(fresh.connection, collections, proposals, activeTurn, isAdmin,
+      return workspacePage(fresh.connection, collections, proposals, seen?.value ?? null, isAdmin,
         undefined, { type: "error", message: "Too many settings changes. The prompt was not sent. Try again." });
     }
     // Refresh can wait for Worker sync. Both previous snapshots may now be
@@ -2835,16 +2894,14 @@ export async function piDurableAdmin(
       result.status === "truncated" ? `Truncated response · ${result.reply}` : undefined;
     // Keep a completed answer in the submitting request even if a different
     // prompt now owns the workspace. Never pair it with the other task's controls.
-    if (saved === "unavailable") {
-      return workspacePage(current, collections, proposals, null, isAdmin, answer, {
-        type: "error", message: "Could not confirm that the reply was saved. Check the task before retrying.",
-      });
-    }
     const visible = saved === "stored" ? await loadActiveTurn(ctx).catch(() => updated) : null;
     if (visible?.turnId !== turn.turnId) {
-      return workspacePage(current, collections, proposals, null, isAdmin, answer, {
+      const blocks = answer ? await detachedReply(ctx, copyKey, { turnId: turn.turnId, text: answer }) : undefined;
+      return workspacePage(current, collections, proposals, null, isAdmin, blocks, saved === "unavailable" ? {
+        type: "error", message: "Could not confirm that the reply was saved to the task. Check before retrying.",
+      } : {
         type: "info", message: answer
-          ? "The active task changed. This reply is only shown here. Copy it before reloading."
+          ? "The active task changed. Copy this reply before reloading."
           : `The active task changed. ${result.reply}`,
       });
     }
