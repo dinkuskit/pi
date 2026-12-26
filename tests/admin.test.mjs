@@ -585,9 +585,13 @@ test("does not let a late prompt completion overwrite a newer active turn", asyn
   );
   assert.match(JSON.stringify(second), /Prompt B/);
   releaseFirst();
-  await first;
+  const original = await first;
+  assert.match(JSON.stringify(original.blocks), /reply-1/);
+  assert.doesNotMatch(JSON.stringify(original.blocks), /Prompt B|reply-2/);
+  assert.match(original.toast.message, /task changed/i);
   const turn = await ctx.kv.get("active_turn");
   assert.equal(turn.prompt, "Prompt B");
+  assert.equal(turn.lastUpdate, "reply-2");
 });
 
 test("applies both concurrent proposal decisions instead of restoring a stale queue", async () => {
@@ -1275,6 +1279,67 @@ test("confirmed replies and explicit refusals stay distinct from uncertain deliv
   }
 });
 
+test("provider rejections keep safe recovery guidance on reload without echoing the response", async () => {
+  for (const [code, detail, recovery] of [
+    [400, "Your credit balance is too low", /credit balance.*billing/i],
+    [400, "invalid_request_error", /invalid request.*check/i],
+    [401, "authentication_error", /authentication.*sign in/i],
+    [403, "permission_error", /permission.*access/i],
+    [429, "rate_limit_error", /rate limit.*wait/i],
+    [400, "context_length_exceeded", /too long.*shorten/i],
+  ]) {
+    const host = connectedHost({ subscriptionAuth: testSubscription }, {
+      httpFetch: async () => Response.json({ error: { message: detail + " private-fixture" } }, { status: code }),
+    });
+    const result = await ask(host, "Diagnostic");
+    const reload = await admin(host.route({ type: "page_load" }), host.ctx);
+    const saved = await host.ctx.kv.get("active_turn");
+    assert.equal(saved.status, "failed");
+    for (const visible of [result.toast.message, saved.lastUpdate, JSON.stringify(reload.blocks)]) {
+      assert.match(visible, recovery);
+      assert.doesNotMatch(visible, /private-fixture/);
+    }
+  }
+});
+
+test("an exhausted Codex model fallback preserves the final rejection category", async () => {
+  let calls = 0;
+  const host = connectedHost({
+    model: "openai-codex/gpt-6.1-sol:high",
+    subscriptionAuth: { ...testSubscription, providerId: "openai-codex" },
+  }, {
+    httpFetch: async () => {
+      calls++;
+      return Response.json({ error: { code: "model_not_found", message: "private-fixture" } }, { status: 404 });
+    },
+  });
+  const result = await ask(host, "Diagnostic");
+  assert.ok(calls > 1);
+  assert.match(result.toast.message, /model.*unavailable.*select/i);
+  const saved = await host.ctx.kv.get("active_turn");
+  assert.equal(saved.status, "failed");
+  assert.match(saved.lastUpdate, /HTTP 404/);
+  assert.doesNotMatch(JSON.stringify(saved), /private-fixture/);
+});
+
+test("Codex fallback must still own the task and cannot retry a billing refusal", async () => {
+  for (const reason of ["billing", "cleared", "disconnected"]) {
+    let calls = 0;
+    const host = connectedHost({
+      model: "openai-codex/gpt-6.1-sol:high",
+      subscriptionAuth: { ...testSubscription, providerId: "openai-codex" },
+    }, { httpFetch: async () => {
+      calls++;
+      if (reason === "billing") return Response.json({ error: { code: "billing_error" } }, { status: 400 });
+      if (reason === "cleared") await host.ctx.kv.delete("active_turn");
+      else await host.ctx.settings.delete("connection");
+      return Response.json({ error: { code: "model_not_found" } }, { status: 404 });
+    } });
+    await ask(host, "Diagnostic");
+    assert.equal(calls, 1, reason);
+  }
+});
+
 test("a prompt past its deadline warns on reload without retrying or losing a late reply", async () => {
   const started = Promise.withResolvers();
   const reply = Promise.withResolvers();
@@ -1318,6 +1383,8 @@ test("a new prompt owns the task even when the preceding response arrives first"
   replies[1].resolve(Response.json({ content: [{ text: "second reply" }] }));
   const latest = await second;
   assert.notEqual(late.toast?.type, "success");
+  assert.match(JSON.stringify(late.blocks), /first reply/);
+  assert.doesNotMatch(JSON.stringify(latest.blocks), /first reply/);
   assert.equal(latest.toast?.type, "success");
   assert.equal((await host.ctx.kv.get("active_turn")).prompt, "Second");
   const third = ask(host, "Third");
@@ -1358,6 +1425,20 @@ test("failed generation allocation leaves the existing credential replaceable", 
   host.ctx.kv.compareAndSet = set;
   assert.equal((await saveKey(host, "new")).toast?.type, "success");
   assert.equal((await auth()).generation, previous.generation + 1);
+});
+
+test("Worker sync requests reject redirects and keep the local save if the endpoint refuses", async () => {
+  const modes = [];
+  const host = connectedHost({}, {
+    httpFetch: async (_, init) => {
+      modes.push(init.redirect);
+      throw new TypeError("Redirect refused");
+    },
+  });
+  const page = await saveKey(host, "sample");
+  assert.deepEqual(modes, ["error"]);
+  assert.match(page.toast.message, /saved.*locally/i);
+  assert.equal(JSON.parse(await host.ctx.settings.get("connection")).subscriptionAuth.apiKey, "sample");
 });
 
 test("a delayed settings response only sends the current credential to the Worker", async () => {

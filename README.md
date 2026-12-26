@@ -44,6 +44,10 @@ If a provider times out or returns an incomplete response, Pi saves
 **Outcome unconfirmed**. Reloading also shows that warning when a request
 is still waiting after 30 seconds. Check the task before sending it again.
 The provider may already have accepted it. Pi never retries on reload.
+When a provider rejects the request, the task keeps the HTTP status and
+guidance for resolving issues such as insufficient credit or missing
+model access. It omits the raw error because providers may echo private
+prompt text or parts of a credential.
 
 The settings record remains authoritative when the companion is offline.
 To keep provider credentials in the store, leave the Worker token blank.

@@ -316,10 +316,13 @@ async function pluginFetch(
   url: string,
   init: RequestInit,
 ): Promise<Response> {
+  // Worker and provider POSTs may contain private data in the body.
+  // Only the originally selected endpoint should receive the request.
+  const request: RequestInit = { ...init, redirect: "error" };
   if (ctx.http?.fetch) {
-    return ctx.http.fetch(url, init);
+    return ctx.http.fetch(url, request);
   }
-  return fetch(url, init);
+  return fetch(url, request);
 }
 
 const WORKER_SYNC_TIMEOUT_MS = 1_000;
@@ -827,18 +830,42 @@ const UNCONFIRMED: TurnResult = {
   reply: "The provider may have received this prompt. Check before retrying to avoid sending it twice.",
 };
 
-function providerFailure(response: Response): TurnResult {
-  if (response.status >= 400 && response.status < 500 && response.status !== 408) {
-    return { status: "failed", reply: `The provider rejected the request (HTTP ${response.status}).` };
+async function providerFailure(response: Response): Promise<TurnResult & { modelUnavailable?: boolean }> {
+  const { status } = response;
+  if (status < 400 || status >= 500 || status === 408) return UNCONFIRMED;
+  // Classify locally. Provider messages can quote the submitted text or key.
+  // Only our own recovery instructions and the HTTP status leave this helper.
+  const body = await readJsonObject(response);
+  const error = body?.error;
+  const detail = error && typeof error === "object" ? error as Record<string, unknown> : body;
+  const reason = [detail?.code, detail?.type, detail?.message, error]
+    .filter(field => typeof field === "string").join(" ").toLowerCase().replace(/[_-]/g, " ");
+  const failed = (message: string): TurnResult => ({ status: "failed", reply: `${message} (HTTP ${status})` });
+  if (status === 401 || /authentication|invalid api key/.test(reason)) {
+    return failed("Authentication failed. Sign in again or check the provider key.");
   }
-  return UNCONFIRMED;
+  if (status === 402 || /credit balance|billing|insufficient (credits|quota)/.test(reason)) {
+    return failed("Check the provider credit balance and billing settings before retrying.");
+  }
+  if (status === 403 || /permission/.test(reason)) {
+    return failed("Permission denied. Check access to this model in the provider account.");
+  }
+  if (status === 429) return failed("Provider rate limit reached. Wait before retrying.");
+  if (status === 413 || /context length|too many tokens|prompt is too long/.test(reason)) {
+    return failed("The request is too long. Shorten the prompt before retrying.");
+  }
+  if (status === 404 || /model (not found|is not supported|is unavailable)|unsupported model/.test(reason)) {
+    return { ...failed("The model is unavailable. Select a supported model and check access."), modelUnavailable: true };
+  }
+  return failed("Invalid request. Check the selected model and prompt before retrying.");
 }
 
 async function executeModelTurn(
   ctx: PluginContext,
   connection: PiDurableConnection,
   prompt: string,
-  collections: Array<{ slug: string; label: string }> = [],
+  collections: Array<{ slug: string; label: string }>,
+  canDispatch: () => Promise<boolean>,
 ): Promise<TurnResult> {
   const subAuth = connection.subscriptionAuth;
   if (!subAuth) {
@@ -896,8 +923,11 @@ async function executeModelTurn(
             text: { verbosity: "low" },
           }),
         });
-        if (resp.status === 400 || resp.status === 404) continue;
-        if (!resp.ok) return providerFailure(resp);
+        if (!resp.ok) {
+          const failure = await providerFailure(resp);
+          if (failure.modelUnavailable && candidateModel !== candidates.at(-1) && await canDispatch()) continue;
+          return failure;
+        }
         // An accepted prompt with a missing or partial stream must not
         // trigger another model request.
         const reply = parseCodexSSEText(await resp.text());
@@ -2645,19 +2675,22 @@ export async function piDurableAdmin(
     const reserved = await ctx.kv.compareAndSet("active_turn", seen?.revision ?? null, turn)
       .catch(() => null);
     if (!reserved?.applied) return taskError("Could not reserve the task. The prompt was not sent.");
-    const [owner, latest] = await Promise.all([
-      loadActiveTurn(ctx),
-      ctx.settings.getVersioned<string>("connection"),
-    ]).catch(() => [null, null] as const);
-    if (owner?.turnId !== turn.turnId || latest?.revision !== settings.revision ||
-        (turn.deadlineAt !== undefined && turn.deadlineAt <= Date.now())) {
+    const canDispatch = async () => {
+      const [owner, latest] = await Promise.all([
+        loadActiveTurn(ctx),
+        ctx.settings.getVersioned<string>("connection"),
+      ]).catch(() => [null, null] as const);
+      return owner?.turnId === turn.turnId && latest?.revision === settings.revision &&
+        (turn.deadlineAt === undefined || turn.deadlineAt > Date.now());
+    };
+    if (!await canDispatch()) {
       const reason = "The task or connection changed. The prompt was not sent.";
       await mutateKey<ActiveTurn>(ctx, "active_turn", task =>
         task?.turnId === turn.turnId ? { ...task, deadlineAt: undefined, lastUpdate: reason } : "keep",
       ).catch(() => "unavailable");
       return taskError(reason);
     }
-    const result = await executeModelTurn(ctx, current, prompt, collections);
+    const result = await executeModelTurn(ctx, current, prompt, collections, canDispatch);
     const updated: ActiveTurn = {
       ...turn,
       status: result.status,
@@ -2668,17 +2701,21 @@ export async function piDurableAdmin(
       current?.turnId === turn.turnId ? { ...current, ...updated } : "keep",
     ).catch(() => "unavailable");
     const answer = result.status === "completed" ? result.reply : undefined;
-    if (saved !== "stored") {
-      return workspacePage(current, collections, proposals,
-        await loadActiveTurn(ctx).catch(() => null), isAdmin, saved === "kept" ? undefined : answer, {
-          type: "error",
-          message: saved === "kept"
-            ? "The active task changed. Its current state was preserved."
-            : "Could not confirm that the reply was saved. Check the task before retrying.",
-        });
+    // Keep a completed answer in the submitting request even if a different
+    // prompt now owns the workspace. Never pair it with the other task's controls.
+    if (saved === "unavailable") {
+      return workspacePage(current, collections, proposals, null, isAdmin, answer, {
+        type: "error", message: "Could not confirm that the reply was saved. Check the task before retrying.",
+      });
     }
-    const visible = await loadActiveTurn(ctx).catch(() => updated);
-    if (visible?.turnId !== turn.turnId) return taskError("The active task has changed.");
+    const visible = saved === "stored" ? await loadActiveTurn(ctx).catch(() => updated) : null;
+    if (visible?.turnId !== turn.turnId) {
+      return workspacePage(current, collections, proposals, null, isAdmin, answer, {
+        type: "info", message: answer
+          ? "The active task changed. This reply is only shown here. Copy it before reloading."
+          : `The active task changed. ${result.reply}`,
+      });
+    }
     return workspacePage(current, collections, proposals, visible, isAdmin, answer,
       result.status === "completed"
         ? { type: "success", message: "Pi Assistant responded." }
