@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `b083483ab0ab808f79620f05df32884f048da856`
+Head: `c209a8661ebbd7869e3d8553f4c21359878f15e8`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -11,10 +11,10 @@ request implementations.
 
 ## Checks on this revision
 
-- `bin/verify-pi quick` ran type checking, the registry build and 53 passing
-  tests on Node 24.22.1. The EmDash backend was 32,674 bytes.
+- `bin/verify-pi quick` ran type checking, the registry build and 57 passing
+  tests on Node 24.22.1. The EmDash backend was 34,237 bytes.
 - After installing the Worker dependencies, `bin/verify-pi full` also ran
-  12 [bundled Worker tests](../../worker/tests/native.test.mjs) in Miniflare.
+  13 [bundled Worker tests](../../worker/tests/native.test.mjs) in Miniflare.
   The Worker was built locally using Wrangler's dry run. All provider
   traffic went to synthetic fixtures.
 - The compiled EmDash page opened the native Meta device flow, recovered
@@ -59,6 +59,20 @@ review evidence for this source includes the following files.
 | 790 px | 48,997 | `335f56dd981b7233743c12c83897cddde7c7627549b530b44bffc00223327b4b` |
 
 The mobile capture uses a browser viewport. No physical device was involved.
+
+The additional 390 px settings capture shows an empty replacement-token
+field (21,433 bytes, SHA-256
+`eab9ac3c3636a6f987f906c1885b9f57f96368d74b435ab0db5866b112cf7a86`).
+
+## Recovery checks
+
+A change to the same Worker's bearer preserved access to the stored grant
+and invalidated the old form. A rejected replacement left settings intact.
+After a failed task save, the submitting user could reopen the overflow
+copy and keep it when clearing the stalled task. An interrupted model
+stream retained its partial answer with a warning. A separate local check
+sent a text delta and then held the fixture open beyond the 25-second
+deadline. The Worker returned the partial text as interrupted.
 
 ## Repeat the upgrade
 
