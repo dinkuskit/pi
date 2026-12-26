@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `258de40cc5b1773f1c193013fa55c25047105105`
+Head: `d26cd14aef3471365e73b2454005e50eeca2c236`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -11,17 +11,18 @@ request implementations.
 
 ## Checks on this revision
 
-- `bin/verify-pi quick` ran type checking, the registry build and 59 passing
-  tests on Node 24.22.1. The EmDash backend was 34,502 bytes.
+- `bin/verify-pi quick` ran type checking, the registry build and 62 passing
+  tests on Node 24.22.1. The EmDash backend was 35,814 bytes.
 - After installing the Worker dependencies, `bin/verify-pi full` also ran
-  13 [bundled Worker tests](../../worker/tests/native.test.mjs) in Miniflare.
+  17 [bundled Worker tests](../../worker/tests/native.test.mjs) in Miniflare.
   The Worker was built locally using Wrangler's dry run. All provider
   traffic went to synthetic fixtures.
 - The compiled EmDash page opened the native Meta device flow, recovered
   the prompt after reload, selected a Muse model, signed out and saved
   an API key with Pi. The approval exchange, storage across object restarts,
   denial and logout tests never returned a stored credential to the page.
-  The other four native device flows reached the device prompt and cancelled.
+  Copilot also completed sign-in. The other device flows reached
+  the device prompt and cancelled.
   The catalog check compares the buttons to Pi's built-in subscriptions
   with explicit exceptions for local browser login and Claude.
 - The xAI fixture exercised simultaneous refresh requests and sign-out
@@ -55,8 +56,8 @@ review evidence for this source includes the following files.
 
 | Viewport | Bytes | SHA-256 |
 | --- | ---: | --- |
-| 390 px | 45,081 | `3d7133c94d1ffc0d415e28efba83e8bf7f18d7ea8901e1f275d25dbb73ff405c` |
-| 790 px | 48,997 | `335f56dd981b7233743c12c83897cddde7c7627549b530b44bffc00223327b4b` |
+| 390 px | 52,455 | `7d563af6c4b674c0477a52f3d999e6b3c8841686e43447f36cbfecc86adc5a95` |
+| 790 px | 56,511 | `ffa0c337f63df0779b4cb0fdcdb7a97495b057881ead764d11ee358f290ba6ad` |
 
 The mobile capture uses a browser viewport. No physical device was involved.
 
@@ -79,8 +80,21 @@ deadline. The Worker returned the partial text as interrupted.
 The previous revision sent a prompt when a tab opened before a change
 to the selected model. In the new tests, forms submitted after a model,
 account or Worker change, sign-out or first login made zero requests and
-reserved no task. The provider panel still matched both capture hashes
-from source `c209a8661ebbd7869e3d8553f4c21359878f15e8`.
+reserved no task.
+
+## Provider consent and recovery
+
+The simulated Copilot account listed 30 models recognized by Pi. Pi tried
+to enable all 28 eligible models after the administrator confirmed. The
+picker offered those 28 and the one already enabled. The disabled model
+and an unrecognized ID were absent. The separate confirmation at 390 px
+was 25,182 bytes, SHA-256
+`9c0976adc1ae70e84b2b57171a581946dbf7c9ef9b2d6d504bc0ad835df00db5`.
+
+The Anthropic option disclosed separate API billing. The Meta setup
+fixture offered a fixed link without passing an account-specific URL to
+the browser. A failed refresh returned sign-in guidance without sending
+a prompt. These checks used synthetic provider responses.
 
 ## Repeat the upgrade
 
