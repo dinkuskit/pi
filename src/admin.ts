@@ -71,6 +71,7 @@ export interface ActiveTurn {
   prompt: string;
   status: "running" | "steered" | "completed";
   lastUpdate: string;
+  deadlineAt?: number;
   note?: string;
 }
 
@@ -1345,11 +1346,15 @@ export function workspacePage(
     );
   }
   if (activeTurn && activeTurn.status !== "completed") {
+    const overdue = activeTurn.deadlineAt !== undefined && activeTurn.deadlineAt <= Date.now();
+    const update = overdue
+      ? "The provider may have received this prompt. Check before retrying to avoid sending it twice."
+      : activeTurn.lastUpdate;
     assistantRight.push(
       banner(
         "alert",
-        "Current task",
-        `Task: "${activeTurn.prompt}" — ${activeTurn.lastUpdate}`,
+        overdue ? "Outcome unconfirmed" : "Current task",
+        `Task: "${activeTurn.prompt}" — ${update}`,
       ),
       {
         type: "form",
@@ -2626,9 +2631,15 @@ export async function piDurableAdmin(
       return workspacePage(fresh.connection, collections, proposals, activeTurn, isAdmin,
         undefined, { type: "info", message: fresh.error });
     }
-    if (fresh.connection.model !== connection.model || !providerMatchesModel(fresh.connection) ||
-        fresh.connection.workerBinding !== connection.workerBinding ||
-        fresh.connection.subscriptionAuth?.providerId !== connection.subscriptionAuth?.providerId) {
+    // Refresh can wait for Worker sync. Both previous snapshots may now be
+    // obsolete. Read the current destination, then pin it across reservation.
+    const settings = await ctx.settings.getVersioned<string>("connection");
+    const current = parseStoredConnection(settings?.value);
+    if (!settings || !current || !providerMatchesModel(current) ||
+        current.model !== connection.model || current.workerBinding !== connection.workerBinding ||
+        current.subscriptionAuth?.providerId !== connection.subscriptionAuth?.providerId ||
+        current.subscriptionAuth?.generation !== fresh.connection.subscriptionAuth?.generation ||
+        current.subscriptionAuth?.writtenAt !== fresh.connection.subscriptionAuth?.writtenAt) {
       return taskError("The model or connection changed. Reload before sending the prompt.");
     }
     const turn: ActiveTurn = {
@@ -2636,21 +2647,37 @@ export async function piDurableAdmin(
       prompt,
       status: "running",
       lastUpdate: "Waiting for a response.",
+      // The sandbox may stop before the final write. Expiry is a display
+      // warning only. It never resends work or prevents a late completion.
+      ...(current.subscriptionAuth ? { deadlineAt: Date.now() + 30_000 } : {}),
     };
     const reserved = await ctx.kv.compareAndSet("active_turn", seen?.revision ?? null, turn)
       .catch(() => null);
     if (!reserved?.applied) return taskError("Could not reserve the task. The prompt was not sent.");
-    const result = await executeModelTurn(ctx, fresh.connection, prompt, collections);
+    const [owner, latest] = await Promise.all([
+      loadActiveTurn(ctx),
+      ctx.settings.getVersioned<string>("connection"),
+    ]).catch(() => [null, null] as const);
+    if (owner?.turnId !== turn.turnId || latest?.revision !== settings.revision ||
+        (turn.deadlineAt !== undefined && turn.deadlineAt <= Date.now())) {
+      const reason = "The task or connection changed. The prompt was not sent.";
+      await mutateKey<ActiveTurn>(ctx, "active_turn", task =>
+        task?.turnId === turn.turnId ? { ...task, deadlineAt: undefined, lastUpdate: reason } : "keep",
+      ).catch(() => "unavailable");
+      return taskError(reason);
+    }
+    const result = await executeModelTurn(ctx, current, prompt, collections);
     const updated: ActiveTurn = {
       ...turn,
-      status: fresh.connection.subscriptionAuth ? "completed" : "running",
+      status: current.subscriptionAuth ? "completed" : "running",
+      deadlineAt: undefined,
       lastUpdate: result.reply,
     };
     const saved = await mutateKey<ActiveTurn>(ctx, "active_turn", current =>
       current?.turnId === turn.turnId ? { ...current, ...updated } : "keep",
     ).catch(() => "unavailable");
     if (saved !== "stored") {
-      return workspacePage(fresh.connection, collections, proposals,
+      return workspacePage(current, collections, proposals,
         await loadActiveTurn(ctx).catch(() => null), isAdmin, saved === "kept" ? undefined : result.reply, {
           type: "error",
           message: saved === "kept"
@@ -2660,8 +2687,8 @@ export async function piDurableAdmin(
     }
     const visible = await loadActiveTurn(ctx).catch(() => updated);
     if (visible?.turnId !== turn.turnId) return taskError("The active task has changed.");
-    return workspacePage(fresh.connection, collections, proposals, visible, isAdmin, result.reply,
-      result.ok && fresh.connection.subscriptionAuth
+    return workspacePage(current, collections, proposals, visible, isAdmin, result.reply,
+      result.ok && current.subscriptionAuth
         ? { type: "success", message: "Pi Assistant responded." }
         : { type: "info", message: result.reply });
   }

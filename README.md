@@ -40,6 +40,10 @@ blocks reviews until the records can be distinguished.
 
 The admin saves the active prompt before contacting the model. A late
 response cannot replace a newer task. Steering notes stay in the store.
+If a provider request is still waiting after 30 seconds, reloading shows
+**Outcome unconfirmed**. Check the task before sending it again. The
+provider may already have accepted it. Pi never retries on reload.
+
 The settings record remains authoritative when the companion is offline.
 To keep provider credentials in the store, leave the Worker token blank.
 To sync copies, configure `PI_WORKER_TOKEN` on the Worker and enter the

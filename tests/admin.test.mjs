@@ -409,6 +409,35 @@ test("a model change while refreshing stops the prompt before reservation", asyn
   assert.equal(await host.ctx.kv.get("active_turn"), null);
 });
 
+test("a settings change during Worker sync stops a refreshed prompt before reservation", async () => {
+  for (const change of [{ model: "openai-codex/gpt-6.1-sol:high" }, { workerToken: "replacement" }]) {
+    const started = Promise.withResolvers();
+    const sync = Promise.withResolvers();
+    let modelCalls = 0;
+    const host = connectedHost({
+      subscriptionAuth: { providerId: "anthropic", authType: "oauth", access: "sample", refresh: "old", expires: 1 },
+    }, { httpFetch: async url => {
+      if (url.endsWith("/v1/oauth/token")) return Response.json({ access_token: "fresh", expires_in: 3600 });
+      if (url.endsWith("/auth/store")) {
+        started.resolve();
+        return sync.promise;
+      }
+      modelCalls++;
+      return Response.json({ content: [{ text: "Unexpected reply" }] });
+    } });
+    const prompt = ask(host, "Private question");
+    await started.promise;
+    const settings = JSON.parse(await host.ctx.settings.get("connection"));
+    await admin(host.route({ type: "form_submit", action_id: "save_connection",
+      values: { ...settings, ...change } }), host.ctx);
+    sync.resolve(Response.json({ ok: true }));
+    const result = await prompt;
+    assert.equal(modelCalls, 0);
+    assert.equal(result.toast.type, "error");
+    assert.equal(await host.ctx.kv.get("active_turn"), null);
+  }
+});
+
 test("sends a prompt to the signed-in provider and refreshes an expired Anthropic token once", async () => {
   const urls = [];
   let syncedVersion;
@@ -1171,6 +1200,59 @@ const saveKey = (host, apiKey) =>
 const testSubscription = {
   providerId: "anthropic", authType: "api_key", apiKey: "sample", label: "Example", connectedAt: "2026-01-01",
 };
+
+test("a delayed task reservation cannot send after the task or settings changed", async () => {
+  for (const change of ["task", "settings"]) {
+    let calls = 0;
+    const host = connectedHost({ subscriptionAuth: testSubscription }, {
+      httpFetch: async () => { calls++; return Response.json({}); },
+    });
+    const reserve = host.ctx.kv.compareAndSet;
+    const replacement = { turnId: "later", prompt: "New task", status: "running", lastUpdate: "New" };
+    host.ctx.kv.compareAndSet = async (...args) => {
+      const result = await reserve(...args);
+      if (args[0] === "active_turn" && args[2].deadlineAt) {
+        if (change === "task") await host.ctx.kv.set("active_turn", replacement);
+        else await host.ctx.settings.delete("connection");
+      }
+      return result;
+    };
+    const result = await ask(host, "Never send");
+    assert.equal(calls, 0);
+    assert.equal(result.toast.type, "error");
+    const task = await host.ctx.kv.get("active_turn");
+    if (change === "task") assert.deepEqual(task, replacement);
+    else {
+      assert.equal(task.deadlineAt, undefined);
+      assert.match(task.lastUpdate, /not sent/);
+    }
+  }
+});
+
+test("a prompt past its deadline warns on reload without retrying or losing a late reply", async () => {
+  const started = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  let calls = 0;
+  const host = connectedHost({ subscriptionAuth: testSubscription }, {
+    httpFetch: async () => { calls++; started.resolve(); return reply.promise; },
+  });
+  const prompt = ask(host, "Check my draft");
+  await started.promise;
+  const turn = await host.ctx.kv.get("active_turn");
+  const reload = async () => JSON.stringify((await admin(host.route({ type: "page_load" }), host.ctx)).blocks);
+  assert.match(await reload(), /Waiting for a response/);
+  await host.ctx.kv.set("active_turn", { ...turn, deadlineAt: Date.now() - 1 });
+  const interrupted = await reload();
+  reply.resolve(Response.json({ content: [{ text: "Late answer" }] }));
+  await prompt;
+  assert.ok(Number.isSafeInteger(turn.deadlineAt));
+  assert.match(interrupted, /outcome unconfirmed/i);
+  assert.doesNotMatch(interrupted, /Waiting for a response/);
+  assert.match(interrupted, /Clear task/);
+  assert.match(await reload(), /Late answer/);
+  assert.doesNotMatch(await reload(), /outcome unconfirmed/i);
+  assert.equal(calls, 1);
+});
 
 test("a new prompt owns the task even when the preceding response arrives first", async () => {
   const replies = [];
