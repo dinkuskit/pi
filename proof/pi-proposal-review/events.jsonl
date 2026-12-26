@@ -1,1 +1,2 @@
 {"event":"verified","source":"1ebcafcdb8289030d3d6f71ef28633fa52083bb6","tests":40,"worker_restart":"passed"}
+{"event": "reverified", "source": "84de834018ea099ce53555925669969163ecef94", "tests": 47, "worker_restart": "passed", "tlc_distinct_states": 3228}

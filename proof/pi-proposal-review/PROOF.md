@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `1ebcafcdb8289030d3d6f71ef28633fa52083bb6`
+Head: `84de834018ea099ce53555925669969163ecef94`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -11,8 +11,8 @@ copies and a change to the meaning of Meta sign-in fields.
 
 ## What passed
 
-- `bin/verify-pi quick` ran type checking, the registry build and 40 passing
-  tests with Node 24.22.1. The backend bundle was 46,192 bytes.
+- `bin/verify-pi quick` ran type checking, the registry build and 47 passing
+  tests with Node 24.22.1. The backend bundle was 46,848 bytes.
 - [Admin tests](../../tests/admin.test.mjs) exercised the compiled plugin
   against versioned store fixtures. Two competing reviews saved one
   decision. Rejecting every write did not show success. Losing a response
@@ -34,6 +34,25 @@ copies and a change to the meaning of Meta sign-in fields.
   new column started at zero and rejected duplicate, stale and unversioned
   copies after the first versioned update. [Worker tests](../../tests/worker-state.test.mjs)
   also exercised a fresh database, legacy writes and malformed requests.
+
+## Additional checks after review
+
+The first review found that saving a note on a second device could hide
+the answer to an in-flight prompt. A regression test now pauses the
+provider, saves a note from another page and checks that both the note and
+answer survive a reload. Controls from an older task cannot clear the
+new one or attach a note to it. Duplicate legacy proposal IDs block a
+decision and leave the original data intact.
+
+The tests also change the Worker address, verify that the previous
+subscription is absent, and confirm that no copy is sent without a
+configured Worker token. At the Worker boundary a missing or incorrect
+token fails, while the matching test value permits storage. A timestamp
+far in the future is rejected without blocking the next valid save.
+
+The [proposal model](../../docs/tla/README.md) passed TLC with 8,709
+states generated, 3,228 distinct states and no errors. This is a bounded
+check of the protocol. The admin tests exercise the compiled implementation.
 
 ## Repeat the upgrade
 
