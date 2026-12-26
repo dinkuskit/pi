@@ -69,7 +69,7 @@ export interface PendingOAuthSession {
 export interface ActiveTurn {
   turnId: string;
   prompt: string;
-  status: "running" | "steered" | "completed";
+  status: "running" | "steered" | "completed" | "failed" | "unconfirmed";
   lastUpdate: string;
   deadlineAt?: number;
   note?: string;
@@ -772,21 +772,27 @@ function extractOpenAIAccountId(accessToken: string): string | undefined {
   }
 }
 
-function parseCodexSSEText(rawSse: string): { text: string; error?: string } {
+function parseCodexSSEText(rawSse: string): string {
   let deltas = "";
   let completedText = "";
-  let errorMsg: string | undefined;
+  let finished = false;
   for (const line of rawSse.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed.startsWith("data:")) continue;
     const payload = trimmed.slice(5).trim();
-    if (!payload || payload === "[DONE]") continue;
+    if (payload === "[DONE]") {
+      finished = true;
+      break;
+    }
+    if (!payload) continue;
     try {
       const evt = JSON.parse(payload) as Record<string, unknown>;
       if (evt.type === "response.output_text.delta" && typeof evt.delta === "string") {
         deltas += evt.delta;
       } else if (evt.type === "response.completed" || evt.type === "response.done") {
-        const respObj = evt.response as { output?: Array<Record<string, unknown>> } | undefined;
+        const respObj = evt.response as { status?: string; output?: Array<Record<string, unknown>> } | undefined;
+        if (respObj?.status && respObj.status !== "completed") return "";
+        finished = true;
         if (Array.isArray(respObj?.output)) {
           for (const item of respObj.output) {
             const content = item.content as Array<Record<string, unknown>> | undefined;
@@ -799,15 +805,15 @@ function parseCodexSSEText(rawSse: string): { text: string; error?: string } {
             }
           }
         }
-      } else if (evt.type === "error" || evt.error) {
-        const errObj = (evt.error as { message?: string } | undefined) ?? evt;
-        errorMsg = typeof errObj.message === "string" ? errObj.message : JSON.stringify(evt);
+      } else if (evt.type === "error" || evt.error ||
+          evt.type === "response.failed" || evt.type === "response.incomplete") {
+        return "";
       }
     } catch {
-      // Ignore non-JSON SSE comments/lines.
+      return "";
     }
   }
-  return { text: (deltas || completedText).trim(), error: errorMsg };
+  return finished ? (completedText || deltas).trim() : "";
 }
 
 function providerMatchesModel(connection: PiDurableConnection): boolean {
@@ -815,22 +821,35 @@ function providerMatchesModel(connection: PiDurableConnection): boolean {
     connection.model.split("/")[0] === connection.subscriptionAuth.providerId;
 }
 
+type TurnResult = Pick<ActiveTurn, "status"> & { reply: string };
+const UNCONFIRMED: TurnResult = {
+  status: "unconfirmed",
+  reply: "The provider may have received this prompt. Check before retrying to avoid sending it twice.",
+};
+
+function providerFailure(response: Response): TurnResult {
+  if (response.status >= 400 && response.status < 500 && response.status !== 408) {
+    return { status: "failed", reply: `The provider rejected the request (HTTP ${response.status}).` };
+  }
+  return UNCONFIRMED;
+}
+
 async function executeModelTurn(
   ctx: PluginContext,
   connection: PiDurableConnection,
   prompt: string,
   collections: Array<{ slug: string; label: string }> = [],
-): Promise<{ ok: boolean; reply: string }> {
+): Promise<TurnResult> {
   const subAuth = connection.subscriptionAuth;
   if (!subAuth) {
-    return { ok: true, reply: "Saved locally. Connect a provider to send a prompt." };
+    return { status: "running", reply: "Saved locally. Connect a provider to send a prompt." };
   }
   const token = subAuth.access || subAuth.apiKey;
   if (!token) {
     return {
-      ok: false,
+      status: "failed",
       reply:
-        "Your subscription status was saved before token caching was enabled. Open the 'Subscription & OAuth' tab and click 'Sign in with OpenAI (ChatGPT Plus/Pro)' once more so Pi can stream live model responses.",
+        "The provider sign-in needs to be renewed. The prompt was not sent.",
     };
   }
 
@@ -849,7 +868,6 @@ async function executeModelTurn(
         new Set([preferredModel, "gpt-5.3-codex", "gpt-5.2-codex", "codex-mini-latest"]),
       );
 
-      let lastErr = "No response received from OpenAI Codex.";
       for (const candidateModel of candidates) {
         const headers: Record<string, string> = {
           authorization: `Bearer ${activeToken}`,
@@ -878,25 +896,14 @@ async function executeModelTurn(
             text: { verbosity: "low" },
           }),
         });
-        const rawText = await resp.text();
-        if (!resp.ok) {
-          lastErr = `HTTP ${resp.status} (${candidateModel}): ${rawText.slice(0, 240)}`;
-          if (resp.status === 400 || resp.status === 404) {
-            continue;
-          }
-          break;
-        }
-        const parsed = parseCodexSSEText(rawText);
-        if (parsed.text) {
-          return { ok: true, reply: parsed.text };
-        }
-        if (parsed.error) {
-          lastErr = parsed.error;
-        } else if (rawText.trim().startsWith("{")) {
-          return { ok: true, reply: rawText.slice(0, 400) };
-        }
+        if (resp.status === 400 || resp.status === 404) continue;
+        if (!resp.ok) return providerFailure(resp);
+        // An accepted prompt with a missing or partial stream must not
+        // trigger another model request.
+        const reply = parseCodexSSEText(await resp.text());
+        return reply ? { status: "completed", reply } : UNCONFIRMED;
       }
-      return { ok: false, reply: `OpenAI Codex error: ${lastErr}` };
+      return { status: "failed", reply: "OpenAI Codex rejected the request." };
     }
 
     if (subAuth.providerId === "anthropic") {
@@ -915,16 +922,10 @@ async function executeModelTurn(
           messages: [{ role: "user", content: prompt }],
         }),
       });
-      const data = (await resp.json()) as {
-        content?: Array<{ text?: string }>;
-        error?: { message?: string };
-      };
+      if (!resp.ok) return providerFailure(resp);
+      const data = (await resp.json()) as { content?: Array<{ text?: string }> };
       const text = data.content?.map(c => c.text ?? "").join("").trim();
-      if (resp.ok && text) return { ok: true, reply: text };
-      return {
-        ok: false,
-        reply: `Anthropic error (${resp.status}): ${data.error?.message ?? "No text returned"}`,
-      };
+      return text ? { status: "completed", reply: text } : UNCONFIRMED;
     }
 
     if (subAuth.providerId === "xai") {
@@ -939,26 +940,17 @@ async function executeModelTurn(
           messages: [{ role: "user", content: prompt }],
         }),
       });
-      const data = (await resp.json()) as {
-        choices?: Array<{ message?: { content?: string } }>;
-        error?: { message?: string };
-      };
+      if (!resp.ok) return providerFailure(resp);
+      const data = (await resp.json()) as { choices?: Array<{ message?: { content?: string } }> };
       const text = data.choices?.[0]?.message?.content?.trim();
-      if (resp.ok && text) return { ok: true, reply: text };
-      return {
-        ok: false,
-        reply: `xAI error (${resp.status}): ${data.error?.message ?? "No text returned"}`,
-      };
+      return text ? { status: "completed", reply: text } : UNCONFIRMED;
     }
-  } catch (err) {
-    return {
-      ok: false,
-      reply: `Model request failed: ${err instanceof Error ? err.message : String(err)}`,
-    };
+  } catch {
+    return UNCONFIRMED;
   }
 
   return {
-    ok: false,
+    status: "failed",
     reply: `Pi Durable has no live turn path for ${subAuth.providerId}. The prompt was not sent.`,
   };
 }
@@ -1346,14 +1338,13 @@ export function workspacePage(
     );
   }
   if (activeTurn && activeTurn.status !== "completed") {
-    const overdue = activeTurn.deadlineAt !== undefined && activeTurn.deadlineAt <= Date.now();
-    const update = overdue
-      ? "The provider may have received this prompt. Check before retrying to avoid sending it twice."
-      : activeTurn.lastUpdate;
+    const uncertain = activeTurn.status === "unconfirmed" ||
+      (activeTurn.deadlineAt !== undefined && activeTurn.deadlineAt <= Date.now());
+    const update = uncertain ? UNCONFIRMED.reply : activeTurn.lastUpdate;
     assistantRight.push(
       banner(
         "alert",
-        overdue ? "Outcome unconfirmed" : "Current task",
+        uncertain ? "Outcome unconfirmed" : "Current task",
         `Task: "${activeTurn.prompt}" — ${update}`,
       ),
       {
@@ -2669,16 +2660,17 @@ export async function piDurableAdmin(
     const result = await executeModelTurn(ctx, current, prompt, collections);
     const updated: ActiveTurn = {
       ...turn,
-      status: current.subscriptionAuth ? "completed" : "running",
+      status: result.status,
       deadlineAt: undefined,
       lastUpdate: result.reply,
     };
     const saved = await mutateKey<ActiveTurn>(ctx, "active_turn", current =>
       current?.turnId === turn.turnId ? { ...current, ...updated } : "keep",
     ).catch(() => "unavailable");
+    const answer = result.status === "completed" ? result.reply : undefined;
     if (saved !== "stored") {
       return workspacePage(current, collections, proposals,
-        await loadActiveTurn(ctx).catch(() => null), isAdmin, saved === "kept" ? undefined : result.reply, {
+        await loadActiveTurn(ctx).catch(() => null), isAdmin, saved === "kept" ? undefined : answer, {
           type: "error",
           message: saved === "kept"
             ? "The active task changed. Its current state was preserved."
@@ -2687,8 +2679,8 @@ export async function piDurableAdmin(
     }
     const visible = await loadActiveTurn(ctx).catch(() => updated);
     if (visible?.turnId !== turn.turnId) return taskError("The active task has changed.");
-    return workspacePage(current, collections, proposals, visible, isAdmin, result.reply,
-      result.ok && current.subscriptionAuth
+    return workspacePage(current, collections, proposals, visible, isAdmin, answer,
+      result.status === "completed"
         ? { type: "success", message: "Pi Assistant responded." }
         : { type: "info", message: result.reply });
   }

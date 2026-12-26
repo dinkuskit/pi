@@ -1229,6 +1229,52 @@ test("a delayed task reservation cannot send after the task or settings changed"
   }
 });
 
+test("an interrupted provider response remains unconfirmed across reloads without another dispatch", async () => {
+  for (const [model, response] of [
+    ["anthropic/claude-opus-4.6:high", () => { throw new Error("provider timeout"); }],
+    ["anthropic/claude-opus-4.6:high", () => Response.json({}, { status: 504 })],
+    ["xai/grok-4.7:high", () => Response.json({}, { status: 408 })],
+    ["openai-codex/gpt-6.1-sol:high", () => new Response("")],
+    ["openai-codex/gpt-6.1-sol:high", () => new Response('data: {"type":"response.output_text.delta","delta":"partial"}')],
+  ]) {
+    let calls = 0;
+    const host = connectedHost({ model, subscriptionAuth: { ...testSubscription, providerId: model.split("/")[0] } }, {
+      httpFetch: async () => { calls++; return response(); },
+    });
+    const result = await ask(host, "Check my draft");
+    const reload = await admin(host.route({ type: "page_load" }), host.ctx);
+    assert.equal((await host.ctx.kv.get("active_turn")).status, "unconfirmed");
+    assert.notEqual(result.toast.type, "success");
+    for (const page of [result, reload]) {
+      assert.match(JSON.stringify(page.blocks), /outcome unconfirmed/i);
+      assert.doesNotMatch(JSON.stringify(page.blocks), /Model Response|Waiting for a response/);
+    }
+    assert.equal(calls, 1);
+  }
+});
+
+test("confirmed replies and explicit refusals stay distinct from uncertain delivery", async () => {
+  const stream = [
+    'data: {"type":"response.output_text.delta","delta":"Hello"}',
+    'data: {"type":"response.completed","response":{"status":"completed"}}',
+  ].join("\n\n");
+  for (const [model, response, status] of [
+    ["openai-codex/gpt-6.1-sol:high", new Response(stream), "completed"],
+    ["xai/grok-4.7:high", Response.json({ choices: [{ message: { content: "Hello" } }] }), "completed"],
+    ["anthropic/claude-opus-4.6:high", Response.json({}, { status: 401 }), "failed"],
+  ]) {
+    const host = connectedHost({ model, subscriptionAuth: { ...testSubscription, providerId: model.split("/")[0] } }, {
+      httpFetch: async () => response,
+    });
+    const result = await ask(host, "Check status");
+    const reload = await admin(host.route({ type: "page_load" }), host.ctx);
+    assert.equal((await host.ctx.kv.get("active_turn")).status, status);
+    assert.equal(result.toast.type === "success", status === "completed");
+    assert.doesNotMatch(JSON.stringify(reload.blocks), /outcome unconfirmed/i);
+    assert.match(JSON.stringify(reload.blocks), status === "completed" ? /Hello/ : /HTTP 401/);
+  }
+});
+
 test("a prompt past its deadline warns on reload without retrying or losing a late reply", async () => {
   const started = Promise.withResolvers();
   const reply = Promise.withResolvers();
