@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `e5bfbba4334bf48f5c1952fa9adb538ceac51876`
+Head: `ce72b5343cc499e75485885c4f68aabdc64e739f`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -12,19 +12,20 @@ request implementations.
 ## Checks on this revision
 
 - `bin/verify-pi quick` ran type checking, the registry build and 65 passing
-  tests on Node 24.22.1. The EmDash backend was 36,014 bytes.
+  tests on Node 24.22.1. The EmDash backend was 39,315 bytes.
 - After installing the Worker dependencies, `bin/verify-pi full` also ran
-  18 [bundled Worker tests](../../worker/tests/native.test.mjs) in Miniflare.
+  23 [bundled Worker tests](../../worker/tests/native.test.mjs) in Miniflare.
   The Worker was built locally using Wrangler's dry run. All provider
   traffic went to synthetic fixtures.
-- The compiled EmDash page opened the native Meta device flow, recovered
-  the prompt after reload, selected a Muse model, signed out and saved
+- The compiled EmDash page opened the native xAI device flow, recovered
+  the prompt after reload, selected an xAI model, signed out and saved
   an API key with Pi. The approval exchange, storage across object restarts,
   denial and logout tests never returned a stored credential to the page.
   Copilot also completed sign-in. The other device flows reached
   the device prompt and cancelled.
-  The catalog check compares the buttons to Pi's built-in subscriptions
-  with explicit exceptions for local browser login and Claude.
+  The catalog check compares every built-in provider, account name,
+  subscription flag and key method with Pi. The UI check compares
+  the enabled buttons with the tested device methods.
 - The xAI fixture exercised simultaneous refresh requests and sign-out
   during refresh. Two turns shared a refresh. A late result after sign-out
   could neither send a prompt nor restore a login. A synthetic Anthropic
@@ -50,25 +51,20 @@ request implementations.
 
 EmDash 1.8.0 BlockRenderer rendered the compiled Providers panel with its
 admin stylesheet in an isolated Chromium browser. Both viewport widths
-fit without horizontal overflow. Selecting Meta emitted `pi_start_meta`.
-The captures show synthetic data with an empty key field. The versioned
-captures from source `e5bfbba4334bf48f5c1952fa9adb538ceac51876`
-matched this build byte for byte.
+fit without horizontal overflow. Selecting xAI emitted `pi_start_xai`.
+All captures use synthetic data, with empty credential inputs. The mobile
+captures use a browser viewport. No physical device was involved.
 
-| Viewport | Bytes | SHA-256 |
-| --- | ---: | --- |
-| 390 px | 52,455 | `7d563af6c4b674c0477a52f3d999e6b3c8841686e43447f36cbfecc86adc5a95` |
-| 790 px | 56,511 | `ffa0c337f63df0779b4cb0fdcdb7a97495b057881ead764d11ee358f290ba6ad` |
+| Screen | CSS width | Bytes | SHA-256 |
+| --- | ---: | ---: | --- |
+| consent | 390 px | 24,944 | `866f8e2a91ca55042a2cd33aa4ecba44fa6ace9ce78e5efeff3011ba2659d86f` |
+| providers | 390 px | 84,211 | `3efe924015eb4a4f5e91b62dd23d41b9b0f1a746022997fe51da4e6e800c9b2e` |
+| providers | 790 px | 89,319 | `ad11ef520823b52864e0fc8217a98bb9111ca9200a2580964139046eac86d3c5` |
+| share | 390 px | 30,166 | `93b962576c5de78382628abf392f3578252c45dcc5ae70175077f500ac607b7c` |
+| store | 390 px | 23,872 | `09a66353f69be5fcbc12c3004c3d4be90625c1eba5612b89be887527313b3c94` |
+| worker-update | 390 px | 21,433 | `eab9ac3c3636a6f987f906c1885b9f57f96368d74b435ab0db5866b112cf7a86` |
 
-The mobile capture uses a browser viewport. No physical device was involved.
-
-The additional 390 px settings capture shows an empty replacement-token
-field (21,433 bytes, SHA-256
-`eab9ac3c3636a6f987f906c1885b9f57f96368d74b435ab0db5866b112cf7a86`).
-
-## Recovery checks
-
-A change to the same Worker's bearer preserved access to the stored grant
+arer preserved access to the stored grant
 and invalidated the old form. A rejected replacement left settings intact.
 After a failed task save, the submitting user could reopen the overflow
 copy and keep it when clearing the stalled task. An interrupted model
@@ -86,16 +82,14 @@ reserved no task.
 ## Provider consent and recovery
 
 The simulated Copilot account listed 30 models recognized by Pi. Pi tried
-to enable all 28 eligible models after the administrator confirmed. The
+to enable all 28 eligible models after the user confirmed. The
 picker offered those 28 and the one already enabled. The disabled model
-and an unrecognized ID were absent. The separate confirmation at 390 px
-was 25,182 bytes, SHA-256
-`9c0976adc1ae70e84b2b57171a581946dbf7c9ef9b2d6d504bc0ad835df00db5`.
+and an unrecognized ID were absent.
 
-The Anthropic option disclosed separate API billing. The Meta setup
-fixture offered a fixed link without passing an account-specific URL to
-the browser. A failed refresh returned sign-in guidance without sending
-a prompt. These checks used synthetic provider responses.
+The Anthropic option disclosed separate API billing. Both Anthropic and
+Meta had clearly labeled API access alongside the explanation for their
+unavailable account methods. A failed personal refresh stopped before
+sending a prompt, even with a shared API key available.
 
 ## Account boundaries
 
@@ -120,10 +114,27 @@ the installed Worker dependencies. A separate dry run copied just
 `worker/src`, the two package files and `wrangler.jsonc` to a fresh
 directory. After `npm ci --offline --ignore-scripts --no-audit --no-fund`,
 `node_modules/.bin/wrangler deploy --dry-run --outdir dist` succeeded
-(539.42 KiB compressed). No Worker was deployed.
+(625.73 KiB compressed). No Worker was deployed.
 
 Reopening the saved copy of a 200,000-character answer after a task
 change kept the interruption or output-limit warning on both pages.
+
+## Personal connections and model coverage
+
+The compiled EmDash and Worker test used two identities on one site.
+Reload restored the owner's model for that user alone. Another editor
+could neither submit the owner's key form nor manage store credentials.
+After opting into shared billing the editor could choose from all 432
+OpenRouter chat entries. Removing the key cleared the store selection
+while leaving the owner's personal selection intact.
+
+Pi 1.11.0 supplied 43 providers. The fixtures exercised all 42 API key
+methods in the Worker and matched their static chat lists with Pi.
+The UI stops before key entry for a classifier with no chat models.
+The Radius fixture returned one allowed model, then refused the next
+catalog request. No prompt was dispatched. The device tests covered
+Copilot, Kimi Code, OpenAI Codex, Radius and xAI. These tests verify
+Pi's interfaces with simulated responses, not subscription entitlement.
 
 ## Repeat the upgrade
 
