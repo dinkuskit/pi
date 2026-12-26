@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `ca79f09feffa9ac7d3dc8ac9e4af12c09457ff7b`
+Head: `c7e8ae8333c9e4b388afc4ee0840bc12c2968885`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -11,8 +11,8 @@ copies and a change to the meaning of Meta sign-in fields.
 
 ## What passed
 
-- `bin/verify-pi quick` ran type checking, the registry build and 50 passing
-  tests with Node 24.22.1. The backend bundle was 46,941 bytes.
+- `bin/verify-pi quick` ran type checking, the registry build and 53 passing
+  tests with Node 24.22.1. The backend bundle was 47,667 bytes.
 - [Admin tests](../../tests/admin.test.mjs) exercised the compiled plugin
   against versioned store fixtures. Two competing reviews saved one
   decision. Rejecting every write did not show success. Losing a response
@@ -21,8 +21,9 @@ copies and a change to the meaning of Meta sign-in fields.
 - Both prompt completion orders and a subsequent prompt selected the
   latest task. Rejected writes did not confirm steering or clearing.
   A failed reply save did not repeat the model call.
-- A delayed settings response produced an older Worker copy with a lower
-  version. A refresh advanced the version on the saved credential. A
+- Two copies already in flight kept their original versions when the
+  replies arrived in reverse order. A refresh advanced the version on
+  the saved credential. A
   superseded refresh could not commit. Explicit denial and expiry took
   precedence over pending HTTP statuses. A failed counter update left
   the old connection replaceable.
@@ -58,6 +59,14 @@ A change to either Worker setting invalidates a pending sign-in even
 when the address stays the same. Device and authorization code tests
 cover this case with simulated responses. A completed task still has
 a clear action after the page reloads.
+
+The tests paused the response after a successful settings write and
+changed the credential, disabled sync, replaced the Worker or disconnected.
+No obsolete copy was sent when the response resumed. In a separate test,
+the Worker never acknowledged a refresh. The prompt still reached the
+simulated provider and the reply was saved. The one-second wait limits
+how long the plugin waits for a response. It cannot recall a request
+that has already left the store.
 
 ## Repeat the upgrade
 
