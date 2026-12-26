@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `7d675213d9de9b80aeba1e49f46c6d1529e3182f`
+Head: `2883191d096b386454a1189522bdd60803216582`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -11,8 +11,8 @@ copies and a change to the meaning of Meta sign-in fields.
 
 ## What passed
 
-- `bin/verify-pi quick` ran type checking, the registry build and 70 passing
-  tests with Node 24.22.1. The backend bundle was 50,673 bytes.
+- `bin/verify-pi quick` ran type checking, the registry build and 73 passing
+  tests with Node 24.22.1. The backend bundle was 51,208 bytes.
 - [Admin tests](../../tests/admin.test.mjs) exercised the compiled plugin
   against versioned store fixtures. Two competing reviews saved one
   decision. Rejecting every write did not show success. Losing a response
@@ -108,6 +108,23 @@ whether to sign in again, check billing or choose a model. Tests verify
 those categories on the page and after reload, including the last Codex
 rejection, without saving raw provider text. A billing refusal, cleared
 task or disconnected store stopped further model attempts.
+
+Tests paused a sign-in before the exchange returned and again while
+the credential write was waiting. Only the request that consumed the
+pending revision could finish or cancel. A Codex stream with an explicit
+quota refusal retained billing guidance without raw provider text. A
+token-limited Claude response retained the partial draft and a warning
+on reload.
+
+## Host compatibility still under review
+
+These fixtures exercise the compiled plugin. They do not enforce a
+Cloudflare sandbox limit. In a separate check counting schema, settings,
+KV and HTTP calls with a simulated provider, the prompt used 14 calls
+with a current sign-in and 21 with refresh. Both exceeded the 10-call
+default in the Cloudflare adapter for EmDash 1.4.0. Both passed under a
+30-call ceiling without contention. This does not establish compatibility
+with a deployed site or with every retry path.
 
 ## Repeat the upgrade
 
