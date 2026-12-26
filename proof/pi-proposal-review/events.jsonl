@@ -23,3 +23,4 @@
 {"event": "reverified", "source": "ce72b5343cc499e75485885c4f68aabdc64e739f", "tests": 65, "worker_restart": "passed", "tlc_distinct_states": 3228}
 {"event": "reverified", "source": "b096aea39bdb8e68cd0db24a5970ea1ce509783c", "tests": 66, "worker_restart": "passed", "tlc_distinct_states": 3228}
 {"event": "reverified", "source": "081d80eca4269350580dc2553896f017631a62e6", "tests": 67, "worker_restart": "passed", "tlc_distinct_states": 3228}
+{"event": "reverified", "source": "936bee5f2a2e497ac7baf8a593f1a365254eb1ce", "tests": 68, "worker_restart": "passed", "tlc_distinct_states": 3228}

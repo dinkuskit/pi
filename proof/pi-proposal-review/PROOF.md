@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `081d80eca4269350580dc2553896f017631a62e6`
+Head: `936bee5f2a2e497ac7baf8a593f1a365254eb1ce`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -11,8 +11,8 @@ request implementations.
 
 ## Checks on this revision
 
-- `bin/verify-pi quick` ran type checking, the registry build and 67 passing
-  tests on Node 24.22.1. The EmDash backend was 40,233 bytes.
+- `bin/verify-pi quick` ran type checking, the registry build and 68 passing
+  tests on Node 24.22.1. The EmDash backend was 40,856 bytes.
 - After installing the Worker dependencies, `bin/verify-pi full` also ran
   25 [bundled Worker tests](../../worker/tests/native.test.mjs) in Miniflare.
   The Worker was built locally using Wrangler's dry run. All provider
@@ -166,6 +166,21 @@ When a personal recovery copy fails, the task still holds the full
 another task replaces it. The ledger replay check covers old proposal
 IDs only. Downgrading settings to an older build with the same plugin ID
 is unsupported.
+
+## Repeated submissions and Pi compatibility
+
+Submitting the same rendered form twice while the first request was
+pending previously reached the simulated provider twice. The regression
+now observes one request. An independent form can dispatch the same
+text. Replaying the original after that replacement still fails.
+The provider screenshots rendered again with the same hashes as
+source `081d80eca4269350580dc2553896f017631a62e6`.
+
+The pinned Pi package and the published 1.12.0 package both use
+`atob` in the Codex device and response paths. In Miniflare a two-byte
+sample decoded with standard Base64 and failed with the URL-specific
+alphabet. This check used arbitrary bytes and did not exercise a real
+sign-in. The Worker keeps Pi’s own login and documents that limitation.
 
 ## Repeat the upgrade
 
