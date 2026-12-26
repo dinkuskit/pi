@@ -1,12 +1,13 @@
 import type { Block } from "@emdash-cms/blocks/server";
 import type { PluginContext } from "emdash/plugin";
-import type { ProviderView } from "../worker/src/provider.js";
+import type { ProviderView, Scope } from "../worker/src/provider.js";
 import type { PiDurableConnection } from "./admin.js";
 
-export type Selection = Omit<NonNullable<ProviderView["active"]>, "models">;
+export type Selection = Omit<NonNullable<ProviderView["active"]>, "models"> & { scope: Scope };
 
 export async function callPi(
   ctx: PluginContext, connection: PiDurableConnection, actor: string, body: Record<string, unknown>,
+  scope: Scope = "personal", manageStore = false,
 ) {
   const { workerToken, workerUrl } = connection;
   const binding = connection.credentialBinding ?? connection.workerBinding;
@@ -18,11 +19,11 @@ export async function callPi(
   const response = await ctx.http.fetch(workerUrl.replace(/\/+$/, "") + "/pi", {
     method: "POST", redirect: "manual",
     headers: { authorization: `Bearer ${workerToken}`, "content-type": "application/json" },
-    body: JSON.stringify({ ...body, binding, actor }),
+    body: JSON.stringify({ ...body, binding, actor, scope, ...(scope === "store" ? { manageStore } : {}) }),
   });
   if (!response.ok) throw new Error("Worker unavailable");
   const result = await response.json() as Record<string, unknown>;
-  if (result?.ok !== true || result.binding !== binding) throw new Error("Worker changed");
+  if (result?.ok !== true || result.binding !== binding || result.scope !== scope) throw new Error("Worker changed");
   return result;
 }
 
@@ -31,19 +32,23 @@ const button = (label: string, action_id: string, value?: string): Block => ({
   type: "actions", elements: [{ type: "button", label, action_id, value }],
 });
 
-export function providerBlocks(connection: PiDurableConnection, view?: ProviderView): Block[] {
+export function providerBlocks(connection: PiDurableConnection, isAdmin: boolean, view?: ProviderView): Block[] {
   if (!connection.workerBinding || connection.workerToken === "default") {
     return [hint("Reconnect your Worker with a matching PI_WORKER_TOKEN to enable Pi sign-in.")];
   }
   if (!view) return [
-    hint("Open the list from your Pi Worker to connect an account, finish a sign-in or change models."),
-    button(connection.provider ? "Manage provider" : "Connect a provider", "pi_list"),
+    hint("Choose your own sign-in or use a store API key if one is available. Your choice follows your EmDash account on this store."),
+    button("Personal connection", "pi_list"),
+    button("Store API access", "pi_store_list"),
   ];
-  const { providers, active, pending, revision } = view;
+  const { providers, active, pending, revision, scope } = view;
+  const store = scope === "store";
+  const prefix = store ? "pi_store_" : "pi_";
+  const switchScope = store ? button("Personal connection", "pi_list") : button("Store API access", "pi_store_list");
   const version = connection.workerBinding + "." + revision;
-  const refresh = button("Check sign-in", "pi_list");
+  const refresh = button("Check sign-in", prefix + "list");
   if (pending) {
-    if (pending.busy) return [hint("Another administrator is signing in."), refresh];
+    if (pending.busy) return [hint("Sign-in in progress."), refresh];
     const redirect = pending.url && new URL(pending.url);
     const step: Block = redirect && redirect.protocol === "https:" && pending.code ? {
       type: "empty", size: "sm", title: "Approve with your provider",
@@ -51,95 +56,138 @@ export function providerBlocks(connection: PiDurableConnection, view?: ProviderV
       command_line: pending.code,
       actions: [{ type: "link", label: "Open sign-in page", target: { kind: "external", url: redirect.href } }],
     } : hint("Waiting for Pi to start sign-in.");
-    return [step, refresh, button("Cancel sign-in", "pi_cancel", version)];
+    return [step, refresh, button("Cancel sign-in", prefix + "cancel", version)];
   }
   if (view.confirmCopilot) return [
     { type: "header", text: "GitHub Copilot" },
-    hint("Pi may enable additional models on your GitHub Copilot account when you approve the device code. This can change account settings before you choose a model for the store. Signing out here does not undo those changes."),
+    hint("Pi may enable additional models on your GitHub Copilot account when you approve the device code. This can change account settings before you choose your model. Signing out here does not undo those changes."),
     button("Allow model changes and sign in", "pi_allow_copilot", version),
     button("Back to providers", "pi_list"),
   ];
-  const blocks: Block[] = [];
-  if (view.failed === "meta_setup") blocks.push({
-    type: "empty", size: "sm", title: "Finish Meta Model API setup",
-    description: "Open Meta’s developer site with the same account, complete the requested account setup, then sign in with Meta again here.",
-    actions: [{ type: "link", label: "Open Meta developer site", target: { kind: "external", url: "https://dev.meta.ai/" } }],
-  });
-  else if (view.failed) blocks.push(hint("Pi could not finish sign-in. Start again to request a new code."));
+  const blocks: Block[] = [{ type: "header", text: store ? "Store API access" : "Personal connection" }];
+  if (view.failed) blocks.push(hint("Pi could not finish sign-in. Check the provider and try again."));
   if (active) {
     blocks.push({ type: "header", text: active.label });
-    if (active.models.length) {
-      const current = connection.provider?.id === active.id ? connection.model.slice(active.providerId.length + 1) : "";
+    if (active.catalogFailed) blocks.push(hint("Pi could not refresh this account’s model list. Reopen providers to try again."));
+    else if (active.models.length) {
+      const current = connection.provider?.scope === scope && connection.provider.id === active.id ? connection.model.slice(active.providerId.length + 1) : "";
       blocks.push({
         type: "form", block_id: "pi-model",
         fields: [{
-          type: "select", action_id: "model", label: "Choose a model for this store",
+          type: "select", action_id: "model", label: store ? "Choose a store-funded model" : "Choose your model",
           initial_value: active.models.includes(current) ? current : "choose",
           options: [{ label: "Select a model", value: "choose" }, ...active.models.map(value => ({ label: value, value }))],
         }],
-        submit: { label: "Use this model", action_id: "pi_model." + version },
+        submit: { label: store ? "Use store billing" : "Use this model", action_id: prefix + "model." + version },
       });
     } else blocks.push(hint("Pi has no available chat models for this provider."));
-    blocks.push(hint("Sign out before connecting another account. This removes the Worker’s saved login for this store."),
-      button("Sign out of Pi", "pi_logout", version));
-    return blocks;
+    if (!store || isAdmin) blocks.push(
+      hint(store ? "Removing this API key stops store-funded requests for everyone." : "Signing out removes your saved connection on this store."),
+      button(store ? "Remove store API key" : "Sign out of Pi", prefix + "logout", version));
+    return [...blocks, switchScope];
   }
-  blocks.push({ type: "header", text: "Connect a provider" },
-    hint("This store’s editors can send prompts through the selected account. Your provider’s usage limits and pricing apply."));
-  for (const provider of providers) {
-    if (provider.subscription) blocks.push(button(provider.subscription, "pi_start_" + provider.id, version));
-  }
+  if (store && !isAdmin) return [...blocks, hint("An administrator has not enabled store billing."), switchScope];
+  blocks.push(hint(store
+    ? "Saving a store API key lets all editors and administrators choose it. Their requests will be billed to the store."
+    : "Only you can use this connection in EmDash. The store’s Worker saves the credential. Connect only to a store you trust. Prompts and answers are visible in the shared workspace."));
   const keys = providers.filter(p => p.key);
-  if (keys.some(p => p.id === "anthropic" && !p.subscription)) {
-    blocks.push(hint("For Claude, select Anthropic below. API usage is billed separately from Claude Pro or Max."));
+  if (view.keyForm) {
+    const { providerId, actor } = view.keyForm;
+    const selected = keys.find(p => p.id === providerId);
+    if (!selected) throw new Error("Provider unavailable");
+    blocks.push({ type: "header", text: selected.name });
+    if (selected.chat === false) {
+      return [...blocks, hint("Pi lists this provider without chat models."), button("Back to providers", prefix + "list")];
+    }
+    if (selected.id === "anthropic") blocks.push(hint("Anthropic API usage is billed separately from Claude Pro or Max."));
+    if (selected.id === "meta") blocks.push(hint("Meta Model API keys use pay-as-you-go billing."));
+    if (selected.id === "azure") blocks.push(hint("Configure the Azure OpenAI resource on your Worker before sending a prompt."));
+    const cloudflare = selected.id === "cloudflare-ai-gateway" || selected.id === "cloudflare-workers-ai";
+    blocks.push({
+      type: "form", block_id: "pi-api-key",
+      fields: [
+        ...(cloudflare ? [{ type: "text_input" as const, action_id: "accountId", label: "Cloudflare account ID" }] : []),
+        ...(selected.id === "cloudflare-ai-gateway" ? [{ type: "text_input" as const, action_id: "gatewayId", label: "Gateway ID" }] : []),
+        { type: "secret_input", action_id: "secret", label: selected.keyLabel || "Provider API key", has_value: false },
+      ],
+      submit: {
+        label: store ? "Share API key with editors" : "Save personal API key",
+        action_id: prefix + "key." + version + "." + encodeURIComponent(JSON.stringify([actor, providerId])).replaceAll(".", "%2E"),
+      },
+    });
+    return [...blocks, button("Back to providers", prefix + "list")];
+  }
+  if (!store) {
+    for (const provider of providers) {
+      if (provider.account && !provider.unavailable) blocks.push(button(provider.account, "pi_start_" + provider.id, version));
+    }
   }
   if (keys.length) blocks.push({
-    type: "form", block_id: "pi-api-key",
+    type: "form", block_id: "pi-api-provider",
     fields: [
-      { type: "select", action_id: "providerId", label: "Or use an API key",
+      { type: "select", action_id: "providerId", label: store ? "Store API provider" : "Personal API provider",
         initial_value: "choose",
         options: [{ label: "Select a provider", value: "choose" }, ...keys.map(p => ({ label: p.name, value: p.id }))] },
-      { type: "secret_input", action_id: "secret", label: "Provider API key", has_value: false },
     ],
-    submit: { label: "Save API key with Pi", action_id: "pi_key." + version },
+    submit: { label: "Continue with API key", action_id: prefix + "provider." + version },
   });
-  return blocks;
+  const unavailable = providers.filter(p => p.account && p.unavailable);
+  if (!store && unavailable.length) {
+    blocks.push({ type: "header", text: "Other Pi sign-in methods" });
+    for (const provider of unavailable) blocks.push(hint(provider.account + " · " + provider.unavailable));
+  }
+  return [...blocks, switchScope];
 }
 
 type ProviderEvent = { type: "block_action"; action_id: string; value?: unknown } |
   { type: "form_submit"; action_id: string; values: Record<string, unknown> };
 
 export async function providerAction(
-  ctx: PluginContext, connection: PiDurableConnection, actor: string, event: ProviderEvent,
+  ctx: PluginContext, connection: PiDurableConnection, actor: string, event: ProviderEvent, isAdmin: boolean,
 ): Promise<{ view: ProviderView; selection?: Selection | null; model?: string }> {
-  const action = event.action_id;
+  const store = event.action_id.startsWith("pi_store_");
+  const scope = store ? "store" : "personal";
+  const action = store ? "pi_" + event.action_id.slice("pi_store_".length) : event.action_id;
+  if (store && action !== "pi_list" && !action.startsWith("pi_model.")) {
+    const manage = action === "pi_logout" || action === "pi_cancel" || action.startsWith("pi_provider.") || action.startsWith("pi_key.");
+    if (!isAdmin || !manage) throw new Error("Invalid store action");
+  }
   const form = event.type === "form_submit";
   const version = form ? action.slice(action.indexOf(".") + 1) : event.value;
-  const [binding, revision] = typeof version === "string" ? version.split(".") : [];
+  const [binding, revision, target] = typeof version === "string" ? version.split(".", 3) : [];
   if (action !== "pi_list" && (!revision || binding !== connection.workerBinding)) throw new Error("Changed");
   let body: Record<string, unknown>;
   const copilot = !form && action === "pi_start_github-copilot";
-  if (copilot) {
+  const chooseKey = form && action.startsWith("pi_provider.");
+  if (copilot || chooseKey) {
     body = { action: "list" };
   } else if (!form && action === "pi_allow_copilot") {
     body = { action: "start", providerId: "github-copilot", revision, allowModelChanges: true };
   } else if (!form && action.startsWith("pi_start_")) {
     body = { action: "start", providerId: action.slice("pi_start_".length), revision };
   } else if (form && action.startsWith("pi_key.") && typeof event.values.secret === "string") {
-    if (!event.values.secret.trim() || typeof event.values.providerId !== "string" ||
-        event.values.providerId === "choose") throw new Error("Select a provider");
-    body = { action: "start", providerId: event.values.providerId, secret: event.values.secret, revision };
+    if (!target) throw new Error("Select a provider");
+    const [owner, providerId] = JSON.parse(decodeURIComponent(target));
+    if (owner !== actor || !event.values.secret.trim() || typeof providerId !== "string") throw new Error("Select a provider");
+    const { accountId, gatewayId } = event.values;
+    body = { action: "start", providerId, secret: event.values.secret, revision, accountId, gatewayId };
   } else if (!form && (action === "pi_logout" || action === "pi_cancel")) {
     body = { action: action.slice(3), revision };
   } else if ((!form && action === "pi_list") || (form && action.startsWith("pi_model."))) {
     body = { action: "list" };
   } else throw new Error("Invalid action");
-  const view = await callPi(ctx, connection, actor, body) as ProviderView;
-  if (!Array.isArray(view.providers) || !view.revision) throw new Error("Incomplete response");
+  const view = await callPi(ctx, connection, actor, body, scope, isAdmin) as ProviderView;
+  if ((store && view.active && view.active.authType !== "api_key") || !Array.isArray(view.providers) || !view.revision) throw new Error("Incomplete response");
+  if (chooseKey) {
+    const providerId = event.values.providerId;
+    if (view.active || view.pending || view.revision !== revision || typeof providerId !== "string" ||
+        !view.providers.some(p => p.id === providerId && p.key)) throw new Error("Select a provider");
+    view.keyForm = { actor, providerId };
+  }
   if (copilot && !view.active && !view.pending && view.revision === revision &&
-      view.providers.some(p => p.id === "github-copilot" && p.subscription)) view.confirmCopilot = true;
+      view.providers.some(p => p.id === "github-copilot" && p.account && !p.unavailable)) view.confirmCopilot = true;
   if (action === "pi_logout" && view.active) throw new Error("Sign-out not confirmed");
-  if (action === "pi_logout" || (action === "pi_list" && connection.provider && connection.provider.id !== view.active?.id)) {
+  if (connection.provider?.scope === scope && (action === "pi_logout" || (action === "pi_list" && connection.provider.id !== view.active?.id))) {
     return { view, selection: null };
   }
   if (form && action.startsWith("pi_model.")) {
@@ -149,7 +197,7 @@ export async function providerAction(
       throw new Error("Change model again");
     }
     const { id, providerId, label, authType } = active;
-    return { view, selection: { id, providerId, label, authType }, model: providerId + "/" + value };
+    return { view, selection: { id, providerId, label, authType, scope }, model: providerId + "/" + value };
   }
   return { view };
 }

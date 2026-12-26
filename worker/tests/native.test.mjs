@@ -39,7 +39,7 @@ function worker(t, outboundService, token = "sample", data = mkdtempSync(join(tm
   t.after(() => mf.dispose());
   async function call(input, authorization = "Bearer sample") {
     const response = await mf.dispatchFetch("https://example.test/pi", {
-      method: "POST", headers: { authorization }, body: JSON.stringify({ binding, actor, ...input }),
+      method: "POST", headers: { authorization }, body: JSON.stringify({ binding, actor, scope:"personal", ...input }),
     });
     if (response.status === 401) return "unauthorized";
     const text = await response.text();
@@ -65,13 +65,12 @@ test("the bundled Worker refuses missing and wrong site authentication", async t
   }
 });
 
-test("native Meta login, scoped status, restart and logout use only synthetic transport", async t => {
+test("native xAI login, scoped status, restart and logout use only synthetic transport", async t => {
   const phases = [];
   const transport = req => {
     const path = new URL(req.url).pathname;
-    if (path.endsWith("/device/authorization/")) { phases.push("device"); return Response.json(fixture); }
-    if (path.endsWith("/device/token/")) { phases.push("approved"); return Response.json({ access_token: "sample-identity" }); }
-    if (path.endsWith("/muse-code/key")) { phases.push("exchange"); return Response.json({ api_key: "sample-model-key" }); }
+    if (path.endsWith("/device/code")) { phases.push("device"); return Response.json(fixture); }
+    if (path.endsWith("/token")) { phases.push("approved"); return Response.json({ access_token: "sample-identity", refresh_token:"private-device", expires_in:3600 }); }
     phases.push("unexpected");
     return Response.json({}, {status: 403});
   };
@@ -79,17 +78,23 @@ test("native Meta login, scoped status, restart and logout use only synthetic tr
   const list = await call({action: "list"});
   assert.ok(list.ok);
   const subscriptions = builtinProviders().filter(p => p.auth.oauth?.isSubscription)
-    .map(p => p.id).filter(id => !["anthropic", "openai"].includes(id));
+    .map(p => p.id);
+  assert.deepEqual(list.providers.map(p => p.id).sort(), builtinProviders().map(p => p.id).sort());
+  for (const p of builtinProviders()) {
+    const visible = list.providers.find(item => item.id === p.id);
+    assert.equal(visible.key, !!p.auth.apiKey?.login);
+    assert.equal(visible.account, p.auth.oauth?.name);
+  }
   assert.deepEqual(list.providers.filter(p => p.subscription).map(p => p.id).sort(), subscriptions.sort());
-  const start = { action: "start", providerId: "meta", revision: list.revision };
+  const start = { action: "start", providerId: "xai", revision: list.revision };
   const page = await call(start);
   assert.equal(page.pending?.code, fixture.user_code);
   assert.equal((await call({action:"list", actor:"second"})).pending?.code, undefined);
   assert.equal((await call({...start, action:"cancel", revision: page.revision, actor:"second"})).ok, false);
   assert.equal((await call(start)).ok, false);
   const done = await finish(call);
-  assert.equal(done.active?.providerId, "meta");
-  assert.ok(done.active.models.includes("muse-wonder-1.0"));
+  assert.equal(done.active?.providerId, "xai");
+  assert.ok(done.active.models.length);
   assert.equal((await call({action:"list",binding:"other-worker-binding"})).active, undefined);
   await mf.dispose();
   const restarted = worker(t, transport, "sample", data);
@@ -98,18 +103,21 @@ test("native Meta login, scoped status, restart and logout use only synthetic tr
   const signedOut = await restarted.call({ action:"logout", revision: next.revision });
   assert.ok(signedOut.ok);
   assert.equal(signedOut.active, undefined);
-  assert.deepEqual(phases, ["device","approved","exchange"]);
+  assert.deepEqual(phases, ["device","approved"]);
 });
 
-for (const [providerId, path] of [
+const deviceMethods = [
   ["github-copilot", "/login/device/code"],
   ["kimi-coding", "/api/oauth/device_authorization"],
   ["openai-codex", "/api/accounts/deviceauth/usercode"],
   ["xai", "/oauth2/device/code"],
-]) test(`Pi starts native ${providerId} device mode and honors cancellation`, async t => {
+  ["radius", "/v1/oauth/device"],
+];
+for (const [providerId, path] of deviceMethods) test(`Pi starts native ${providerId} device mode and honors cancellation`, async t => {
   const seen = [];
   const { call } = worker(t, req => {
     seen.push(new URL(req.url).pathname);
+    if (req.url.endsWith("/v1/oauth/token")) return Response.json({error:"authorization_pending"},{status:400});
     if (req.url.endsWith("/deviceauth/token")) return Response.json({}, {status: 403});
     return Response.json({ ...fixture, device_auth_id: "private-device",
       verification_uri_complete: "https://example.test/approve" });
@@ -130,9 +138,9 @@ for (const [providerId, path] of [
 });
 
 test("denial leaves no active grant and exposes no provider error payload", async t => {
-  const {call} = worker(t, req => req.url.endsWith("/authorization/") ? Response.json(fixture) :
+  const {call} = worker(t, req => req.url.endsWith("/device/code") ? Response.json(fixture) :
     Response.json({ error:"access_denied", error_description:"sample-identity" }, {status:400}));
-  assert.ok((await call({action:"start",providerId:"meta",revision:"initial"})).pending);
+  assert.ok((await call({action:"start",providerId:"xai",revision:"initial"})).pending);
   const status = await finish(call);
   assert.equal(status.failed, "sign_in");
   assert.equal(status.active, undefined);
@@ -141,7 +149,7 @@ test("denial leaves no active grant and exposes no provider error payload", asyn
 test("only enabled Pi methods may start and a key never crosses grants", async t => {
   let sends = 0;
   const {call} = worker(t, () => { sends++; return Response.json({},{status:403}); });
-  for (const providerId of ["openai","anthropic","google","unknown"]) {
+  for (const providerId of ["openai","anthropic","meta","google","unknown"]) {
     const result = await call({action:"start", providerId, revision:"initial"});
     assert.equal(result.ok, false);
   }
@@ -189,9 +197,8 @@ test("compiled EmDash buttons drive Pi sign-in and sign-out through the real Wor
   const {default:plugin} = await import("../../dist/plugin.mjs");
   const {validateBlockResponse} = await import("@emdash-cms/blocks/server");
   const { mf } = worker(t, req => {
-    if (req.url.endsWith("/device/authorization/")) return Response.json(fixture);
-    if (req.url.endsWith("/device/token/")) return Response.json({access_token:"sample-identity"});
-    if (req.url.endsWith("/muse-code/key")) return Response.json({api_key:"sample-model-key"});
+    if (req.url.endsWith("/device/code")) return Response.json(fixture);
+    if (req.url.endsWith("/token")) return Response.json({access_token:"sample-identity",refresh_token:"private-device",expires_in:3600});
     return Response.json({}, {status:403});
   });
   const {ctx,route} = createHost({
@@ -217,8 +224,11 @@ test("compiled EmDash buttons drive Pi sign-in and sign-out through the real Wor
   const setup = await ui({type:"form_submit",action_id:"save_connection",
     values:{workerUrl:"https://example.test",workerToken:"sample"}});
   const list = await click(setup, "pi_list");
-  assert.equal(list.filter(b => b.type === "actions").length,5);
-  const pending = await click(list, "pi_start_meta");
+  assert.deepEqual(list.flatMap(b => b.elements ?? []).map(b=>b.action_id).filter(s=>s.startsWith("pi_start_")).sort(),
+    deviceMethods.map(([id])=>"pi_start_"+id).sort());
+  assert.match(JSON.stringify(list), /Claude Pro/);
+  assert.match(JSON.stringify(list), /Muse/);
+  const pending = await click(list, "pi_start_xai");
   assert.equal(pending[0].command_line, "sample");
   const reloaded = await ui({type:"page_load"});
   let selection = await click(reloaded,"pi_list");
@@ -227,11 +237,14 @@ test("compiled EmDash buttons drive Pi sign-in and sign-out through the real Wor
     selection = await click(selection,"pi_list");
   }
   const form = selection.find(b => b.block_id==="pi-model");
-  const chosen = await ui({type:"form_submit", action_id:form.submit.action_id, values:{model:"muse-wonder-1.0"}});
-  assert.equal(JSON.parse(await ctx.settings.get("connection")).model,"meta/muse-wonder-1.0");
+  const model=form.fields[0].options[1].value;
+  const chosen = await ui({type:"form_submit", action_id:form.submit.action_id, values:{model}});
+  assert.equal(JSON.parse(await ctx.settings.get("connection")).choices[0].model,"xai/"+model);
   const loggedOut = await click(chosen,"pi_logout");
-  assert.equal(JSON.parse(await ctx.settings.get("connection")).provider, undefined);
-  const key = loggedOut.find(b => b.block_id==="pi-api-key");
+  assert.equal(JSON.parse(await ctx.settings.get("connection")).choices.length, 0);
+  const picker = loggedOut.find(b => b.block_id==="pi-api-provider");
+  const details = await ui({type:"form_submit", action_id:picker.submit.action_id,values:{providerId:"anthropic"}});
+  const key = details.find(b => b.block_id==="pi-api-key");
   const saved = await ui({type:"form_submit", action_id:key.submit.action_id,
     values:{providerId:"anthropic",secret:"sample-api-key"}});
   assert.ok(saved.some(b=>b.block_id==="pi-model"));
@@ -289,17 +302,15 @@ test("Copilot cannot start policy-changing login without confirmation", async t 
   assert.equal(contacted,false);
 });
 
-test("Meta provider setup is distinct from denial and discloses no action URL", async t => {
-  const {call}=worker(t,req => {
-    if (req.url.endsWith("/device/authorization/")) return Response.json(fixture);
-    if (req.url.endsWith("/device/token/")) return Response.json({access_token:"sample-identity"});
-    return Response.json({action_url:"https://example.test/sample-identity"});
-  });
-  await call({action:"start",providerId:"meta",revision:"initial"});
-  const result=await finish(call);
-  assert.equal(result.failed,"meta_setup");
-  assert.equal(result.active,undefined);
-  assert.equal((await call({action:"list",actor:"second"})).failed,undefined);
+test("an administrator can share API billing but cannot share a subscription", async t => {
+  const {call}=worker(t,()=>assert.fail("Unexpected provider request"));
+  const shared=await call({action:"list",scope:"store"});
+  assert.ok(shared.providers.some(p=>p.id==="meta" && p.key));
+  assert.ok(!shared.providers.some(p=>p.subscription));
+  for (const scope of ["store","unsupported",null,undefined]) {
+    const start=await call({action:"start",scope,manageStore:true,providerId:"xai",revision:"initial"});
+    assert.equal(start.ok,false);
+  }
 });
 
 test("a revoked native subscription stops before model dispatch with sign-in guidance", async t => {
@@ -314,6 +325,8 @@ test("a revoked native subscription stops before model dispatch with sign-in gui
     sent++;
     return Response.json({},{status:403});
   });
+  const shared=await call({action:"start",providerId:"anthropic",revision:"initial",scope:"store",manageStore:true,secret:"sample-api-key"});
+  assert.ok(shared.active);
   await call({action:"start",providerId:"xai",revision:"initial"});
   const {active}=await finish(call);
   const result=await call({action:"turn",id:active.id,providerId:"xai",model:active.models[0],prompt:"Example",system:"Example"});
@@ -330,7 +343,7 @@ test("Pi attempts every eligible Copilot model and exposes its complete filtered
   const {call}=worker(t,req=>{
     const path = new URL(req.url).pathname;
     if (path==="/login/device/code") return Response.json(fixture);
-    if (path==="/login/oauth/access_token") return Response.json({access_token:"sample-identity"});
+    if (path==="/login/oauth/access_token") return Response.json({access_token:"sample-identity",refresh_token:"private-device",expires_in:3600});
     if (path==="/copilot_internal/v2/token") {
       return Response.json({token:"sample-model-key",expires_at:Math.floor(Date.now()/1000)+3600});
     }
@@ -360,4 +373,119 @@ test("Pi cannot treat a submitted key as a Claude subscription", async t => {
   const view = await call({action:"list"});
   assert.equal(view.active,undefined);
   assert.equal(view.revision,"initial");
+});
+
+test("personal and store keys have independent grants, ownership and revocation", async t => {
+  let sent = 0;
+  const {call}=worker(t, () => { sent++; return Response.json({}, {status:403}); });
+  const setup={action:"start",revision:"initial",providerId:"meta",secret:"sample-api-key"};
+  const personal=await call({...setup,scope:"personal"});
+  assert.ok(personal.active?.models.includes("muse-wonder-1.0"));
+  for(const actor of ["second","third"]) {
+    assert.equal((await call({action:"list",actor})).active,undefined);
+    assert.equal((await call({action:"logout",actor,revision:personal.revision})).ok,false);
+  }
+  assert.equal((await call({...setup,scope:"store"})).ok,false);
+  assert.equal((await call({...setup,scope:"store",providerId:"xai",secret:undefined,manageStore:true})).ok,false);
+  const store=await call({...setup,scope:"store",manageStore:true});
+  assert.equal(store.active.authType,"api_key");
+  assert.notEqual(store.active.id,personal.active.id);
+  assert.equal((await call({action:"list",scope:"store",actor:"second"})).active.id,store.active.id);
+  const turn={action:"turn",actor:"second",providerId:"meta",model:personal.active.models[0],prompt:"Draft",system:"Test"};
+  for (const id of [personal.active.id,store.active.id]) {
+    assert.equal((await call({...turn,id})).reason,"auth");
+  }
+  const remove={action:"logout",scope:"store",revision:store.revision};
+  assert.equal((await call(remove)).ok,false);
+  assert.ok((await call({...remove,manageStore:true})).ok);
+  assert.equal((await call({...turn,scope:"store",id:store.active.id})).reason,"auth");
+  assert.equal((await call({action:"list"})).active.id,personal.active.id);
+  assert.equal(sent,0);
+});
+
+test("Pi refreshes only the selected dynamic catalog and rechecks it before dispatch", async t => {
+  const requests = [];
+  let allowed = true;
+  const {call} = worker(t, req => {
+    const path = new URL(req.url).pathname;
+    requests.push(path);
+    if (path !== "/v1/config" || !allowed) return Response.json({}, {status:403});
+    return Response.json({baseUrl:"https://example.test", models:[
+      {id:"allowed-chat", name:"Approved", input:["text"], cost:{}, contextWindow:8192, maxTokens:2048, reasoning:false},
+    ]});
+  });
+  const page = await call({action:"start", providerId:"radius", revision:"initial", secret:"sample-api-key"});
+  assert.deepEqual(page.active?.models,["allowed-chat"]);
+  allowed = false;
+  const turn = await call({action:"turn", id:page.active.id, providerId:"radius", model:"allowed-chat", prompt:"Example", system:"Test"});
+  assert.equal(turn.reason,"access");
+  const stale = await call({action:"list"});
+  assert.deepEqual(stale.active.models, []);
+  assert.equal(stale.active.catalogFailed,true);
+  assert.deepEqual(requests,["/v1/config","/v1/config","/v1/config"]);
+  assert.ok((await call({action:"logout",revision:stale.revision})).ok);
+});
+
+test("Pi's built-in key methods accept their native inputs and expose the complete static chat catalog", async t => {
+  const {call}=worker(t,()=>assert.fail("Unexpected request"));
+  for (const p of builtinProviders().filter(p=>p.auth.apiKey?.login && !p.refreshModels)) {
+    const page=await call({action:"start",actor:p.id,providerId:p.id,revision:"initial",secret:"sample-api-key",
+      accountId:"a".repeat(32),gatewayId:"example"});
+    assert.equal(page.active?.providerId,p.id,p.id);
+    assert.deepEqual(page.active.models.slice().sort(),p.getModels().map(m=>m.id).sort(),p.id);
+  }
+});
+
+test("two EmDash users keep separate choices and must opt into shared API billing", async t => {
+  const {createHost} = await import("../../tests/host.mjs");
+  const {default:plugin} = await import("../../dist/plugin.mjs");
+  const {validateBlockResponse} = await import("@emdash-cms/blocks/server");
+  const {mf}=worker(t,()=>assert.fail("Unexpected provider request"));
+  const {ctx,route}=createHost({httpFetch:(url,init)=>mf.dispatchFetch(url,init)});
+  const page=async(id,input,deny=false)=>{
+    const req=route(input);
+    req.user={...req.user,id,role:id==="owner"?50:40};
+    const response=await plugin.routes.admin.handler(req,ctx);
+    const check=validateBlockResponse(response);
+    assert.ok(check.valid,JSON.stringify(check.errors));
+    assert.equal(response.toast?.type==="error",deny,response.toast?.message);
+    assert.doesNotMatch(JSON.stringify(response)+await ctx.settings.get("connection"),/sample-api-key/);
+    if (input.type === "page_load") return response.blocks;
+    return response.blocks.find(b=>b.type==="tab").panels;
+  };
+  const click=(id,action_id,value,deny)=>page(id,{type:"block_action",action_id,value},deny);
+  const form=(panels,block)=>panels[1].blocks.find(b=>b.block_id===block)?.submit.action_id;
+  const submit=(id,action_id,values,deny)=>page(id,{type:"form_submit",action_id,values},deny);
+  const load=async id=>JSON.stringify(await page(id,{type:"page_load"}));
+  const owner="owner", editor="editor.two";
+  await submit(owner,"save_connection",{workerUrl:"https://example.test",workerToken:"sample"});
+  const personal=await click(owner,"pi_list");
+  const classify=await submit(owner,form(personal,"pi-api-provider"),{providerId:"typesafe"});
+  assert.equal(form(classify,"pi-api-key"),undefined);
+  const details=await submit(owner,form(personal,"pi-api-provider"),{providerId:"anthropic"});
+  const key=form(details,"pi-api-key");
+  const value={secret:"sample-api-key"};
+  await submit(editor,key,value,true);
+  const options=await submit(owner,key,value);
+  const model=options[1].blocks.find(b=>b.block_id==="pi-model").fields[0].options[1].value;
+  await submit(owner,form(options,"pi-model"),{model});
+  assert.ok((await load(owner)).includes("anthropic/"+model));
+  assert.ok(!(await load(editor)).includes("anthropic/"+model));
+  assert.equal(form(await click(editor,"pi_store_list"),"pi-api-provider"),undefined);
+  const shared=await click(owner,"pi_store_list");
+  const storeKey=form(await submit(owner,form(shared,"pi-api-provider"),{providerId:"openrouter"}),"pi-api-key");
+  await submit(editor,storeKey,value,true);
+  const stored=await submit(owner,storeKey,value);
+  assert.ok(!(await load(editor)).includes("Store ·"));
+  const choice=await click(editor,"pi_store_list");
+  const models=choice[1].blocks.find(b=>b.block_id==="pi-model").fields[0].options.slice(1);
+  assert.equal(models.length,builtinProviders().find(p=>p.id==="openrouter").getModels().length);
+  await submit(editor,form(choice,"pi-model"),{model:models[0].value});
+  assert.ok((await load(editor)).includes("Send using store billing"));
+  const revoke=stored[1].blocks.flatMap(b=>b.elements??[]).find(b=>b.action_id==="pi_store_logout");
+  await click(editor,revoke.action_id,revoke.value,true);
+  await click(owner,revoke.action_id,revoke.value);
+  assert.ok(!(await load(editor)).includes("Send using store billing"));
+  assert.ok((await load(owner)).includes("anthropic/"+model));
+  await submit(editor,form(choice,"pi-model"),{model:models[0].value},true);
 });

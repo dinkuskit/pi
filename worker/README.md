@@ -5,20 +5,29 @@ The EmDash plugin uses the matching bearer for `POST /pi`. Keep the
 SQLite object binding and enable the checked-in Node compatibility flag
 for Pi’s bundled authentication code. No local CLI or terminal is needed.
 
-[NativePi](src/native.ts) uses Pi’s `models.login`, `getAvailable`,
-`completeSimple` and `logout`. Each connection has one active provider.
-Device approvals wait up to five minutes in memory. Expiry, cancellation
-or a restart may require starting again. Only the initiating admin sees
-the device prompt. The Worker stores the resulting Pi credential in the
-object’s SQLite-backed key-value store under the connection’s random
-binding. The Worker token authorizes requests for this store, so keep
-it private. An editor can consume the selected account’s quota.
+[NativePi](src/native.ts) registers Pi’s built-in providers and delegates
+login, model discovery, refresh, text generation and logout to `pi-ai`.
+After a Pi upgrade, run the bundled tests to check the new catalog and
+any changes to Pi’s interactive prompts. See the
+[provider guide](../README.md#how-the-provider-list-works).
 
-The plugin receives a list of compatible methods and models, status,
-temporary sign-in instructions and text replies. The Worker never returns
-stored credentials. Pi refreshes credentials on demand. A completed
-refresh cannot overwrite a newer grant or undo sign-out. Signing out
-removes the local grant. Manage provider-side revocation at the provider.
+The plugin derives the editor ID and administrator role from the EmDash
+route. Keep the Worker bearer private. It authorizes these assertions for
+the whole store. Anyone who controls the Worker or the bearer is trusted.
+Use stable EmDash IDs and sign out before retiring an account.
+
+The Durable Object keeps one personal grant per store binding and editor
+in SQLite-backed storage. Administrators can also configure one store API
+key. A store grant cannot hold a subscription. Each editor chooses which
+connection and model to use. The shared workspace still displays prompts
+and replies. Older site-wide grants remain separate and require a new
+sign-in. The plugin stores selections, not provider credentials.
+
+Device approvals wait up to five minutes in memory. Only the initiating
+user sees the prompt. Expiry, cancellation or restart may require starting
+again. A late refresh cannot replace a newer grant or undo sign-out.
+Signing out removes the local grant. Manage provider-side revocation at
+the provider.
 
 ## Upgrading an existing object
 

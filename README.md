@@ -55,55 +55,61 @@ a recorded review by resubmitting the old list.
 
 ### Connect a provider
 
-1. Configure `PI_WORKER_TOKEN` on a dedicated [companion Worker](worker/README.md)
-   and save the same value with its HTTPS URL in EmDash. Without this step
-   you can still use the local proposal queue.
-2. As an administrator, open **Providers → Connect a provider**. Choose a
-   subscription, or select a provider in the separate API key form. The
-   selected account is shared with editors of this store. Usage limits and
-   charges depend on your provider.
-3. For a subscription, use the code on the provider’s page and return to
-   **Check sign-in**. To resume after a reload, reopen **Providers**.
-   The initiating administrator can cancel. Another administrator sees
-   only that sign-in is in progress. An interrupted attempt may need a
-   fresh code.
-4. Choose one of Pi’s available chat models and select **Use this model**.
-   Saving a key does not verify access to a model. You can change models
-   or sign out under **Manage provider**. Sign out before changing Workers.
-   Disconnecting locally leaves the old Worker’s stored data in place.
-   If only its token changes, use **Collections & Connection → Update
-   Worker token**. This verifies the new bearer against the same Worker
-   and keeps the existing grant reachable. Old provider forms expire.
+1. An administrator configures `PI_WORKER_TOKEN` on a dedicated
+   [companion Worker](worker/README.md) and saves the same value with
+   its HTTPS URL in EmDash. The proposal queue works without a Worker.
+2. As an editor or administrator, open **Providers → Personal connection**.
+   Choose an account button or select an API provider and continue to
+   the key form. Use a store you trust. Its Worker stores the credential.
+   Your selection follows your EmDash account on this store. Other editors
+   can see the shared task, including its prompt and reply.
+3. For a device login, approve the code on the provider’s page and return
+   to **Check sign-in**. You can reopen your personal connection after a
+   reload or cancel a pending login. An interruption may require a new code.
+4. Choose a chat model and select **Use this model**. You can sign out or
+   change models under **Personal connection**. Saving a key alone does
+   not verify model access. Each provider controls availability and billing.
 
-The Worker calls the same `pi-ai` library behind Pi’s `/login` command.
-Pi handles the provider exchange, refresh and sign-out. The store’s
-Worker keeps the resulting credential. EmDash stores the Worker connection
-and selected provider and model. It does not use your computer’s Pi
-account, a Radius account or Pi Roam.
+**Optional store billing.** An administrator can open **Store API access**
+and share one API key with all editors and administrators. Each person
+must select a store model and confirm **Use store billing**. A failed
+personal request stops. Pi never switches billing sources or retries on
+another model automatically. Removing the shared key revokes it for
+everyone and preserves personal connections.
 
-Pi can enable additional models on your GitHub Copilot account when
-you approve its device code. Review the confirmation first. Signing out
-does not undo those changes. If Meta requires Model API setup, complete
-it on the Meta developer site with the same account and sign in again.
+Before switching Workers, have each person sign out and remove shared
+access. Disconnecting EmDash leaves the old Worker’s data in place.
+If only its token changes, use **Collections & Connection → Update
+Worker token**. This verifies the new bearer against the same Worker
+and keeps existing grants reachable. Old provider forms expire.
 
-This Worker supports the native device flows for OpenAI Codex, GitHub
-Copilot on github.com, Kimi Code, Meta Muse and xAI. The Worker builds
-labels and model choices from the installed Pi providers. The model
-picker shows the full chat list returned by Pi for the connected account.
-Copilot checks its account catalog during login and tries to enable eligible
-models. Provider policy, plan limits and models missing from this Pi version
-can make this list differ from the provider’s own app. The Worker offers a
-subset of the CLI methods. The separate OpenAI browser login expects a
-local callback listener. Google AI Ultra uses a local callback and its own
-OAuth client. Google API keys use separate billing. A Pi upgrade that changes
-the subscription catalog needs a compatibility check in the Worker tests.
+### How the provider list works
 
-**Claude Pro and Max** appear in the Pi terminal, including a
-[copy-code option](https://github.com/earendil-works/pi/pull/10194).
-[Anthropic’s developer rules](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use)
-exclude offering those subscription credentials to run a third-party app
-for other users. Choose **Anthropic** in the API key form to use Claude
-here. Anthropic bills API usage separately from the subscription.
+The Worker reads the built-in providers, sign-in methods and model lists
+from its pinned version of `pi-ai`, the library behind Pi’s `/login`.
+Updating that dependency updates the catalog on the next build. A local
+Pi upgrade or a terminal extension has no effect on the deployed Worker.
+A new prompt or callback type may need Worker support. The
+[compatibility tests](worker/tests/native.test.mjs) compare the compiled
+UI and Worker with Pi and exercise the device flows.
+
+- In Pi 1.11.0 the Worker can start GitHub Copilot (github.com), Kimi
+  Code, OpenAI Codex, Radius and xAI device sign-ins. Copilot asks for
+  confirmation because Pi may enable eligible models on the account.
+  Signing out does not reverse that change.
+- The picker shows the full chat catalog Pi returns for the selected
+  provider. Pi can return a static catalog even if a particular plan
+  excludes a model. For dynamic catalogs the Worker refreshes the list
+  again before sending. A failed refresh stops the request.
+- The separate OpenAI and OpenRouter browser flows need local callbacks.
+  The terminal registers Google AI Ultra with an additional OAuth client.
+  **Other Pi sign-in methods** explains unavailable built-in account options.
+- **Anthropic** supports API keys here with separate billing. Pi’s terminal
+  offers a [Claude account option](https://github.com/earendil-works/pi/pull/10194).
+  [Anthropic’s developer rules](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use)
+  restrict third-party apps from storing and using those plan credentials.
+  **Meta** uses its pay-as-you-go Model API. [Muse Code subscriptions](https://dev.meta.ai/help/subscriptions/what-is-a-muse-code-subscription)
+  cover its CLI.
 
 ### Prompt and reply state
 

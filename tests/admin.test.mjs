@@ -119,6 +119,9 @@ function connectedHost(overrides = {}, options = {}) {
       authorityMode: "read_only",
       enabledCollections: ["pages"],
       ...overrides,
+      provider: undefined,
+      choices: overrides.provider ? [{actor:"u1", provider:overrides.provider,
+        model:overrides.model ?? "anthropic/claude-opus-4.6:high"}] : [],
     },
     ...options,
   });
@@ -707,9 +710,9 @@ async function promptButton({ ctx, route }) {
 }
 const ask = async (host, prompt) =>
   admin(host.route({ type: "form_submit", action_id: await promptButton(host), values: { prompt } }), host.ctx);
-const testSubscription = { id: "current", providerId: "anthropic", label: "Anthropic", authType: "api_key" };
+const testSubscription = { scope:"personal", id: "current", providerId: "anthropic", label: "Anthropic", authType: "api_key" };
 function answer(reply, status = "completed") {
-  return Response.json({ ok: true, binding: "sample-worker-binding", id: "current", model: "claude-opus-4.6:high", status, reply });
+  return Response.json({ ok: true, scope:"personal", binding: "sample-worker-binding", id: "current", model: "claude-opus-4.6:high", status, reply });
 }
 
 function meterPrompt(host) {
@@ -1091,25 +1094,25 @@ test("a completed reply can be cleared from the reloaded workspace", async () =>
 const piAction = (host, action_id, value) => admin(host.route({type:"block_action", action_id, value}), host.ctx);
 const binding = "sample-worker-binding";
 const mockView = {
-  ok:true, binding, revision:"one",
-  providers:[{id:"meta", name:"Meta", subscription:"Meta (Muse subscription)", key:true}],
+  ok:true, scope:"personal", binding, revision:"one",
+  providers:[{id:"xai", name:"xAI", account:"xAI (Grok subscription)", subscription:true, key:true}],
 };
 const submit = (host, action_id, values) => admin(host.route({type:"form_submit", action_id, values}), host.ctx);
 
-test("only a signed-in administrator can see or start a native provider login", async () => {
+test("provider actions require a signed-in identity even for administrators", async () => {
   for (const role of [40, 49, 50]) {
     let calls = 0;
     const host = connectedHost({}, {role, httpFetch:async () => {calls++;return Response.json(mockView);}});
-    if (role === 50) host.route = input => ({input,user:{role}});
+    host.route = input => ({input,user:{role}});
     for (const result of [
       await piAction(host,"pi_list"),
-      await piAction(host,"pi_start_meta",binding+".one"),
+      await piAction(host,"pi_start_xai",binding+".one"),
       await piAction(host,"pi_cancel",binding+".one"),
       await piAction(host,"pi_logout",binding+".one"),
       await submit(host,"pi_key."+binding+".one",{secret:"synthetic",providerId:"meta"}),
     ]) {
       assert.equal(result.toast?.type, "error");
-      assert.doesNotMatch(JSON.stringify(result.blocks), /Muse subscription|synthetic/);
+      assert.doesNotMatch(JSON.stringify(result.blocks), /Grok subscription|synthetic/);
     }
     assert.equal(calls, 0);
   }
@@ -1125,12 +1128,12 @@ test("the picker uses Worker methods and omits unsupported options and old sign-
   }});
   const page = await piAction(host, "pi_list");
   assert.equal(validateBlockResponse(page).valid,true);
-  assert.match(JSON.stringify(page),/pi_start_meta/);
+  assert.match(JSON.stringify(page),/pi_start_xai/);
   assert.doesNotMatch(JSON.stringify(page),/OpenAI|Anthropic|oauth_openai|apiKey|access token/i);
   await piAction(host, "start_oauth_muse");
   await piAction(host, "poll_oauth_device");
   await submit(host, "save_subscription_key", {providerId:"meta",apiKey:"legacy"});
-  assert.deepEqual(calls, [{action:"list",actor:"u1",binding}]);
+  assert.deepEqual(calls, [{action:"list",actor:"u1",scope:"personal",binding}]);
   assert.equal(await host.ctx.kv.get("pending_oauth"),null);
 });
 
@@ -1169,7 +1172,7 @@ test("model selection requires a matching Worker, revision, catalog and settings
     if (failure === "conflict") host.ctx.settings.compareAndSet = async () => ({applied:false});
     const result = await submit(host, "pi_model."+binding+".one", {model:"model-one"});
     assert.equal(result.toast?.type,"error",failure);
-    assert.equal(JSON.parse(await host.ctx.settings.get("connection"))?.provider, undefined);
+    assert.equal(JSON.parse(await host.ctx.settings.get("connection"))?.choices?.length ?? 0, 0);
   }
 });
 
@@ -1190,7 +1193,7 @@ test("one request uses the selected Pi model, keeps its reported model, and fits
     const body = JSON.parse(init.body);
     assert.equal(body.model,"fixture");
     assert.equal(body.action,"turn");
-    return Response.json({ok:true,binding,id:"current",model:"fixture",responseModel:"fixture-resolved",status:"completed",reply:"Answer"});
+    return Response.json({ok:true,scope:"personal",binding,id:"current",model:"fixture",responseModel:"fixture-resolved",status:"completed",reply:"Answer"});
   }});
   const calls = meterPrompt(host);
   const response = await ask(host, "Draft");
@@ -1283,9 +1286,9 @@ test("the token form verifies the same Worker before saving and rejects stale su
   assert.equal(updated.toast.type,"success");
   assert.doesNotMatch(JSON.stringify(updated),/new-fixture/);
   assert.equal((await change()).toast.type,"error");
-  assert.deepEqual(calls,Array(2).fill({binding,actor:"u1",action:"list"}));
+  assert.deepEqual(calls,Array(2).fill({binding,actor:"u1",action:"list",scope:"personal"}));
   const current = JSON.parse(await host.ctx.settings.get("connection"));
-  assert.deepEqual(current.provider,testSubscription);
+  assert.deepEqual(current.choices[0].provider,testSubscription);
   assert.notEqual(current.workerBinding,binding);
   assert.equal(current.credentialBinding,binding);
 });
@@ -1313,7 +1316,9 @@ test("a stale prompt cannot cross a model, account or Worker change", async () =
     }});
     const original = await promptButton(host);
     const row = await host.ctx.settings.getVersioned("connection");
-    const next = { ...JSON.parse(row.value), ...change };
+    const next = JSON.parse(row.value);
+    if (change.workerBinding) next.workerBinding = change.workerBinding;
+    else Object.assign(next.choices[0], change);
     await host.ctx.settings.compareAndSet("connection", row.revision, JSON.stringify(next));
     const result = await submit(host, original, {prompt:"Private draft"});
     assert.equal(requests,0);
@@ -1336,7 +1341,7 @@ test("a Copilot button requires explicit policy consent before requesting a devi
   const calls = [];
   const host = connectedHost({}, {httpFetch:async (_,init)=>{
     calls.push(JSON.parse(init.body));
-    return Response.json({...mockView,providers:[{id:"github-copilot",name:"GitHub Copilot",subscription:"GitHub Copilot",key:true}]});
+    return Response.json({...mockView,providers:[{id:"github-copilot",name:"GitHub Copilot",account:"GitHub Copilot",subscription:true,key:true}]});
   }});
   const page = await piAction(host,"pi_start_github-copilot",binding+".one");
   assert.ok(validateBlockResponse(page).valid);
@@ -1349,15 +1354,17 @@ test("a Copilot button requires explicit policy consent before requesting a devi
   assert.equal(calls[1].allowModelChanges,true);
 });
 
-test("Meta account setup has a recovery step and never opens a returned third-party URL", async () => {
-  const host = connectedHost({}, {httpFetch:async () => Response.json({...mockView,failed:"meta_setup"})});
+test("Meta shows separate billing and offers only a Model API key", async () => {
+  const providers = [{id:"meta",name:"Meta",key:true,account:"Meta Muse",unavailable:"Meta API is pay-as-you-go."}];
+  const host = connectedHost({}, {httpFetch:async () => Response.json({...mockView,providers})});
   const result = await piAction(host,"pi_list");
   assert.equal(validateBlockResponse(result).valid,true);
-  assert.match(JSON.stringify(result),/finish Meta Model API setup/i);
+  assert.match(JSON.stringify(result),/pay-as-you-go/i);
+  assert.doesNotMatch(JSON.stringify(result),/pi_start_meta/);
 });
 
 test("the Anthropic API option discloses separate billing without a Claude subscription button", async () => {
-  const providers = [{id:"anthropic", name:"Anthropic", key:true}];
+  const providers = [{id:"anthropic", name:"Anthropic", key:true,account:"Claude",unavailable:"API usage is billed separately from Claude Pro or Max."}];
   const host = connectedHost({}, {httpFetch:async () => Response.json({...mockView, providers})});
   const page = await piAction(host, "pi_list");
   assert.equal(validateBlockResponse(page).valid,true);

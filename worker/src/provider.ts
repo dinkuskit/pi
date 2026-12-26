@@ -1,19 +1,28 @@
-// Public, non-credential subset sent from Pi to an EmDash administrator.
+export type Scope = "personal" | "store";
+
+// Non-credential subset sent from Pi to the signed-in editor.
 export type ProviderView = {
   ok: true;
   binding: string;
+  scope: Scope;
   revision: string;
-  providers: { id: string; name: string; subscription?: string; key: boolean }[];
+  providers: Array<{
+    id: string; name: string;
+    account?: string; subscription?: boolean; unavailable?: string;
+    key: boolean; keyLabel?: string; chat?: boolean;
+  }>;
   active?: {
     id: string;
     providerId: string;
     label: string;
     authType: "oauth" | "api_key";
     models: string[];
+    catalogFailed?: boolean;
   };
   pending?: { busy: boolean; url?: string; code?: string };
-  failed?: "meta_setup" | "sign_in";
+  failed?: "sign_in";
   confirmCopilot?: boolean;
+  keyForm?: { providerId: string; actor: string };
 };
 
 // Match the credential discriminator used by Pi 1.11's Anthropic client.

@@ -35,7 +35,10 @@ export interface PiDurableConnection {
   credentialBinding?: string;
   authorityMode: "read_only" | "propose_with_approval";
   enabledCollections: string[];
+  /** Active choice for the verified actor. Never serialized as a site default. */
   provider?: Selection;
+  choices?: Array<{ actor: string; model: string; provider: Selection }>;
+  choiceRevision?: string;
 }
 
 export interface ActiveTurn {
@@ -164,7 +167,7 @@ async function discoverSiteCollections(
   ];
 }
 
-function parseStoredConnection(raw: unknown): PiDurableConnection | null {
+function parseStoredConnection(raw: unknown, actor: string | undefined): PiDurableConnection | null {
   if (typeof raw !== "string" || !raw) return null;
   try {
     const parsed = JSON.parse(raw) as Partial<PiDurableConnection>;
@@ -174,11 +177,18 @@ function parseStoredConnection(raw: unknown): PiDurableConnection | null {
       typeof parsed.model === "string" &&
       parsed.model.length > 0 && parsed.model.length <= 256
     ) {
+      const choices = Array.isArray(parsed.choices) ? parsed.choices.filter(c =>
+        c && typeof c.actor === "string" && c.actor && typeof c.model === "string" && c.model &&
+        c.provider?.id && typeof c.provider.providerId === "string" &&
+        (c.provider.scope === "personal" || (c.provider.scope === "store" && c.provider.authType === "api_key"))) : [];
+      const choice = actor && parsed.workerBinding ? choices.find(c => c.actor === actor) : undefined;
       return {
         workerUrl: parsed.workerUrl,
         ...(typeof parsed.credentialBinding === "string" ? { credentialBinding: parsed.credentialBinding } : {}),
         ...(typeof parsed.workerBinding === "string" ? { workerBinding: parsed.workerBinding } : {}),
-        model: parsed.model,
+        model: choice?.model ?? NO_MODEL,
+        ...(choices.length ? { choices } : {}),
+        ...(typeof parsed.choiceRevision === "string" ? { choiceRevision: parsed.choiceRevision } : {}),
         workerToken:
           typeof parsed.workerToken === "string" && parsed.workerToken.length > 0
             ? parsed.workerToken
@@ -190,8 +200,7 @@ function parseStoredConnection(raw: unknown): PiDurableConnection | null {
         enabledCollections: Array.isArray(parsed.enabledCollections)
           ? parsed.enabledCollections.filter((item): item is string => typeof item === "string")
           : ["pages", "posts"],
-        ...(parsed.provider && parsed.workerBinding && typeof parsed.provider.id === "string"
-          ? { provider: parsed.provider } : {}),
+        ...(choice ? { provider: choice.provider } : {}),
       };
     }
   } catch {
@@ -200,8 +209,8 @@ function parseStoredConnection(raw: unknown): PiDurableConnection | null {
   return null;
 }
 
-async function loadConnection(ctx: PluginContext): Promise<PiDurableConnection | null> {
-  return parseStoredConnection(await ctx.settings.get("connection"));
+async function loadConnection(ctx: PluginContext, actor: string | undefined): Promise<PiDurableConnection | null> {
+  return parseStoredConnection(await ctx.settings.get("connection"), actor);
 }
 
 type ConnectionUpdate =
@@ -211,11 +220,12 @@ type ConnectionUpdate =
 
 async function persistConnection(
   ctx: PluginContext,
+  actor: string | undefined,
   update: (current: PiDurableConnection | null) => ConnectionUpdate,
 ): Promise<{ status: "written" | "kept"; connection: PiDurableConnection } | { status: "aborted" }> {
   for (let attempt = 0; attempt < 5; attempt += 1) {
     const existing = await ctx.settings.getVersioned<string>("connection");
-    const current = parseStoredConnection(existing?.value);
+    const current = parseStoredConnection(existing?.value, actor);
     const decision = update(current);
     if (decision.action === "abort") return { status: "aborted" };
     if (decision.action === "keep") {
@@ -227,7 +237,7 @@ async function persistConnection(
     const written = await ctx.settings.compareAndSet(
       "connection",
       existing?.revision ?? null,
-      JSON.stringify(decision.value),
+      JSON.stringify({ ...decision.value, provider: undefined, model: NO_MODEL }),
     );
     if (written.applied) return { status: "written", connection: decision.value };
   }
@@ -300,11 +310,11 @@ async function executeModelTurn(
   try {
     const result = await callPi(ctx, connection, actor, {
       action: "turn", prompt, system, providerId: provider.providerId, id: provider.id, model,
-    });
+    }, provider.scope);
     if (result.id !== provider.id || result.model !== model) return UNCONFIRMED;
     if (result.status === "failed") {
       const reason = result.reason;
-      const reply = reason === "renew" ? "Pi could not renew your sign-in. The prompt was not sent. Ask an administrator to sign out and reconnect under Providers." :
+      const reply = reason === "renew" ? "Pi could not renew your sign-in. The prompt was not sent. Sign out and reconnect under Providers." :
         reason === "auth" ? "Check your sign-in under Providers." :
         reason === "billing" ? "Check your provider’s billing and usage limits." :
         reason === "access" ? "Check your access to the selected model." :
@@ -650,7 +660,7 @@ async function detachedReply(
 function promptAction(connection: PiDurableConnection): string {
   const { provider, workerBinding, model } = connection;
   if (!provider) return "ask_agent";
-  const destination = JSON.stringify([workerBinding, provider.id, provider.providerId, model]);
+  const destination = JSON.stringify([workerBinding, provider.scope, provider.id, provider.providerId, model]);
   return "ask_agent_" + base64urlEncode(new TextEncoder().encode(destination));
 }
 
@@ -676,7 +686,7 @@ export function workspacePage(
   }
 
   const pendingCount = proposals.pending.length + proposals.unreadable;
-  const selectedProvider = providerView?.active ?? connection.provider;
+  const selectedProvider = connection.provider;
   const blocks: Block[] = [
     header("Pi Assistant"),
     {
@@ -684,7 +694,7 @@ export function workspacePage(
       items: [
         {
           label: "Provider",
-          value: selectedProvider ? `Saved (${selectedProvider.label})` : "No provider selected",
+          value: selectedProvider ? `${selectedProvider.scope === "store" ? "Store" : "Personal"} · ${selectedProvider.label}` : "No provider selected",
           description: selectedProvider
             ? `Saved via ${selectedProvider.authType === "oauth" ? "provider sign-in" : "API key"}`
             : "Open 'Providers' tab to sign in",
@@ -715,7 +725,7 @@ export function workspacePage(
       banner(
         "alert",
         "Connect a provider",
-        "An administrator can connect a provider under Providers.",
+        "Open Providers to choose your own connection or store API access.",
       ),
     );
   }
@@ -732,7 +742,7 @@ export function workspacePage(
           placeholder: "Can you see my product collection? Draft a headline...",
         },
       ],
-      submit: { label: "Send to Pi", action_id: promptAction(connection) },
+      submit: { label: connection.provider?.scope === "store" ? "Send using store billing" : "Send to Pi", action_id: promptAction(connection) },
     },
   ];
 
@@ -913,9 +923,7 @@ export function workspacePage(
     );
   }
 
-  const providerPanel = isAdmin
-    ? providerBlocks(connection, providerView)
-    : [context("Only an administrator can connect a provider.")];
+  const providerPanel = providerBlocks(connection, isAdmin, providerView);
 
   const settingsBlocks: Block[] = isAdmin
     ? [
@@ -1005,7 +1013,7 @@ export function workspacePage(
 }
 
 function disconnectTarget(connection: PiDurableConnection): string {
-  return (connection.workerBinding ?? "legacy") + "." + (connection.provider?.id ?? "");
+  return (connection.workerBinding ?? "legacy") + "." + (connection.choiceRevision ?? connection.provider?.id ?? "");
 }
 
 export async function piDurableAdmin(
@@ -1077,7 +1085,7 @@ export async function piDurableAdmin(
     };
     // This form is for first setup only. Recheck on every CAS retry so
     // a second tab cannot overwrite a newer account or replace its token.
-    const saved = await persistConnection(ctx, current => current
+    const saved = await persistConnection(ctx, route.user?.id, current => current
       ? { action: "abort" }
       : { action: "write", value: { ...nextConnection, workerBinding: randomId() } });
     if (saved.status === "aborted") {
@@ -1099,14 +1107,14 @@ export async function piDurableAdmin(
     );
   }
 
-  const connection = await loadConnection(ctx);
+  const connection = await loadConnection(ctx, route.user?.id);
   if (!connection) {
     return setupPage(isAdmin, collections);
   }
 
   if (event.type === "block_action" && event.action_id === "disconnect" && isAdmin) {
     const entry = await ctx.settings.getVersioned<string>("connection");
-    const current = parseStoredConnection(entry?.value);
+    const current = parseStoredConnection(entry?.value, route.user?.id);
     if (!entry || !current || event.value !== disconnectTarget(current) ||
         !(await ctx.settings.compareAndDelete("connection", entry.revision)).applied) {
       return { blocks: [banner("error", "Connection changed", "Reload before disconnecting the Worker.")] };
@@ -1154,7 +1162,7 @@ export async function piDurableAdmin(
       credentialBinding: connection.credentialBinding ?? connection.workerBinding };
     try {
       await callPi(ctx, next, route.user.id, { action: "list" });
-      const saved = await persistConnection(ctx, current =>
+      const saved = await persistConnection(ctx, route.user?.id, current =>
         current?.workerUrl === connection.workerUrl && current.workerBinding === connection.workerBinding
           ? { action: "write", value: { ...current, workerToken: token, workerBinding: next.workerBinding,
             credentialBinding: next.credentialBinding } } : { action: "abort" });
@@ -1169,32 +1177,54 @@ export async function piDurableAdmin(
     const actor = route.user?.id;
     const failure = (message: string) => workspacePage(connection, collections, proposals, activeTurn, isAdmin,
       undefined, { type: "error", message }, undefined, 1);
-    if (!isAdmin || !actor) return failure("Only a signed-in administrator can connect a provider.");
-    if (event.type === "form_submit" && event.action_id.startsWith("pi_key.") &&
-        (!event.values.providerId || event.values.providerId === "choose" || !cleanText(event.values.secret, 4096))) {
+    if (!actor) return failure("Sign in before connecting a provider.");
+    if (event.type === "form_submit" && /^pi_(store_)?key\./.test(event.action_id) &&
+        !cleanText(event.values.secret, 4096)) {
       return failure("Select a provider and enter its API key.");
     }
-    if (event.type === "form_submit" && event.action_id.startsWith("pi_key.") &&
+    if (event.type === "form_submit" && /^pi_(store_)?key\./.test(event.action_id) &&
         isClaudeSubscription(event.values.secret)) {
       return failure("Use an Anthropic API key. This form cannot accept a Claude subscription login.");
     }
-    if (event.type === "form_submit" && event.action_id.startsWith("pi_model.") &&
+    if (event.type === "form_submit" && /^pi_(store_)?model\./.test(event.action_id) &&
         (!event.values.model || event.values.model === "choose")) return failure("Choose a model first.");
     try {
-      const { view, selection, model } = await providerAction(ctx, connection, actor, event);
-      const result = await persistConnection(ctx, current => {
+      const { view, selection, model } = await providerAction(ctx, connection, actor, event, isAdmin);
+      const result = await persistConnection(ctx, route.user?.id, current => {
         if (!current || current.workerBinding !== connection.workerBinding ||
             current.provider?.id !== connection.provider?.id || current.model !== connection.model) {
           return { action: "abort" };
         }
+        if (event.action_id === "pi_store_logout" && event.type === "block_action") {
+          // Remove only choices tied to the revoked grant, including other
+          // editors. A personal selection or newer store grant must survive.
+          const removed = (choice: Selection) => choice.scope === "store" &&
+            current.workerBinding + "." + choice.id === event.value;
+          const choices = current.choices?.filter(c => !removed(c.provider));
+          const clear = current.provider && removed(current.provider);
+          return { action: "write", value: {
+            ...current, choices, choiceRevision: randomId(), ...(clear ? { provider: undefined, model: NO_MODEL } : {}),
+          } };
+        }
         if (selection === undefined) return { action: "keep" };
-        return { action: "write", value: { ...current, provider: selection ?? undefined, model: model ?? NO_MODEL } };
+        // Don't reintroduce a store selection from a list response delayed
+        // past an administrator removing or replacing the shared key.
+        if (selection?.scope === "store" && current.choiceRevision !== connection.choiceRevision) {
+          return { action: "abort" };
+        }
+        // Rebuild against the latest revision so a concurrent save by
+        // another editor keeps both selections. Never pick a fallback.
+        const choices = (current.choices ?? []).filter(choice => choice.actor !== actor);
+        if (selection && model) choices.push({ actor, provider: selection, model });
+        return { action: "write", value: {
+          ...current, choices, choiceRevision: randomId(), provider: selection ?? undefined, model: model ?? NO_MODEL,
+        } };
       });
       if (result.status === "aborted") return failure("Settings changed. Check the current provider before continuing.");
       const message = selection ? "Pi model selected." :
-        event.action_id === "pi_logout" ? "Signed out." : "The previous model was cleared.";
+        event.action_id === "pi_store_logout" ? "Store API key removed." : event.action_id === "pi_logout" ? "Signed out." : "The previous model was cleared.";
       return workspacePage(result.connection, collections, proposals, activeTurn, isAdmin, undefined,
-        selection === undefined ? undefined : { type: "success", message }, view, 1);
+        selection === undefined && event.action_id !== "pi_store_logout" ? undefined : { type: "success", message }, view, 1);
     } catch {
       return failure("Could not confirm the provider. Reopen Providers and check your Worker connection.");
     }
@@ -1204,7 +1234,7 @@ export async function piDurableAdmin(
     const enabledCollections = Array.isArray(event.values.enabledCollections)
       ? event.values.enabledCollections.filter((item): item is string => typeof item === "string")
       : collections.filter(col => event.values[`col_${col.slug}`] === true).map(col => col.slug);
-    const saved = await persistConnection(ctx, current => {
+    const saved = await persistConnection(ctx, route.user?.id, current => {
       if (!current) return { action: "abort" };
       return { action: "write", value: { ...current, enabledCollections } };
     });
@@ -1305,7 +1335,7 @@ export async function piDurableAdmin(
     // its own reservation, even if the next prompt has already been cleared.
     const seen = await ctx.kv.getVersioned<ActiveTurn>("active_turn");
     const settings = await ctx.settings.getVersioned<string>("connection");
-    const current = parseStoredConnection(settings?.value);
+    const current = parseStoredConnection(settings?.value, route.user?.id);
     if (!settings || !current || promptAction(current) !== event.action_id ||
         current.workerBinding !== connection.workerBinding || current.model !== connection.model) {
       return taskError("The model or connection changed. Reload before sending the prompt.");
@@ -1395,7 +1425,7 @@ export async function piDurableEditorPanel(
     };
   }
 
-  const connection = await loadConnection(ctx);
+  const connection = await loadConnection(ctx, route.user?.id);
   if (!connection) {
     return {
       blocks: [

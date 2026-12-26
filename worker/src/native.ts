@@ -1,14 +1,7 @@
-import { isClaudeSubscription, type ProviderView } from "./provider";
+import { isClaudeSubscription, type ProviderView, type Scope } from "./provider";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { registerLazyOAuthFlows } from "@earendil-works/pi-ai/lazy-oauth";
-import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
-import { githubCopilotProvider } from "@earendil-works/pi-ai/providers/github-copilot";
-import { googleProvider } from "@earendil-works/pi-ai/providers/google";
-import { kimiCodingProvider } from "@earendil-works/pi-ai/providers/kimi-coding";
-import { metaProvider } from "@earendil-works/pi-ai/providers/meta";
-import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
-import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
-import { xaiProvider } from "@earendil-works/pi-ai/providers/xai";
+import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import type { AuthType, Credential, CredentialStore } from "@earendil-works/pi-ai";
 
 // Pi loads its OAuth implementations lazily. Register literal imports so
@@ -18,17 +11,31 @@ function runtime(credentials: CredentialStore) {
   const models = createModels({
     credentials, authContext: { env: async () => undefined, fileExists: async () => false },
   });
-  for (const provider of [anthropicProvider(), githubCopilotProvider(), googleProvider(),
-    kimiCodingProvider(), metaProvider(), openaiProvider(), openaiCodexProvider(), xaiProvider()]) {
-    models.setProvider(provider);
-  }
+  for (const provider of builtinProviders()) models.setProvider(provider);
   return models;
 }
 
+// Dynamic catalogs (e.g. Radius) can be narrower than the bundled snapshot.
+// Recheck before dispatch, using only the grant for the selected provider.
+async function available(models: ReturnType<typeof runtime>, providerId: string) {
+  const provider = models.getProvider(providerId);
+  if (!provider) return;
+  if (provider.refreshModels) {
+    const result = await models.refresh({ providers: [providerId], signal: AbortSignal.timeout(3500) });
+    if (result.aborted || result.errors.size) return;
+  }
+  return models.getAvailable(providerId);
+}
 
-// These flows have a native device mode. The other ChatGPT method needs
-// a localhost listener. Never treat every OAuth app as a subscription.
-const devices = new Set(["openai-codex", "github-copilot", "kimi-coding", "meta", "xai"]);
+// Pi describes account methods but doesn't declare their redirect requirements.
+// Keep the full inventory visible and explain which methods need another runtime.
+function accountLimit(id: string) {
+  switch (id) {
+    case "anthropic": return "API usage is billed separately from Claude Pro or Max. This Worker cannot use Claude plan credentials.";
+    case "meta": return "Muse Code covers the CLI. The Meta Model API is pay-as-you-go.";
+    case "openai": case "openrouter": return "Requires a browser callback that this Worker cannot receive.";
+  }
+}
 const invalid = { ok: false } as const;
 type Grant = { id: string; providerId: string; credential: Credential };
 type RecordState = { revision: string; grant?: Grant };
@@ -98,7 +105,7 @@ export class NativePi {
     };
   }
 
-  private async start(key: string, actor: string, provider: string, secret?: string) {
+  private async start(key: string, actor: string, provider: string, input: Input, secret?: string) {
     const { grant } = this.state(key);
     const attempt: Attempt = {
       id: crypto.randomUUID(), actor, controller: new AbortController(), deadline: Date.now() + 300_000,
@@ -106,9 +113,18 @@ export class NativePi {
     const models = runtime(this.store(key, grant?.id, attempt));
     const method: AuthType = secret === undefined ? "oauth" : "api_key";
     const auth = models.getProvider(provider)?.auth;
-    if (method === "oauth" ? !devices.has(provider) || !auth?.oauth?.isSubscription
+    if (method === "oauth" ? accountLimit(provider) || !auth?.oauth?.login
       : !auth?.apiKey?.login || !secret?.trim() || secret.length > 4096) throw new Error("Unsupported");
 
+    const details: string[] = [];
+    if (provider === "cloudflare-workers-ai" || provider === "cloudflare-ai-gateway") {
+      if (typeof input.accountId !== "string" || !/^[a-f0-9]{32}$/i.test(input.accountId)) throw new Error("Account ID required");
+      details.push(input.accountId);
+      if (provider === "cloudflare-ai-gateway") {
+        if (typeof input.gatewayId !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(input.gatewayId)) throw new Error("Gateway ID required");
+        details.push(input.gatewayId);
+      }
+    }
     this.ctx.storage.kv.put(key, { revision: attempt.id, grant });
     this.pending.set(key, attempt);
     this.failed.delete(key);
@@ -119,12 +135,17 @@ export class NativePi {
       signal: attempt.controller.signal,
       prompt: async prompt => {
         if (prompt.type === "secret" && secret !== undefined) return secret;
-        if (provider === "openai-codex" && prompt.type === "select" &&
-            prompt.options.some(option => option.id === "device_code")) return "device_code";
+        if (prompt.type === "select") {
+          const method = secret === undefined ? ["device_code", "device-code"] : ["api-key", "bearer-token"];
+          const choice = prompt.options.find(option => method.includes(option.id));
+          if (choice) return choice.id;
+        }
+        if (prompt.type === "text" && details.length) return details.shift()!;
         if (provider === "github-copilot" && prompt.type === "text") return ""; // github.com
         throw new Error("Interactive prompt requires a different client");
       },
       notify: event => {
+        if (event.type === "auth_url") throw new Error("Browser callback unavailable");
         if (event.type !== "device_code") return;
         const url = new URL(event.verificationUri);
         if (url.protocol !== "https:" || url.username || url.password || !event.userCode) {
@@ -133,14 +154,10 @@ export class NativePi {
         attempt.display = { url: url.href, code: event.userCode };
         ready();
       },
-    }).catch(error => {
+    }).catch(() => {
       if (this.pending.get(key) === attempt) {
         this.pending.delete(key);
-        // Pi 1.11 reports this prerequisite in a message containing an
-        // account-specific URL. Only the category may leave the Worker.
-        const setup = provider === "meta" && error instanceof Error &&
-          error.message.startsWith("Meta did not issue an API key. Complete setup at ");
-        this.failed.set(key, { actor, reason: setup ? "meta_setup" : "sign_in" });
+        this.failed.set(key, { actor, reason: "sign_in" });
       }
     }).finally(() => { clearTimeout(timer); ready(); });
     this.ctx.waitUntil(login);
@@ -150,24 +167,29 @@ export class NativePi {
     clearTimeout(timeout);
   }
 
-  private async view(key: string, binding: string, actor: string): Promise<ProviderView> {
+  private async view(key: string, binding: string, actor: string, scope: Scope): Promise<ProviderView> {
     const { revision, grant } = this.state(key);
     const models = runtime(this.store(key, grant?.id));
     const providers = models.getProviders().map(p => ({
       id: p.id, name: p.name, key: !!p.auth.apiKey?.login,
-      ...(devices.has(p.id) && p.auth.oauth?.isSubscription ? { subscription: p.auth.oauth.name } : {}),
+      keyLabel: p.auth.apiKey?.name, chat: !!p.refreshModels || p.getModels().length > 0,
+      ...(scope === "personal" && p.auth.oauth?.login ? {
+        account: p.auth.oauth.name, subscription: p.auth.oauth.isSubscription === true,
+        unavailable: accountLimit(p.id),
+      } : {}),
     }));
+    const catalog = grant && await available(models, grant.providerId);
     const active = grant && {
-      id: grant.id, label: models.getProvider(grant.providerId)!.name, providerId: grant.providerId,
+      id: grant.id, label: models.getProvider(grant.providerId)?.name ?? grant.providerId, providerId: grant.providerId,
       authType: grant.credential.type,
-      models: (await models.getAvailable(grant.providerId)).map(m => m.id),
+      models: catalog?.map(m => m.id) ?? [], catalogFailed: !catalog,
     };
     const pending = this.pending.get(key);
     const failure = this.failed.get(key);
     const latest = this.state(key);
     if (revision !== latest.revision || grant?.id !== latest.grant?.id) throw new Error("Changed");
     return {
-      ok: true, binding, revision, providers, active, failed: failure?.actor === actor ? failure.reason : undefined,
+      ok: true, binding, scope, revision, providers, active, failed: failure?.actor === actor ? failure.reason : undefined,
       pending: pending && (pending.actor === actor ? { busy: false, ...pending.display } : { busy: true }),
     };
   }
@@ -176,12 +198,19 @@ export class NativePi {
     const { action, binding, actor, providerId } = input;
     if (typeof binding !== "string" || !/^[a-zA-Z0-9_-]{16,64}$/.test(binding) ||
         typeof actor !== "string" || !actor) return invalid;
-    const key = "pi:v1:" + binding;
+    // The authenticated plugin sets actor and role from the EmDash route.
+    // Never open the old site-wide subscription record as a personal login.
+    const scope = input.scope;
+    if (scope !== "store" && scope !== "personal") return invalid;
+    if (scope === "store" && action !== "list" && action !== "turn") {
+      if (input.manageStore !== true || (action === "start" && typeof input.secret !== "string")) return invalid;
+    }
+    const key = scope === "store" ? "pi:v2:" + binding + ":store" : "pi:v2:" + binding + ":user:" + actor;
     const state = this.state(key);
     const { grant } = state;
     const pending = this.pending.get(key);
     if (action === "turn") {
-      const receipt = { ok: true, binding, id: input.id, model: input.model };
+      const receipt = { ok: true, binding, scope, id: input.id, model: input.model };
       if (typeof input.id !== "string" || typeof input.model !== "string") return invalid;
       if (!grant || grant.id !== input.id || grant.providerId !== providerId) {
         return { ...receipt, status: "failed", reason: "auth" };
@@ -189,7 +218,7 @@ export class NativePi {
       if (typeof input.prompt !== "string" || !input.prompt.trim() || input.prompt.length > 500 ||
           typeof input.system !== "string") return invalid;
       const models = runtime(this.store(key, grant.id));
-      const model = (await models.getAvailable(grant.providerId)).find(m => m.id === input.model);
+      const model = (await available(models, grant.providerId))?.find(m => m.id === input.model);
       if (!model || this.state(key).grant?.id !== grant.id) {
         return { ...receipt, status: "failed", reason: "access" };
       }
@@ -224,7 +253,7 @@ export class NativePi {
       return { ...receipt, responseModel: result.responseModel,
         status: result.stopReason === "length" ? "truncated" : "completed", reply };
     }
-    if (action === "list") return this.view(key, binding, actor);
+    if (action === "list") return this.view(key, binding, actor, scope);
     if (input.revision !== state.revision) return invalid;
     if (action === "cancel") {
       if (!pending || pending.actor !== actor || pending.id !== input.revision) return invalid;
@@ -237,11 +266,11 @@ export class NativePi {
       if (providerId === "github-copilot" && input.secret === undefined && input.allowModelChanges !== true) {
         return invalid;
       }
-      await this.start(key, actor, providerId, input.secret);
+      await this.start(key, actor, providerId, input, input.secret);
     } else if (action === "logout" && grant) {
       await runtime(this.store(key, grant.id)).logout(grant.providerId);
       this.failed.delete(key);
     } else return invalid;
-    return this.view(key, binding, actor);
+    return this.view(key, binding, actor, scope);
   }
 }
