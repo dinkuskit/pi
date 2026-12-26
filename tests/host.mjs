@@ -35,6 +35,10 @@ export function createHost({
     settings: {
       get: async name => stored.get(name)?.value ?? null,
       delete: async name => stored.delete(name),
+      compareAndDelete: async (name, revision) => {
+        if (stored.get(name)?.revision !== revision) return { applied: false };
+        return { applied: stored.delete(name) };
+      },
       getVersioned: async name => stored.get(name) ?? null,
       compareAndSet: async (name, revision, value) => {
         if ((stored.get(name)?.revision ?? null) !== revision) return { applied: false };

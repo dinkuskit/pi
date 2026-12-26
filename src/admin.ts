@@ -1,5 +1,5 @@
 import { callPi, providerAction, providerBlocks, type Selection } from "./providers.js";
-import type { ProviderView } from "../shared/provider.js";
+import { isClaudeSubscription, type ProviderView } from "../shared/provider.js";
 import type { Block, BlockResponse } from "@emdash-cms/blocks/server";
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import {
@@ -960,6 +960,7 @@ export function workspacePage(
                     type: "button",
                     label: "Disconnect Worker locally",
                     action_id: "disconnect",
+                    value: disconnectTarget(connection),
                     style: "secondary",
                   },
                 ],
@@ -994,6 +995,10 @@ export function workspacePage(
   });
 
   return { blocks, ...(toast ? { toast } : {}) };
+}
+
+function disconnectTarget(connection: PiDurableConnection): string {
+  return (connection.workerBinding ?? "legacy") + "." + (connection.provider?.id ?? "");
 }
 
 export async function piDurableAdmin(
@@ -1063,21 +1068,11 @@ export async function piDurableAdmin(
       authorityMode,
       enabledCollections,
     };
-    const saved = await persistConnection(ctx, current => {
-      const sameWorker = current?.workerUrl.replace(/\/+$/, "") === workerUrl.replace(/\/+$/, "");
-      const setup = sameWorker && current.workerToken === workerToken && current.workerBinding
-        ? current.workerBinding : randomId();
-      const scope = sameWorker ? current.credentialBinding ?? current.workerBinding : undefined;
-      return {
-        action: "write",
-        value: {
-          ...nextConnection,
-          workerBinding: setup,
-          ...(scope && scope !== setup ? { credentialBinding: scope } : {}),
-          ...(sameWorker && current.provider ? { provider: current.provider, model: current.model } : {}),
-        },
-      };
-    });
+    // This form is for first setup only. Recheck on every CAS retry so
+    // a second tab cannot overwrite a newer account or replace its token.
+    const saved = await persistConnection(ctx, current => current
+      ? { action: "abort" }
+      : { action: "write", value: { ...nextConnection, workerBinding: randomId() } });
     if (saved.status === "aborted") {
       return setupPage(true, collections, "The connection changed while saving. Reload and try again.");
     }
@@ -1103,7 +1098,12 @@ export async function piDurableAdmin(
   }
 
   if (event.type === "block_action" && event.action_id === "disconnect" && isAdmin) {
-    await ctx.settings.delete("connection");
+    const entry = await ctx.settings.getVersioned<string>("connection");
+    const current = parseStoredConnection(entry?.value);
+    if (!entry || !current || event.value !== disconnectTarget(current) ||
+        !(await ctx.settings.compareAndDelete("connection", entry.revision)).applied) {
+      return { blocks: [banner("error", "Connection changed", "Reload before disconnecting the Worker.")] };
+    }
     return setupPage(true, collections);
   }
 
@@ -1166,6 +1166,10 @@ export async function piDurableAdmin(
     if (event.type === "form_submit" && event.action_id.startsWith("pi_key.") &&
         (!event.values.providerId || event.values.providerId === "choose" || !cleanText(event.values.secret, 4096))) {
       return failure("Select a provider and enter its API key.");
+    }
+    if (event.type === "form_submit" && event.action_id.startsWith("pi_key.") &&
+        isClaudeSubscription(event.values.secret)) {
+      return failure("Use an Anthropic API key. This form cannot accept a Claude subscription login.");
     }
     if (event.type === "form_submit" && event.action_id.startsWith("pi_model.") &&
         (!event.values.model || event.values.model === "choose")) return failure("Choose a model first.");

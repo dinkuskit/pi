@@ -341,3 +341,14 @@ test("Pi attempts every eligible Copilot model and exposes its complete filtered
   assert.deepEqual(changes.sort(),eligible.sort());
   assert.deepEqual(view.active?.models.sort(),ids.slice(0,-1).sort());
 });
+
+test("Pi cannot treat a submitted key as a Claude subscription", async t => {
+  const {call} = worker(t, () => assert.fail("unexpected provider request"));
+  for (const secret of ["sk-ant-oat-fixture","  sk-ant-oat-fixture  "]) {
+    const result = await call({action:"start",providerId:"anthropic",revision:"initial",secret});
+    assert.equal(result.ok,false);
+  }
+  const view = await call({action:"list"});
+  assert.equal(view.active,undefined);
+  assert.equal(view.revision,"initial");
+});

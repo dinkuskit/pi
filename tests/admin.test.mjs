@@ -996,19 +996,38 @@ test("ambiguous legacy IDs cannot approve a different proposal or record a secon
   }
 });
 
-test("a replacement Worker starts without the previous subscription", async () => {
+test("initial setup cannot replace a connected Worker, even after a concurrent save", async () => {
   const host = connectedHost({ provider: testSubscription });
-  const result = await admin(host.route({
-    type: "form_submit", action_id: "save_connection",
-    values: {
-      workerUrl: "https://replacement.example.test",
-      model: "anthropic/claude-opus-4.6:high", enabledCollections: ["pages"],
-    },
-  }), host.ctx);
-  assert.equal(result.toast?.type, "success");
-  const saved = JSON.parse(await host.ctx.settings.get("connection"));
-  assert.equal(saved.workerUrl, "https://replacement.example.test");
-  assert.equal(saved.provider, undefined);
+  const original = await host.ctx.settings.get("connection");
+  for (const workerUrl of [JSON.parse(original).workerUrl, "https://replacement.example.test"]) {
+    const result = await submit(host,"save_connection",{workerUrl, workerToken:"replacement"});
+    assert.match(JSON.stringify(result),/connection changed/i);
+    assert.equal(await host.ctx.settings.get("connection"),original);
+  }
+  const fresh = createHost({role:50});
+  const save = workerUrl => submit(fresh,"save_connection",{workerUrl});
+  const results = await Promise.all([save("https://first.example.test"),save("https://second.example.test")]);
+  assert.equal(results.filter(page=>page.toast?.type === "success").length,1);
+});
+
+test("only a current disconnect button can free a Worker slot for new setup", async () => {
+  const host = connectedHost();
+  const initial = await admin(host.route({type:"page_load"}),host.ctx);
+  const disconnect = initial.blocks.find(b=>b.type==="tab").panels[3].blocks[0].columns[1]
+    .find(b=>b.type==="actions").elements.find(b=>b.action_id==="disconnect");
+  assert.equal(disconnect.value,binding+".");
+  const changed = connectedHost({provider:testSubscription});
+  const before = await changed.ctx.settings.get("connection");
+  await piAction(changed,"disconnect",disconnect.value);
+  assert.equal(await changed.ctx.settings.get("connection"),before);
+  await piAction(host,"disconnect",disconnect.value);
+  assert.equal(await host.ctx.settings.get("connection"),null);
+  const saved = await submit(host,"save_connection",{workerUrl:"https://replacement.example.test"});
+  assert.equal(saved.toast?.type,"success");
+  await piAction(host,"disconnect",disconnect.value);
+  const next = JSON.parse(await host.ctx.settings.get("connection"));
+  assert.equal(next.workerUrl,"https://replacement.example.test");
+  assert.equal(next.provider,undefined);
 });
 
 function taskActions(page) {
@@ -1221,13 +1240,12 @@ test("replacing the bearer on the same Worker keeps the grant reachable and expi
     assert.equal(init.headers.authorization,"Bearer replacement");
     return Response.json({...mockView, active:{...testSubscription,models:["fixture"]}});
   }});
-  const previous = JSON.parse(await host.ctx.settings.get("connection"));
-  await submit(host, "save_connection", {...previous,workerToken:"replacement"});
+  await submit(host, "worker_token_"+binding, {workerToken:"replacement"});
   const stale = await submit(host, "pi_key."+binding+".one", {secret:"synthetic",providerId:"meta"});
   assert.equal(stale.toast?.type,"error");
   const result = await piAction(host,"pi_list");
   assert.match(JSON.stringify(result),/Sign out of Pi/);
-  assert.deepEqual(contacted,["list"]);
+  assert.deepEqual(contacted,["list","list"]);
 });
 
 test("a failed answer save leaves its overflow copy reachable even after clearing a stalled task", async () => {
@@ -1345,4 +1363,13 @@ test("the Anthropic API option discloses separate billing without a Claude subsc
   assert.equal(validateBlockResponse(page).valid,true);
   assert.match(JSON.stringify(page),/billed separately from Claude Pro or Max/);
   assert.doesNotMatch(JSON.stringify(page),/pi_start_anthropic/);
+});
+
+test("a subscription credential cannot be submitted as an API key", async () => {
+  let calls = 0;
+  const host = connectedHost({}, {httpFetch:async () => {calls++; return Response.json(mockView);}});
+  const response = await submit(host,"pi_key."+binding+".one",{providerId:"anthropic",secret:"sk-ant-oat-fixture"});
+  assert.equal(calls,0);
+  assert.match(response.toast?.message,/Anthropic API key/);
+  assert.doesNotMatch(JSON.stringify(response),/sk-ant-oat/);
 });

@@ -1,4 +1,4 @@
-import type { ProviderView } from "../../shared/provider";
+import { isClaudeSubscription, type ProviderView } from "../../shared/provider";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { registerLazyOAuthFlows } from "@earendil-works/pi-ai/lazy-oauth";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
@@ -233,7 +233,7 @@ export class NativePi {
       this.ctx.storage.kv.put(key, { revision: crypto.randomUUID(), grant });
     } else if (pending) return invalid;
     else if (action === "start" && !grant && typeof providerId === "string") {
-      if (input.secret !== undefined && typeof input.secret !== "string") return invalid;
+      if (input.secret !== undefined && (typeof input.secret !== "string" || isClaudeSubscription(input.secret))) return invalid;
       if (providerId === "github-copilot" && input.secret === undefined && input.allowModelChanges !== true) {
         return invalid;
       }

@@ -15,3 +15,9 @@ export type ProviderView = {
   failed?: "meta_setup" | "sign_in";
   confirmCopilot?: boolean;
 };
+
+// Match the credential discriminator used by Pi 1.11's Anthropic client.
+// Pi's API key login stores arbitrary text before the client inspects it.
+export function isClaudeSubscription(value: unknown): boolean {
+  return typeof value === "string" && value.includes("sk-ant-oat");
+}
