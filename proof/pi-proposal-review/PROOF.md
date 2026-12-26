@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `b096aea39bdb8e68cd0db24a5970ea1ce509783c`
+Head: `081d80eca4269350580dc2553896f017631a62e6`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -11,10 +11,10 @@ request implementations.
 
 ## Checks on this revision
 
-- `bin/verify-pi quick` ran type checking, the registry build and 66 passing
-  tests on Node 24.22.1. The EmDash backend was 40,085 bytes.
+- `bin/verify-pi quick` ran type checking, the registry build and 67 passing
+  tests on Node 24.22.1. The EmDash backend was 40,233 bytes.
 - After installing the Worker dependencies, `bin/verify-pi full` also ran
-  24 [bundled Worker tests](../../worker/tests/native.test.mjs) in Miniflare.
+  25 [bundled Worker tests](../../worker/tests/native.test.mjs) in Miniflare.
   The Worker was built locally using Wrangler's dry run. All provider
   traffic went to synthetic fixtures.
 - The compiled EmDash page opened the native xAI device flow, recovered
@@ -61,8 +61,8 @@ captures use a browser viewport. No physical device was involved.
 | models | 390 px | 34,304 | `1adc583f4f7d89aa71e36cd7d7743a5ea039400fa5faed77646011dcd48b4acb` |
 | providers | 390 px | 84,211 | `3efe924015eb4a4f5e91b62dd23d41b9b0f1a746022997fe51da4e6e800c9b2e` |
 | providers | 790 px | 89,319 | `ad11ef520823b52864e0fc8217a98bb9111ca9200a2580964139046eac86d3c5` |
-| share | 390 px | 30,166 | `93b962576c5de78382628abf392f3578252c45dcc5ae70175077f500ac607b7c` |
-| store | 390 px | 23,872 | `09a66353f69be5fcbc12c3004c3d4be90625c1eba5612b89be887527313b3c94` |
+| share | 390 px | 31,038 | `8b1a4a8e31bad6a15ed64e190047e851960dfa3a579e98f13bbc874f800f7452` |
+| store | 390 px | 24,844 | `ec3ef51d1b75365b060bf9783d08d4b020cceac4aebdfb4cae5b5233b549518e` |
 | worker-update | 390 px | 21,433 | `eab9ac3c3636a6f987f906c1885b9f57f96368d74b435ab0db5866b112cf7a86` |
 
 arer preserved access to the stored grant
@@ -115,7 +115,7 @@ the installed Worker dependencies. A separate dry run copied just
 `worker/src`, the two package files and `wrangler.jsonc` to a fresh
 directory. After `npm ci --offline --ignore-scripts --no-audit --no-fund`,
 `node_modules/.bin/wrangler deploy --dry-run --outdir dist` succeeded
-(625.91 KiB compressed). No Worker was deployed.
+(626.03 KiB compressed). No Worker was deployed.
 
 Reopening the saved copy of a 200,000-character answer after a task
 change kept the interruption or output-limit warning on both pages.
@@ -152,6 +152,20 @@ provider reached the simulated transport. All 39 requests received a
 controlled denial. The routing-error, incompatible-response and invalid
 bearer fixtures left Worker setup unsaved. No live routing changes were
 made. Local simulation cannot establish Cloudflare edge routing.
+
+## Sharing and recovery
+
+A synthetic Qwen individual plan key previously appeared in the shared
+picker and the Worker accepted it for store billing. The regression test
+now checks 12 plan or seat methods against the picker and the Worker.
+They remain available for personal use. This test verifies which methods
+can be shared. The provider and administrator determine actual key ownership.
+
+When a personal recovery copy fails, the task still holds the full
+200,000-character fixture. The page warns the editor to copy it before
+another task replaces it. The ledger replay check covers old proposal
+IDs only. Downgrading settings to an older build with the same plugin ID
+is unsupported.
 
 ## Repeat the upgrade
 
