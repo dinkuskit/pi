@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `936bee5f2a2e497ac7baf8a593f1a365254eb1ce`
+Head: `f78ad02c91a438fdf61b5f0a7e7b69543cda3ad5`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -12,7 +12,7 @@ request implementations.
 ## Checks on this revision
 
 - `bin/verify-pi quick` ran type checking, the registry build and 68 passing
-  tests on Node 24.22.1. The EmDash backend was 40,856 bytes.
+  tests on Node 24.22.1. The EmDash backend was 41,353 bytes.
 - After installing the Worker dependencies, `bin/verify-pi full` also ran
   25 [bundled Worker tests](../../worker/tests/native.test.mjs) in Miniflare.
   The Worker was built locally using Wrangler's dry run. All provider
@@ -58,6 +58,7 @@ captures use a browser viewport. No physical device was involved.
 | Screen | CSS width | Bytes | SHA-256 |
 | --- | ---: | ---: | --- |
 | consent | 390 px | 24,944 | `866f8e2a91ca55042a2cd33aa4ecba44fa6ace9ce78e5efeff3011ba2659d86f` |
+| gateway | 390 px | 39,645 | `14d792f930bcda5d1888e5aa03b0f2b88ddeebe442dfa6edb3d91ed3391f060a` |
 | models | 390 px | 34,304 | `1adc583f4f7d89aa71e36cd7d7743a5ea039400fa5faed77646011dcd48b4acb` |
 | providers | 390 px | 84,211 | `3efe924015eb4a4f5e91b62dd23d41b9b0f1a746022997fe51da4e6e800c9b2e` |
 | providers | 790 px | 89,319 | `ad11ef520823b52864e0fc8217a98bb9111ca9200a2580964139046eac86d3c5` |
@@ -115,7 +116,7 @@ the installed Worker dependencies. A separate dry run copied just
 `worker/src`, the two package files and `wrangler.jsonc` to a fresh
 directory. After `npm ci --offline --ignore-scripts --no-audit --no-fund`,
 `node_modules/.bin/wrangler deploy --dry-run --outdir dist` succeeded
-(626.03 KiB compressed). No Worker was deployed.
+(626.05 KiB compressed). No Worker was deployed.
 
 Reopening the saved copy of a 200,000-character answer after a task
 change kept the interruption or output-limit warning on both pages.
@@ -173,14 +174,26 @@ Submitting the same rendered form twice while the first request was
 pending previously reached the simulated provider twice. The regression
 now observes one request. An independent form can dispatch the same
 text. Replaying the original after that replacement still fails.
-The provider screenshots rendered again with the same hashes as
-source `081d80eca4269350580dc2553896f017631a62e6`.
+The original seven provider screenshots rendered again with the same
+hashes as source `081d80eca4269350580dc2553896f017631a62e6`.
 
 The pinned Pi package and the published 1.12.0 package both use
 `atob` in the Codex device and response paths. In Miniflare a two-byte
 sample decoded with standard Base64 and failed with the URL-specific
 alphabet. This check used arbitrary bytes and did not exercise a real
 sign-in. The Worker keeps Pi’s own login and documents that limitation.
+
+## Invalid provider settings and multi-block replies
+
+The compiled UI and Worker tests now submit an invalid Cloudflare
+account ID and gateway ID separately. The editor gets the relevant
+field guidance with a reusable empty form. No supplied value is echoed.
+The 390 px gateway capture shows this correction state. The browser
+check verified that every input was empty.
+
+A 70 KiB reply previously fit in two inline blocks but lost its recovery
+copy when another task replaced it. The regression checks the full copy
+for the original editor after displacement or a failed task save.
 
 ## Repeat the upgrade
 
