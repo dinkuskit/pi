@@ -1046,7 +1046,9 @@ test("an administrator can reconnect the new plugin to the existing Worker and r
   }), ctx);
   assert.equal(saved.toast?.type, "success");
   const record = JSON.parse(stored.get("connection").value);
-  assert.deepEqual(record, {
+  const { workerBinding, ...settings } = record;
+  assert.ok(workerBinding);
+  assert.deepEqual(settings, {
     workerUrl, model, workerToken: "default", authorityMode: "read_only", enabledCollections: ["pages"],
   });
   const next = createHost({ initialConnection: record });
@@ -1316,4 +1318,72 @@ test("a note entered during a model call survives alongside the response", async
   validateBlockResponse(reload);
   assert.match(JSON.stringify(reload.blocks), /Keep me/);
   assert.match(JSON.stringify(reload.blocks), /Model reply/);
+});
+
+test("a pending sign-in cannot follow a changed Worker token or a replacement URL", async () => {
+  const initial = {
+    workerUrl: "https://one.example.test", workerToken: "first",
+    model: "anthropic/claude-opus-4.6:high", enabledCollections: ["pages"],
+  };
+  for (const change of [{ workerToken: "second" }, { workerUrl: "https://two.example.test" }]) {
+    const calls = [];
+    const host = createHost({
+      httpFetch: async url => { calls.push(url); return Response.json({ access_token: "simulated" }); },
+    });
+    const save = values => admin(host.route({ type: "form_submit", action_id: "save_connection", values }), host.ctx);
+    await save(initial);
+    await admin(host.route({ type: "block_action", action_id: "start_oauth_anthropic" }), host.ctx);
+    const pending = await host.ctx.kv.get("pending_oauth");
+    assert.ok(pending.verifier);
+    await save({ ...initial, ...change });
+    // Returning to the previous settings must not revive an old sign-in.
+    await save(initial);
+    const result = await admin(host.route({
+      type: "form_submit", action_id: "complete_anthropic_oauth",
+      values: { authorizationCode: "sample#" + pending.verifier },
+    }), host.ctx);
+    assert.equal(result.toast?.type, "error");
+    assert.deepEqual(calls, []);
+    assert.equal(JSON.parse(await host.ctx.settings.get("connection")).subscriptionAuth, undefined);
+  }
+});
+
+test("a legacy sign-in cannot cross setup and a fresh session works afterwards", async () => {
+  const calls = [];
+  const host = connectedHost({}, {
+    initialKv: { pending_oauth: {
+      providerId: "xai", flow: "device_code", deviceCode: "old", verificationUri: "https://example.test",
+    } },
+    httpFetch: async url => { calls.push(url); return Response.json({ access_token: "simulated" }); },
+  });
+  await admin(host.route({
+    type: "form_submit", action_id: "save_connection",
+    values: { workerUrl: "https://new.example.test", model: "anthropic/claude-opus-4.6:high" },
+  }), host.ctx);
+  const poll = await admin(host.route({ type: "block_action", action_id: "poll_oauth_device" }), host.ctx);
+  assert.equal(poll.toast?.type, "error");
+  assert.deepEqual(calls, []);
+  await admin(host.route({ type: "block_action", action_id: "start_oauth_anthropic" }), host.ctx);
+  const session = await host.ctx.kv.get("pending_oauth");
+  const response = await admin(host.route({
+    type: "form_submit", action_id: "complete_anthropic_oauth",
+    values: { authorizationCode: "sample#" + session.verifier },
+  }), host.ctx);
+  assert.equal(response.toast?.type, "success");
+  assert.equal(calls.length, 1);
+});
+
+test("a completed reply can be cleared from the reloaded workspace", async () => {
+  const host = connectedHost({ subscriptionAuth: testSubscription }, {
+    httpFetch: async () => Response.json({ content: [{ text: "Stored reply" }] }),
+  });
+  await ask(host, "A question");
+  const page = await admin(host.route({ type: "page_load" }), host.ctx);
+  const actions = page.blocks.find(b => b.type === "tab").panels[0].blocks
+    .find(b => b.type === "columns").columns[1].find(b => b.type === "actions");
+  const clear = actions?.elements.find(item => item.action_id === "check_status");
+  assert.ok(clear?.value);
+  const result = await admin(host.route({ type: "block_action", action_id: clear.action_id, value: clear.value }), host.ctx);
+  assert.equal(await host.ctx.kv.get("active_turn"), null);
+  assert.doesNotMatch(JSON.stringify(result.blocks), /Stored reply/);
 });

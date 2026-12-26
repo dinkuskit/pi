@@ -33,6 +33,8 @@ export interface PiDurableConnection {
   workerUrl: string;
   model: string;
   workerToken: string;
+  /** Opaque setup identity, replaced when either Worker setting changes. */
+  workerBinding?: string;
   authorityMode: "read_only" | "propose_with_approval";
   enabledCollections: string[];
   subscriptionAuth?: {
@@ -61,7 +63,7 @@ export interface PendingOAuthSession {
   intervalSeconds: number;
   createdAt: string;
   generation?: number;
-  workerUrl?: string;
+  workerBinding?: string;
 }
 
 export interface ActiveTurn {
@@ -180,6 +182,7 @@ function parseStoredConnection(raw: unknown): PiDurableConnection | null {
     ) {
       return {
         workerUrl: parsed.workerUrl,
+        ...(typeof parsed.workerBinding === "string" ? { workerBinding: parsed.workerBinding } : {}),
         model: parsed.model,
         workerToken:
           typeof parsed.workerToken === "string" && parsed.workerToken.length > 0
@@ -264,24 +267,23 @@ function asPendingSession(value: unknown): PendingOAuthSession | null {
     ...(typeof record.deviceAuthId === "string" ? { deviceAuthId: record.deviceAuthId } : {}),
     ...(typeof record.deviceCode === "string" ? { deviceCode: record.deviceCode } : {}),
     ...(typeof record.verifier === "string" ? { verifier: record.verifier } : {}),
-    ...(typeof record.workerUrl === "string" ? { workerUrl: record.workerUrl } : {}),
+    ...(typeof record.workerBinding === "string" ? { workerBinding: record.workerBinding } : {}),
     ...(typeof record.generation === "number" ? { generation: record.generation } : {}),
   };
 }
 
 async function loadPendingVersioned(
   ctx: PluginContext,
+  connection: PiDurableConnection,
 ): Promise<{ session: PendingOAuthSession; revision: string | null } | null> {
   if (!ctx.kv) return null;
   const row = await ctx.kv.getVersioned<unknown>("pending_oauth");
   if (!row) return null;
   const session = asPendingSession(row.value);
-  if (!session) return null;
+  // Unbound sessions belong only to an unchanged legacy setup. Both device
+  // and PKCE flows check this before contacting their provider.
+  if (!session || session.workerBinding !== connection.workerBinding) return null;
   return { session, revision: row.revision };
-}
-
-async function loadPendingOAuth(ctx: PluginContext): Promise<PendingOAuthSession | null> {
-  return (await loadPendingVersioned(ctx))?.session ?? null;
 }
 
 const OPENAI_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -466,7 +468,7 @@ async function beginOAuth(
 ): Promise<PendingOAuthSession | null> {
   const generation = await allocateGeneration(ctx);
   if (generation === null) return null;
-  const next: PendingOAuthSession = { ...session, generation, workerUrl: connection.workerUrl };
+  const next: PendingOAuthSession = { ...session, generation, workerBinding: connection.workerBinding };
   const stored = await mutateKey<PendingOAuthSession>(ctx, "pending_oauth", current =>
     (current?.generation ?? 0) > generation ? "keep" : next,
   );
@@ -499,8 +501,7 @@ async function writeSubscription(
 ): Promise<{ status: "stored" | "stale"; connection: PiDurableConnection } | { status: "failed" }> {
   if (generation === null || !Number.isSafeInteger(generation)) return { status: "failed" };
   const saved = await persistConnection(ctx, current => {
-    if (!current || current.workerUrl !== connection.workerUrl ||
-        current.workerToken !== connection.workerToken) return { action: "abort" };
+    if (!current || current.workerBinding !== connection.workerBinding) return { action: "abort" };
     if (authGeneration(current.subscriptionAuth) >= generation) return { action: "keep" };
     const subscriptionAuth = { ...auth, generation, writtenAt: nextWrittenAt(current.subscriptionAuth) };
     return { action: "write", value: { ...current, subscriptionAuth } };
@@ -533,9 +534,8 @@ async function finishOAuth(
   label: string,
   credential: { access: string; refresh: string; expires: number },
 ): Promise<{ status: "stored" | "stale" | "failed"; connection: PiDurableConnection }> {
-  const latest = await loadPendingVersioned(ctx);
-  if (!latest || latest.revision !== pendingRevision ||
-      (pending.workerUrl && pending.workerUrl !== connection.workerUrl)) {
+  const latest = await loadPendingVersioned(ctx, connection);
+  if (!latest || latest.revision !== pendingRevision) {
     return { status: "stale", connection };
   }
   // An older pending session cannot supersede an already versioned sign-in.
@@ -1317,19 +1317,19 @@ export function workspacePage(
         ],
         submit: { label: "Save note", action_id: `steer_agent_${activeTurn.turnId}` },
       },
-      {
-        type: "actions",
-        elements: [
-          {
-            type: "button",
-            label: "Clear task",
-            action_id: "check_status",
-            value: activeTurn.turnId,
-            style: "primary",
-          },
-        ],
-      },
     );
+  }
+  if (activeTurn) {
+    assistantRight.push({
+      type: "actions",
+      elements: [{
+        type: "button",
+        label: "Clear task",
+        action_id: "check_status",
+        value: activeTurn.turnId,
+        style: "primary",
+      }],
+    });
   } else if (!replyText) {
     assistantRight.push({
       type: "empty",
@@ -1735,15 +1735,17 @@ export async function piDurableAdmin(
       authorityMode,
       enabledCollections,
     };
-    const saved = await persistConnection(ctx, current => ({
-      action: "write",
-      value: {
-        ...nextConnection,
-        ...(current?.workerUrl === workerUrl && current.workerToken === workerToken && current.subscriptionAuth
-          ? { subscriptionAuth: current.subscriptionAuth }
-          : {}),
-      },
-    }));
+    const saved = await persistConnection(ctx, current => {
+      const sameWorker = current?.workerUrl === workerUrl && current.workerToken === workerToken;
+      return {
+        action: "write",
+        value: {
+          ...nextConnection,
+          workerBinding: sameWorker ? current.workerBinding : randomId(),
+          ...(sameWorker && current.subscriptionAuth ? { subscriptionAuth: current.subscriptionAuth } : {}),
+        },
+      };
+    });
     if (saved.status === "aborted") {
       return setupPage(true, collections, "The connection changed while saving. Reload and try again.");
     }
@@ -1800,14 +1802,14 @@ export async function piDurableAdmin(
 
   const proposals = await loadProposals(ctx);
   const activeTurn = await loadActiveTurn(ctx);
-  const pendingState = await loadPendingVersioned(ctx);
+  const pendingState = await loadPendingVersioned(ctx, connection);
   const pendingOAuth = pendingState?.session ?? null;
 
   if (event.type === "block_action" && event.action_id === "cancel_oauth" && isAdmin) {
     if (pendingState?.revision && ctx.kv) {
       await ctx.kv.compareAndDelete("pending_oauth", pendingState.revision);
     }
-    const remainingOAuth = await loadPendingOAuth(ctx);
+    const remainingOAuth = (await loadPendingVersioned(ctx, connection))?.session ?? null;
     return workspacePage(
       connection,
       collections,
