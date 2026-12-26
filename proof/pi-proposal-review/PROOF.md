@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `d24b8e905e89f544c4caddea16e72e247c124237`
+Head: `0d3ff5d20f33e399bdb6d001c11da814bc86a1dc`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -11,8 +11,8 @@ copies and a change to the meaning of Meta sign-in fields.
 
 ## What passed
 
-- `bin/verify-pi quick` ran type checking, the registry build and 82 passing
-  tests with Node 24.22.1. The backend bundle was 52,450 bytes.
+- `bin/verify-pi quick` ran type checking, the registry build and 87 passing
+  tests with Node 24.22.1. The backend bundle was 54,232 bytes.
 - [Admin tests](../../tests/admin.test.mjs) exercised the compiled plugin
   against versioned store fixtures. Two competing reviews saved one
   decision. Rejecting every write did not show success. Losing a response
@@ -162,6 +162,24 @@ settings change, and a legacy reply without a model. A malformed provider
 ID no longer replaces the default Worker row. Omitting the ID still selects
 the legacy provider. The dry builds and local restart reproduced the same
 persisted rows as before.
+
+### Switching builds and reading results
+
+With a shared test store, approve one of two proposals, submit a third
+through the editor from `d3d8310`, then reopen the current admin. The
+original decision and pending proposal survived. The new submission could
+be approved, and the original approval could not be reversed. The [admin
+tests](../../tests/admin.test.mjs) repeat the old array write through 21
+more submissions to check expiration of the recent history. This assumes
+one build at a time. The old editor cannot read the new ledger.
+
+A 62,000-byte reply and a 64 KiB Unicode reply displayed in full. Reading
+the rest of a longer reply reconstructed the original text without another
+model request. A terminal Codex output limit with no visible text gave
+recovery guidance. A 200 HTML page, empty response, rejected write and
+mismatched acknowledgements left the local save intact without confirming
+a Worker copy. The matching acknowledgement confirmed it. The 25 refresh
+and fallback cases still fit the host budget.
 
 ## Repeat the upgrade
 
