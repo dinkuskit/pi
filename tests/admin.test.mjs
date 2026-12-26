@@ -191,3 +191,29 @@ test("supports Subscription & OAuth sign-in and credential sync from the admin p
   assert.ok(statsBlock);
   assert.match(String(statsBlock.items[0].value), /Connected/);
 });
+
+test("an administrator can reconnect the new plugin to the existing Worker and reload", async () => {
+  const { ctx, route, stored } = createHost();
+  const workerUrl = "https://original-worker.example.test";
+  const model = "openai-codex/gpt-6.1-sol:high";
+  const initial = await admin(route({ type: "page_load" }), ctx);
+  assert.ok(initial.blocks.some(block => block.type === "columns" &&
+    block.columns.flat().some(item => item.block_id === "pi-connect-form")));
+  assert.equal(stored.size, 0);
+
+  const saved = await admin(route({
+    type: "form_submit",
+    action_id: "save_connection",
+    values: { workerUrl, model, authorityMode: "read_only", enabledCollections: ["pages"] },
+  }), ctx);
+  assert.equal(saved.toast?.type, "success");
+  const record = JSON.parse(stored.get("connection").value);
+  assert.deepEqual(record, {
+    workerUrl, model, workerToken: "default", authorityMode: "read_only", enabledCollections: ["pages"],
+  });
+  const next = createHost({ initialConnection: record });
+  const reloaded = await admin(next.route({ type: "page_load" }), next.ctx);
+  validateBlockResponse(reloaded);
+  assert.ok(JSON.stringify(reloaded.blocks).includes(workerUrl));
+  assert.ok(!JSON.stringify(reloaded.blocks).includes("pi-connect-form"));
+});
