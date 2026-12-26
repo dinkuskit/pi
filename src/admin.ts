@@ -6,7 +6,7 @@ const EDITOR = 40;
 const ADMIN = 50;
 
 export const ONE_CLICK_DEPLOY_URL =
-  "https://deploy.workers.cloudflare.com/?url=https://github.com/dinkuskit/pi-durable/tree/main/worker";
+  "https://deploy.workers.cloudflare.com/?url=https://github.com/dinkuskit/pi/tree/main/worker";
 
 export const SUPPORTED_PI_MODELS: Record<string, string> = {
   "openai-codex/gpt-6.1-sol:high": "OpenAI Codex — GPT-6.1 Sol (High)",
@@ -336,7 +336,7 @@ async function executeModelTurn(
     return {
       ok: false,
       reply:
-        "Your subscription status was saved before token caching was enabled. Open the 'Subscription & OAuth' tab and click 'Sign in with OpenAI (ChatGPT Plus/Pro)' once more so Pi Durable can stream live model responses.",
+        "Your subscription status was saved before token caching was enabled. Open the 'Subscription & OAuth' tab and click 'Sign in with OpenAI (ChatGPT Plus/Pro)' once more so Pi can stream live model responses.",
     };
   }
 
@@ -525,7 +525,7 @@ export function setupPage(
   const blocks: Block[] = [header("Pi Assistant")];
 
   if (failure) {
-    blocks.push(banner("error", "Could not save Pi Durable connection", failure));
+    blocks.push(banner("error", "Could not save Pi connection", failure));
   }
 
   blocks.push({
@@ -554,7 +554,7 @@ export function setupPage(
   if (!isAdmin) {
     blocks.push(
       context(
-        "Ask an Administrator of this site to deploy and connect the Pi Durable Worker on this page.",
+        "Ask an Administrator of this site to deploy and connect the Pi Worker on this page.",
       ),
     );
     return { blocks };
@@ -608,13 +608,13 @@ export function setupPage(
     header("Step 2 — Connect Worker & Subscription"),
     {
       type: "form",
-      block_id: "pi-durable-connect-form",
+      block_id: "pi-connect-form",
       fields: [
         {
           type: "text_input",
           action_id: "workerUrl",
-          label: "Pi Durable Worker HTTPS URL",
-          placeholder: "https://dinkus-pi-durable-worker.your-subdomain.workers.dev",
+          label: "Pi Worker HTTPS URL",
+          placeholder: "https://dinkus-pi-worker.your-subdomain.workers.dev",
         },
         {
           type: "select",
@@ -656,7 +656,7 @@ export function setupPage(
           placeholder: "Leave blank unless you set PI_WORKER_TOKEN in Cloudflare",
         },
       ],
-      submit: { label: "Save Pi Durable connection", action_id: "save_connection" },
+      submit: { label: "Save Pi connection", action_id: "save_connection" },
     },
   ];
 
@@ -731,7 +731,7 @@ export function workspacePage(
       banner(
         "alert",
         "Click 'Sign in with OpenAI' once more in 'Subscription & OAuth' to cache your live token",
-        "Your subscription was verified before local encrypted token caching was enabled. Re-verify once in the 'Subscription & OAuth' tab so 'Send to Pi Durable' streams live model responses.",
+        "Your subscription was verified before local encrypted token caching was enabled. Re-verify once in the 'Subscription & OAuth' tab so 'Send to Pi' streams live model responses.",
       ),
     );
   }
@@ -739,7 +739,7 @@ export function workspacePage(
   const assistantLeft: Block[] = [
     {
       type: "form",
-      block_id: "pi-durable-prompt-form",
+      block_id: "pi-prompt-form",
       fields: [
         {
           type: "text_input",
@@ -748,7 +748,7 @@ export function workspacePage(
           placeholder: "Can you see my product collection? Draft a headline...",
         },
       ],
-      submit: { label: "Send to Pi Durable", action_id: "ask_agent" },
+      submit: { label: "Send to Pi", action_id: "ask_agent" },
     },
   ];
 
@@ -764,12 +764,12 @@ export function workspacePage(
     assistantRight.push(
       banner(
         "alert",
-        `Pi Durable is working (${activeTurn.status})`,
+        `Pi is working (${activeTurn.status})`,
         `Task: "${activeTurn.prompt}" — ${activeTurn.lastUpdate}`,
       ),
       {
         type: "form",
-        block_id: "pi-durable-steer-form",
+        block_id: "pi-steer-form",
         fields: [
           {
             type: "text_input",
@@ -1011,7 +1011,7 @@ export function workspacePage(
             [
               {
                 type: "form",
-                block_id: "pi-durable-collections-form",
+                block_id: "pi-collections-form",
                 fields: [
                   {
                     type: "checkbox",
@@ -1092,7 +1092,7 @@ export async function piDurableAdmin(
   if (role < EDITOR) {
     return {
       blocks: [
-        header("Pi Assistant (Pi Durable)"),
+        header("DinkusKit Pi"),
         banner(
           "error",
           "Permission denied",
@@ -1108,7 +1108,7 @@ export async function piDurableAdmin(
   if (!event) {
     return {
       blocks: [
-        header("Pi Assistant (Pi Durable)"),
+        header("DinkusKit Pi"),
         banner("error", "Invalid request", "The admin request payload could not be parsed."),
       ],
     };
@@ -1119,7 +1119,7 @@ export async function piDurableAdmin(
       return setupPage(
         false,
         collections,
-        "Only an Administrator can configure the Pi Durable Worker.",
+        "Only an Administrator can configure the Pi Worker.",
       );
     }
     const workerUrl = cleanText(event.values.workerUrl, 300);
@@ -1131,7 +1131,7 @@ export async function piDurableAdmin(
         : "read_only";
 
     if (!workerUrl || !workerUrl.startsWith("https://")) {
-      return setupPage(true, collections, "Enter an HTTPS Pi Durable Worker URL.");
+      return setupPage(true, collections, "Enter an HTTPS Pi Worker URL.");
     }
     if (!model || !(model in SUPPORTED_PI_MODELS)) {
       return setupPage(true, collections, "Pick a supported Pi subscription model.");
@@ -1165,7 +1165,7 @@ export async function piDurableAdmin(
       undefined,
       {
         type: "success",
-        message: `Connected Pi Durable (${SUPPORTED_PI_MODELS[model]}).`,
+        message: `Connected Pi (${SUPPORTED_PI_MODELS[model]}).`,
       },
     );
   }
@@ -1906,7 +1906,7 @@ export async function piDurableAdmin(
         proposals,
         activeTurn,
         isAdmin,
-        "Enter a prompt for your Pi Durable assistant.",
+        "Enter a prompt for your Pi assistant.",
       );
     }
     const result = await executeModelTurn(ctx, connection, prompt, collections);
@@ -1968,7 +1968,7 @@ export async function piDurableEditorPanel(
       blocks: [
         banner(
           "default",
-          "Pi Durable not connected",
+          "Pi not connected",
           "Open the Pi Assistant page in the sidebar to deploy and connect your Worker first.",
         ),
       ],
@@ -2011,7 +2011,7 @@ export async function piDurableEditorPanel(
       blocks: [
         banner(
           "default",
-          "Sent to Pi Durable",
+          "Sent to Pi",
           instruction
             ? `Queued collaboration request for ${collection}/${entryId}: "${instruction}". Review proposals on the Pi Assistant page.`
             : "Enter an instruction to collaborate on this entry.",
@@ -2028,12 +2028,12 @@ export async function piDurableEditorPanel(
       ),
       {
         type: "form",
-        block_id: "pi-durable-entry-form",
+        block_id: "pi-entry-form",
         fields: [
           {
             type: "text_input",
             action_id: "instruction",
-            label: `Collaborate with Pi Durable on this ${collection} entry`,
+            label: `Collaborate with Pi on this ${collection} entry`,
             placeholder: "Tighten copy, generate SEO description, or check links...",
           },
         ],

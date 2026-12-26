@@ -11,5 +11,5 @@ that deploys alongside an EmDash CMS Worker.
   (`openai-codex/gpt-6.1-sol:high`, `anthropic/claude-opus-4.6:high`,
   `google/gemini-3.1-pro:high`, `xai/grok-4.7:high`, `meta/muse-wonder-1.0:high`).
 - **EmDash integration:** Connects back to the site's permissioned EmDash MCP
-  server and posts `WAITING_FOR_HUMAN` approval cards to the `dinkus-pi-durable`
+  server and posts `WAITING_FOR_HUMAN` approval cards to the `dinkus-pi`
   Block Kit admin page before executing any mutation.

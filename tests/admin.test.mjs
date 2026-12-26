@@ -25,7 +25,7 @@ function createHost({
   }
   let revisions = 1;
   const ctx = {
-    plugin: { id: "dinkus-pi-durable", version: "0.0.0" },
+    plugin: { id: "dinkus-pi", version: "0.0.0" },
     site: { url: "https://site.example.test", name: "Example Site", locale: "en" },
     schema: {
       listCollections: async () => collections,
@@ -56,7 +56,7 @@ function createHost({
     input,
     ui: { surface: entry ? "editor-panel" : "admin-page", locale: "en", direction: "ltr", ...(entry ? { entry } : {}) },
     user: { id: "u1", email: "owner@example.test", name: "Owner", role, createdAt: "" },
-    request: { url: "https://site.example.test/_emdash/api/plugins/dinkus-pi-durable/admin", method: "POST", headers: {} },
+    request: { url: "https://site.example.test/_emdash/api/plugins/dinkus-pi/admin", method: "POST", headers: {} },
   });
   return { ctx, route, stored, kv };
 }
@@ -85,8 +85,12 @@ test("renders 1-Click Deploy to Cloudflare button and dynamic collection toggles
   assert.ok(emptyCard);
   assert.equal(emptyCard.actions[0].type, "link");
   assert.equal(emptyCard.actions[0].label, "1-Click Deploy Pi Worker to Cloudflare");
+  assert.equal(
+    emptyCard.actions[0].target.url,
+    "https://deploy.workers.cloudflare.com/?url=https://github.com/dinkuskit/pi/tree/main/worker",
+  );
 
-  const form = colsBlock.columns[1].find(b => b.type === "form" && b.block_id === "pi-durable-connect-form");
+  const form = colsBlock.columns[1].find(b => b.type === "form" && b.block_id === "pi-connect-form");
   assert.ok(form);
   const checkboxField = form.fields.find(f => f.action_id === "enabledCollections");
   assert.ok(checkboxField);
@@ -97,7 +101,7 @@ test("renders 1-Click Deploy to Cloudflare button and dynamic collection toggles
       type: "form_submit",
       action_id: "save_connection",
       values: {
-        workerUrl: "https://pi-durable-assistant.example.workers.dev",
+        workerUrl: "https://pi-assistant.example.workers.dev",
         model: "openai-codex/gpt-6.1-sol:high",
         authorityMode: "propose_with_approval",
         enabledCollections: ["pages"],
@@ -113,7 +117,7 @@ test("supports live mid-task steer and configurable editor side-panel collaborat
   const { ctx, route } = createHost({
     role: 50,
     initialConnection: {
-      workerUrl: "https://pi-durable-assistant.example.workers.dev",
+      workerUrl: "https://pi-assistant.example.workers.dev",
       model: "openai-codex/gpt-6.1-sol:high",
       workerToken: "pi_do_test_token_123",
       authorityMode: "propose_with_approval",
@@ -135,7 +139,7 @@ test("supports live mid-task steer and configurable editor side-panel collaborat
   const assistantCols = tabBlock.panels[0].blocks.find(b => b.type === "columns");
   assert.ok(assistantCols);
   assert.equal(
-    assistantCols.columns[1].some(b => b.type === "form" && b.block_id === "pi-durable-steer-form"),
+    assistantCols.columns[1].some(b => b.type === "form" && b.block_id === "pi-steer-form"),
     true,
   );
 
@@ -155,14 +159,14 @@ test("supports live mid-task steer and configurable editor side-panel collaborat
     ctx,
   );
   assert.doesNotThrow(() => validateBlockResponse(pagesPanel));
-  assert.equal(pagesPanel.blocks.some(b => b.type === "form" && b.block_id === "pi-durable-entry-form"), true);
+  assert.equal(pagesPanel.blocks.some(b => b.type === "form" && b.block_id === "pi-entry-form"), true);
 });
 
 test("supports Subscription & OAuth sign-in and credential sync from the admin panel", async () => {
   const { ctx, route } = createHost({
     role: 50,
     initialConnection: {
-      workerUrl: "https://pi-durable-assistant.example.workers.dev",
+      workerUrl: "https://pi-assistant.example.workers.dev",
       model: "openai-codex/gpt-6.1-sol:high",
       workerToken: "default",
       authorityMode: "propose_with_approval",

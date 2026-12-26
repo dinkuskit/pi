@@ -1,5 +1,5 @@
 {
-  "name": "@dinkuskit/pi-durable",
+  "name": "@dinkuskit/pi",
   "version": "0.0.0",
   "private": true,
   "description": "Run a serverless Pi Durable agent (Cloudflare Worker + Durable Object) alongside your EmDash CMS site with BYO model subscriptions",
@@ -18,8 +18,8 @@
     "typecheck": "tsc --noEmit",
     "test": "npm run build && node --test tests/*.test.mjs",
     "deploy": "npx wrangler deploy --config worker/wrangler.jsonc",
-    "verify:quick": "bin/verify-pi-durable quick",
-    "verify:full": "bin/verify-pi-durable full"
+    "verify:quick": "bin/verify-pi quick",
+    "verify:full": "bin/verify-pi full"
   },
   "devDependencies": {
     "@emdash-cms/blocks": "1.4.0",
@@ -31,7 +31,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/dinkuskit/pi-durable.git"
+    "url": "git+https://github.com/dinkuskit/pi.git"
   },
   "main": "./dist/index.mjs",
   "exports": {

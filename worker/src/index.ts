@@ -1,6 +1,6 @@
 /**
  * Companion Cloudflare Worker + SQLite Durable Object (`EmDashPiDurableAgent`)
- * for `@dinkuskit/pi-durable`.
+ * for `@dinkuskit/pi`.
  *
  * Deployed alongside an EmDash CMS site via the 1-Click "Deploy to Cloudflare"
  * button on the Pi Assistant admin page.
@@ -87,7 +87,7 @@ export class EmDashPiDurableAgent {
         status: "running",
       });
     }
-    return Response.json({ ok: true, service: "dinkus-pi-durable-worker" });
+    return Response.json({ ok: true, service: "dinkus-pi-worker" });
   }
 }
 

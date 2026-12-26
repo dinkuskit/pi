@@ -1,8 +1,8 @@
 {
   "$schema": "./node_modules/@emdash-cms/plugin-cli/schemas/emdash-plugin.schema.json",
-  "slug": "dinkus-pi-durable",
+  "slug": "dinkus-pi",
   "publisher": "did:plc:ekk4pjmkh3k3ql2kfoex3qt4",
-  "name": "Pi Durable",
+  "name": "DinkusKit Pi",
   "description": "Bolt a serverless Pi Durable agent (Cloudflare Worker + Durable Object) next to any EmDash site with BYO subscriptions.",
   "license": "MIT",
   "author": {
@@ -10,9 +10,9 @@
     "url": "https://github.com/dinkuskit"
   },
   "security": {
-    "url": "https://github.com/dinkuskit/pi-durable/security"
+    "url": "https://github.com/dinkuskit/pi/security"
   },
-  "repo": "https://github.com/dinkuskit/pi-durable",
+  "repo": "https://github.com/dinkuskit/pi",
   "capabilities": [
     "network:request:unrestricted",
     "schema:read",
@@ -23,21 +23,21 @@
     "settingsSchema": {
       "connection": {
         "type": "secret",
-        "label": "Pi Durable Worker connection",
-        "description": "Encrypted Pi Durable Worker URL, Pi subscription model, bearer token, and enabled content collections. Managed on the Pi Assistant page."
+        "label": "Pi Worker connection",
+        "description": "Encrypted Pi Worker URL, Pi subscription model, bearer token, and enabled content collections. Managed on the Pi Assistant page."
       }
     },
     "pages": [
       {
-        "path": "/pi-durable",
+        "path": "/pi",
         "label": "Pi Assistant",
         "icon": "sparkles",
-        "group": "Pi Durable"
+        "group": "DinkusKit Pi"
       }
     ],
     "editorPanels": [
       {
-        "id": "pi-durable-assistant",
+        "id": "pi-assistant",
         "title": "Pi Assistant",
         "route": "editor/assistant"
       }
