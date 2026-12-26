@@ -29,6 +29,11 @@ again. A late refresh cannot replace a newer grant or undo sign-out.
 Signing out removes the local grant. Manage provider-side revocation at
 the provider.
 
+For Azure, set `AZURE_OPENAI_RESOURCE_NAME` on the companion and confirm
+that the selected model has a corresponding deployment. Pi’s Bedrock
+adapter rejects custom fetch. The Worker keeps its grant checks in
+place and leaves Bedrock unavailable for chat.
+
 ## Upgrading an existing object
 
 The old `/auth/store`, `/auth/status` and `/turn` handlers remain for

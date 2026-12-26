@@ -26,13 +26,13 @@ const actor = "admin";
 const fixture = { user_code: "sample", device_code: "private-device",
   verification_uri: "https://example.test/approve", interval: 1, expires_in: 30 };
 
-function worker(t, outboundService, token = "sample", data = mkdtempSync(join(tmpdir(), "pi-db-"))) {
+function worker(t, outboundService, token = "sample", data = mkdtempSync(join(tmpdir(), "pi-db-")), settings = {}) {
   const mf = new Miniflare({
     ...convertV4MiniflareOptions({
       name: config.name, script: readFileSync(join(output, "index.js"), "utf8"), modules: true,
       compatibilityDate: config.compatibility_date, compatibilityFlags: config.compatibility_flags,
       durableObjects: { PI_AGENT: { className: "EmDashPiDurableAgent", useSQLite: true } },
-      bindings: { PI_WORKER_TOKEN: token }, outboundService,
+      bindings: { PI_WORKER_TOKEN: token, ...settings }, outboundService,
     }),
     resourcePersistencePath: data,
   });
@@ -428,7 +428,9 @@ test("Pi refreshes only the selected dynamic catalog and rechecks it before disp
 
 test("Pi's built-in key methods accept their native inputs and expose the complete static chat catalog", async t => {
   const {call}=worker(t,()=>assert.fail("Unexpected request"));
+  const inventory=await call({action:"list"});
   for (const p of builtinProviders().filter(p=>p.auth.apiKey?.login && !p.refreshModels)) {
+    if (inventory.providers.find(entry=>entry.id===p.id).keyLimit) continue;
     const page=await call({action:"start",actor:p.id,providerId:p.id,revision:"initial",secret:"sample-api-key",
       accountId:"a".repeat(32),gatewayId:"example"});
     assert.equal(page.active?.providerId,p.id,p.id);
@@ -460,8 +462,10 @@ test("two EmDash users keep separate choices and must opt into shared API billin
   const owner="owner", editor="editor.two";
   await submit(owner,"save_connection",{workerUrl:"https://example.test",workerToken:"sample"});
   const personal=await click(owner,"pi_list");
-  const classify=await submit(owner,form(personal,"pi-api-provider"),{providerId:"typesafe"});
-  assert.equal(form(classify,"pi-api-key"),undefined);
+  for (const providerId of ["typesafe","amazon-bedrock","azure"]) {
+    const limited=await submit(owner,form(personal,"pi-api-provider"),{providerId});
+    assert.equal(form(limited,"pi-api-key"),undefined);
+  }
   const details=await submit(owner,form(personal,"pi-api-provider"),{providerId:"anthropic"});
   const key=form(details,"pi-api-key");
   const value={secret:"sample-api-key"};
@@ -475,17 +479,57 @@ test("two EmDash users keep separate choices and must opt into shared API billin
   const shared=await click(owner,"pi_store_list");
   const storeKey=form(await submit(owner,form(shared,"pi-api-provider"),{providerId:"openrouter"}),"pi-api-key");
   await submit(editor,storeKey,value,true);
+  const sample=id=>({proposalId:id, model:"test", collection:"pages",entryId:"about",summary:"change "+id,
+    targetTool:"content:collaborate",createdAt:new Date(0).toISOString()});
+  await ctx.kv.set("proposal_ledger",{version:1,
+    pending:Array.from({length:20},(_,i)=>sample("p"+i)),
+    decisions:Array.from({length:20},(_,i)=>({proposal:sample("d"+i),decision:"approved",reviewerId:"u1",decidedAt:new Date(0).toISOString()})),
+  });
   const stored=await submit(owner,storeKey,value);
   assert.ok(!(await load(editor)).includes("Store ·"));
-  const choice=await click(editor,"pi_store_list");
-  const models=choice[1].blocks.find(b=>b.block_id==="pi-model").fields[0].options.slice(1);
-  assert.equal(models.length,builtinProviders().find(p=>p.id==="openrouter").getModels().length);
-  await submit(editor,form(choice,"pi-model"),{model:models[0].value});
+  let choice=await click(editor,"pi_store_list");
+  const models=[];
+  const expected=builtinProviders().find(p=>p.id==="openrouter").getModels().map(m=>m.id);
+  const nextButton=blocks=>blocks.flatMap(b=>b.elements??[]).find(b=>b.label==="Next models");
+  const firstNext=nextButton(choice[1].blocks);
+  while (models.length < expected.length) {
+    const blocks=choice[1].blocks;
+    const options=blocks.find(b=>b.block_id==="pi-model").fields[0].options.slice(1);
+    assert.ok(options.length);
+    models.push(...options.map(o=>o.value));
+    const next=nextButton(blocks);
+    if (!next) break;
+    choice=await click(editor,next.action_id,next.value);
+  }
+  assert.deepEqual(models.slice().sort(),expected.sort());
+  await submit(editor,form(choice,"pi-model"),{model:models.at(-1)});
+  const current=await click(editor,"pi_store_list");
+  assert.equal(current[1].blocks.find(b=>b.block_id==="pi-model").fields[0].initial_value,models.at(-1));
   assert.ok((await load(editor)).includes("Send using store billing"));
   const revoke=stored[1].blocks.flatMap(b=>b.elements??[]).find(b=>b.action_id==="pi_store_logout");
   await click(editor,revoke.action_id,revoke.value,true);
   await click(owner,revoke.action_id,revoke.value);
   assert.ok(!(await load(editor)).includes("Send using store billing"));
   assert.ok((await load(owner)).includes("anthropic/"+model));
-  await submit(editor,form(choice,"pi-model"),{model:models[0].value},true);
+  await submit(editor,form(choice,"pi-model"),{model:models[0]},true);
+  await click(editor,firstNext.action_id,firstNext.value,true);
+});
+
+test("each selectable static key provider reaches the guarded synthetic transport",async t=>{
+  let requests=0;
+  const deny=()=>{requests++;return Response.json({},{status:403});};
+  const {call}=worker(t,deny,"sample",undefined,{AZURE_OPENAI_RESOURCE_NAME:"fixture"});
+  const inventory=await call({action:"list"});
+  assert.deepEqual(inventory.providers.filter(p=>p.keyLimit).map(p=>p.id).sort(),["amazon-bedrock","typesafe"]);
+  const key={action:"start",secret:"sample-api-key",revision:"initial",accountId:"a".repeat(32),gatewayId:"example"};
+  assert.equal((await call({...key,providerId:"amazon-bedrock"})).ok,false);
+  for (const p of builtinProviders().filter(p=>p.auth.apiKey?.login && !p.refreshModels && p.getModels().length)) {
+    if (p.id==="amazon-bedrock") continue;
+    const session=await call({...key,actor:p.id,providerId:p.id});
+    assert.ok(session.active,p.id);
+    requests=0;
+    const turn=await call({action:"turn",actor:p.id,id:session.active.id,providerId:p.id,model:session.active.models[0],prompt:"Example",system:"Test"});
+    assert.equal(requests,1,p.id);
+    assert.equal(turn.reason,"access",p.id);
+  }
 });

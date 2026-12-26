@@ -8,6 +8,7 @@
 export interface Env {
   PI_AGENT: DurableObjectNamespace;
   PI_WORKER_TOKEN?: string;
+  AZURE_OPENAI_RESOURCE_NAME?: string;
 }
 
 async function readJsonBody(request: Request): Promise<Record<string, unknown> | null> {
@@ -24,7 +25,10 @@ export class EmDashPiDurableAgent {
   private native?: import("./native").NativePi;
   private readonly ctx: DurableObjectState;
 
-  constructor(ctx: DurableObjectState, _env: Env) {
+  private readonly azureConfigured: boolean;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    this.azureConfigured = !!env?.AZURE_OPENAI_RESOURCE_NAME?.trim();
     this.ctx = ctx;
     this.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS turns (
@@ -63,7 +67,7 @@ export class EmDashPiDurableAgent {
       if (!body) return new Response(null, { status: 400 });
       try {
         const { NativePi } = await import("./native");
-        this.native ??= new NativePi(this.ctx);
+        this.native ??= new NativePi(this.ctx, this.azureConfigured);
         const result = await this.native.handle(body);
         return Response.json(result, { headers: { "cache-control": "no-store" } });
       } catch {

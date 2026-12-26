@@ -9,7 +9,7 @@ export type ProviderView = {
   providers: Array<{
     id: string; name: string;
     account?: string; subscription?: boolean; unavailable?: string;
-    key: boolean; keyLabel?: string; chat?: boolean;
+    key: boolean; keyLabel?: string; keyLimit?: string;
   }>;
   active?: {
     id: string;
@@ -21,6 +21,7 @@ export type ProviderView = {
   };
   pending?: { busy: boolean; url?: string; code?: string };
   failed?: "sign_in";
+  modelPage?: number;
   confirmCopilot?: boolean;
   keyForm?: { providerId: string; actor: string };
 };

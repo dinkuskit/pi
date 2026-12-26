@@ -57,7 +57,13 @@ a recorded review by resubmitting the old list.
 
 1. An administrator configures `PI_WORKER_TOKEN` on a dedicated
    [companion Worker](worker/README.md) and saves the same value with
-   its HTTPS URL in EmDash. The proposal queue works without a Worker.
+   its HTTPS URL in EmDash. When a token is provided, setup checks
+   connectivity before saving. For a same-account `workers.dev` URL,
+   check [Worker routing](https://developers.cloudflare.com/workers/previews/resources/#service-bindings)
+   on the **calling** EmDash host. Cloudflare recommends
+   `global_fetch_strictly_public` there to avoid error 1042. Check the
+   impact on other requests from the host before changing that flag.
+   The proposal queue works without a Worker.
 2. As an editor or administrator, open **Providers → Personal connection**.
    Choose an account button or select an API provider and continue to
    the key form. Use a store you trust. Its Worker stores the credential.
@@ -98,9 +104,13 @@ UI and Worker with Pi and exercise the device flows.
   confirmation because Pi may enable eligible models on the account.
   Signing out does not reverse that change.
 - The picker shows the full chat catalog Pi returns for the selected
-  provider. Pi can return a static catalog even if a particular plan
+  provider, with up to 100 models per page. Pi can return a static catalog even if a particular plan
   excludes a model. For dynamic catalogs the Worker refreshes the list
   again before sending. A failed refresh stops the request.
+- Before asking for a key, the picker explains when a provider only
+  supports classification, when Azure needs a Worker resource name,
+  or when Pi’s Bedrock adapter cannot enforce the Worker’s request
+  checks. These providers remain visible in the catalog.
 - The separate OpenAI and OpenRouter browser flows need local callbacks.
   The terminal registers Google AI Ultra with an additional OAuth client.
   **Other Pi sign-in methods** explains unavailable built-in account options.

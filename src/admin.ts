@@ -1083,11 +1083,23 @@ export async function piDurableAdmin(
       authorityMode,
       enabledCollections,
     };
+    nextConnection.workerBinding = randomId();
+    if (workerToken !== "default") {
+      if (await loadConnection(ctx, route.user?.id)) {
+        return setupPage(true, collections, "The connection changed while saving. Reload and try again.");
+      }
+      try {
+        const check = await callPi(ctx, nextConnection, route.user?.id ?? "", { action: "list" });
+        if (!Array.isArray(check.providers)) throw new Error("Incompatible Worker");
+      } catch {
+        return setupPage(true, collections, "Could not verify the Worker. Check the URL and token. For same-account workers.dev addresses, check the EmDash host’s global_fetch_strictly_public setting.");
+      }
+    }
     // This form is for first setup only. Recheck on every CAS retry so
     // a second tab cannot overwrite a newer account or replace its token.
     const saved = await persistConnection(ctx, route.user?.id, current => current
       ? { action: "abort" }
-      : { action: "write", value: { ...nextConnection, workerBinding: randomId() } });
+      : { action: "write", value: nextConnection });
     if (saved.status === "aborted") {
       return setupPage(true, collections, "The connection changed while saving. Reload and try again.");
     }

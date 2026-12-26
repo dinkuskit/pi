@@ -51,7 +51,12 @@ export class NativePi {
   private readonly failed = new Map<string, { actor: string; reason: ProviderView["failed"] }>();
   private readonly writes = new Map<string, Promise<unknown>>();
 
-  constructor(ctx: DurableObjectState) { this.ctx = ctx; }
+  constructor(ctx: DurableObjectState, private readonly azureConfigured = false) { this.ctx = ctx; }
+
+  private keyLimit(provider: string) {
+    if (provider === "amazon-bedrock") return "Pi’s Bedrock adapter cannot use this Worker’s request checks.";
+    if (provider === "azure" && !this.azureConfigured) return "Configure AZURE_OPENAI_RESOURCE_NAME on this Worker first.";
+  }
 
   private state(key: string): RecordState {
     return this.ctx.storage.kv.get<RecordState>(key) ?? { revision: "initial" };
@@ -114,7 +119,7 @@ export class NativePi {
     const method: AuthType = secret === undefined ? "oauth" : "api_key";
     const auth = models.getProvider(provider)?.auth;
     if (method === "oauth" ? accountLimit(provider) || !auth?.oauth?.login
-      : !auth?.apiKey?.login || !secret?.trim() || secret.length > 4096) throw new Error("Unsupported");
+      : this.keyLimit(provider) || !auth?.apiKey?.login || !secret?.trim() || secret.length > 4096) throw new Error("Unsupported");
 
     const details: string[] = [];
     if (provider === "cloudflare-workers-ai" || provider === "cloudflare-ai-gateway") {
@@ -172,7 +177,8 @@ export class NativePi {
     const models = runtime(this.store(key, grant?.id));
     const providers = models.getProviders().map(p => ({
       id: p.id, name: p.name, key: !!p.auth.apiKey?.login,
-      keyLabel: p.auth.apiKey?.name, chat: !!p.refreshModels || p.getModels().length > 0,
+      keyLabel: p.auth.apiKey?.name, keyLimit: this.keyLimit(p.id) ??
+        (!p.refreshModels && !p.getModels().length ? "Pi lists this provider without chat models." : undefined),
       ...(scope === "personal" && p.auth.oauth?.login ? {
         account: p.auth.oauth.name, subscription: p.auth.oauth.isSubscription === true,
         unavailable: accountLimit(p.id),
@@ -217,6 +223,7 @@ export class NativePi {
       }
       if (typeof input.prompt !== "string" || !input.prompt.trim() || input.prompt.length > 500 ||
           typeof input.system !== "string") return invalid;
+      if (this.keyLimit(grant.providerId)) return { ...receipt, status: "failed", reason: "access" };
       const models = runtime(this.store(key, grant.id));
       const model = (await available(models, grant.providerId))?.find(m => m.id === input.model);
       if (!model || this.state(key).grant?.id !== grant.id) {

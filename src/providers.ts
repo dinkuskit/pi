@@ -27,6 +27,10 @@ export async function callPi(
   return result;
 }
 
+// EmDash counts every option and its two strings toward the same 2,000
+// nodes as the proposal queue, task and settings on this page.
+const PAGE_SIZE = 100;
+
 const hint = (text: string): Block => ({ type: "context", text });
 const button = (label: string, action_id: string, value?: string): Block => ({
   type: "actions", elements: [{ type: "button", label, action_id, value }],
@@ -71,15 +75,21 @@ export function providerBlocks(connection: PiDurableConnection, isAdmin: boolean
     if (active.catalogFailed) blocks.push(hint("Pi could not refresh this account’s model list. Reopen providers to try again."));
     else if (active.models.length) {
       const current = connection.provider?.scope === scope && connection.provider.id === active.id ? connection.model.slice(active.providerId.length + 1) : "";
+      const count = Math.ceil(active.models.length / PAGE_SIZE);
+      const page = view.modelPage ?? Math.max(0, Math.floor(active.models.indexOf(current) / PAGE_SIZE));
+      const visible = active.models.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
+      if (count > 1) blocks.push(hint("Model page " + (page + 1) + " of " + count + " · " + active.models.length + " models"));
       blocks.push({
         type: "form", block_id: "pi-model",
         fields: [{
           type: "select", action_id: "model", label: store ? "Choose a store-funded model" : "Choose your model",
-          initial_value: active.models.includes(current) ? current : "choose",
-          options: [{ label: "Select a model", value: "choose" }, ...active.models.map(value => ({ label: value, value }))],
+          initial_value: visible.includes(current) ? current : "choose",
+          options: [{ label: "Select a model", value: "choose" }, ...visible.map(value => ({ label: value, value }))],
         }],
         submit: { label: store ? "Use store billing" : "Use this model", action_id: prefix + "model." + version },
       });
+      if (page > 0) blocks.push(button("Previous models", prefix + "page_" + (page - 1), version));
+      if (page + 1 < count) blocks.push(button("Next models", prefix + "page_" + (page + 1), version));
     } else blocks.push(hint("Pi has no available chat models for this provider."));
     if (!store || isAdmin) blocks.push(
       hint(store ? "Removing this API key stops store-funded requests for everyone." : "Signing out removes your saved connection on this store."),
@@ -96,12 +106,11 @@ export function providerBlocks(connection: PiDurableConnection, isAdmin: boolean
     const selected = keys.find(p => p.id === providerId);
     if (!selected) throw new Error("Provider unavailable");
     blocks.push({ type: "header", text: selected.name });
-    if (selected.chat === false) {
-      return [...blocks, hint("Pi lists this provider without chat models."), button("Back to providers", prefix + "list")];
+    if (selected.keyLimit) {
+      return [...blocks, hint(selected.keyLimit), button("Back to providers", prefix + "list")];
     }
     if (selected.id === "anthropic") blocks.push(hint("Anthropic API usage is billed separately from Claude Pro or Max."));
     if (selected.id === "meta") blocks.push(hint("Meta Model API keys use pay-as-you-go billing."));
-    if (selected.id === "azure") blocks.push(hint("Configure the Azure OpenAI resource on your Worker before sending a prompt."));
     const cloudflare = selected.id === "cloudflare-ai-gateway" || selected.id === "cloudflare-workers-ai";
     blocks.push({
       type: "form", block_id: "pi-api-key",
@@ -148,7 +157,8 @@ export async function providerAction(
   const store = event.action_id.startsWith("pi_store_");
   const scope = store ? "store" : "personal";
   const action = store ? "pi_" + event.action_id.slice("pi_store_".length) : event.action_id;
-  if (store && action !== "pi_list" && !action.startsWith("pi_model.")) {
+  const page = event.type === "block_action" && /^pi_page_([0-9]+)$/.exec(action);
+  if (store && action !== "pi_list" && !page && !action.startsWith("pi_model.")) {
     const manage = action === "pi_logout" || action === "pi_cancel" || action.startsWith("pi_provider.") || action.startsWith("pi_key.");
     if (!isAdmin || !manage) throw new Error("Invalid store action");
   }
@@ -159,7 +169,7 @@ export async function providerAction(
   let body: Record<string, unknown>;
   const copilot = !form && action === "pi_start_github-copilot";
   const chooseKey = form && action.startsWith("pi_provider.");
-  if (copilot || chooseKey) {
+  if (copilot || chooseKey || page) {
     body = { action: "list" };
   } else if (!form && action === "pi_allow_copilot") {
     body = { action: "start", providerId: "github-copilot", revision, allowModelChanges: true };
@@ -178,6 +188,11 @@ export async function providerAction(
   } else throw new Error("Invalid action");
   const view = await callPi(ctx, connection, actor, body, scope, isAdmin) as ProviderView;
   if ((store && view.active && view.active.authType !== "api_key") || !Array.isArray(view.providers) || !view.revision) throw new Error("Incomplete response");
+  if (page) {
+    const index = Number(page[1]);
+    if (!view.active || view.revision !== revision || index * PAGE_SIZE >= view.active.models.length) throw new Error("Catalog changed");
+    view.modelPage = index;
+  }
   if (chooseKey) {
     const providerId = event.values.providerId;
     if (view.active || view.pending || view.revision !== revision || typeof providerId !== "string" ||

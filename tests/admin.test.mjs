@@ -1397,3 +1397,17 @@ test("every saved page of a partial answer retains its warning after another tas
     }
   }
 });
+
+test("a rejected Worker check leaves setup open and never saves the supplied bearer",async()=>{
+  for (const outcome of ["routing","denied","incompatible"]) {
+    const host=createHost({role:50,httpFetch:async()=>{
+      if(outcome==="routing") throw new Error("1042");
+      return Response.json({ok:true},{status:outcome==="denied"?401:200});
+    }});
+    const page=await submit(host,"save_connection",{workerUrl:"https://example.test",workerToken:"sample-bearer"});
+    assert.ok(validateBlockResponse(page).valid);
+    assert.match(JSON.stringify(page),/Could not verify the Worker/);
+    assert.doesNotMatch(JSON.stringify(page),/sample-bearer/);
+    assert.ok(!(await host.ctx.settings.get("connection")));
+  }
+});
