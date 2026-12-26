@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `2883191d096b386454a1189522bdd60803216582`
+Head: `15515c557b47acc2a02bca54213bca56ec05f648`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -11,8 +11,8 @@ copies and a change to the meaning of Meta sign-in fields.
 
 ## What passed
 
-- `bin/verify-pi quick` ran type checking, the registry build and 73 passing
-  tests with Node 24.22.1. The backend bundle was 51,208 bytes.
+- `bin/verify-pi quick` ran type checking, the registry build and 75 passing
+  tests with Node 24.22.1. The backend bundle was 51,394 bytes.
 - [Admin tests](../../tests/admin.test.mjs) exercised the compiled plugin
   against versioned store fixtures. Two competing reviews saved one
   decision. Rejecting every write did not show success. Losing a response
@@ -125,6 +125,11 @@ with a current sign-in and 21 with refresh. Both exceeded the 10-call
 default in the Cloudflare adapter for EmDash 1.4.0. Both passed under a
 30-call ceiling without contention. This does not establish compatibility
 with a deployed site or with every retry path.
+
+A simulated Codex HTTP 400 with an unsupported-model detail allowed the
+existing fallback. An unrelated invalid request made one call. A terminal
+response with a max-output-tokens reason retained the partial draft once
+and displayed a truncation warning, both with and without earlier deltas.
 
 ## Repeat the upgrade
 
