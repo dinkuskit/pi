@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `84de834018ea099ce53555925669969163ecef94`
+Head: `ca79f09feffa9ac7d3dc8ac9e4af12c09457ff7b`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -11,8 +11,8 @@ copies and a change to the meaning of Meta sign-in fields.
 
 ## What passed
 
-- `bin/verify-pi quick` ran type checking, the registry build and 47 passing
-  tests with Node 24.22.1. The backend bundle was 46,848 bytes.
+- `bin/verify-pi quick` ran type checking, the registry build and 50 passing
+  tests with Node 24.22.1. The backend bundle was 46,941 bytes.
 - [Admin tests](../../tests/admin.test.mjs) exercised the compiled plugin
   against versioned store fixtures. Two competing reviews saved one
   decision. Rejecting every write did not show success. Losing a response
@@ -53,6 +53,11 @@ far in the future is rejected without blocking the next valid save.
 The [proposal model](../../docs/tla/README.md) passed TLC with 8,709
 states generated, 3,228 distinct states and no errors. This is a bounded
 check of the protocol. The admin tests exercise the compiled implementation.
+
+A change to either Worker setting invalidates a pending sign-in even
+when the address stays the same. Device and authorization code tests
+cover this case with simulated responses. A completed task still has
+a clear action after the page reloads.
 
 ## Repeat the upgrade
 
