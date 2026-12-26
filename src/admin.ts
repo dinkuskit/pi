@@ -809,6 +809,11 @@ function parseCodexSSEText(rawSse: string): { text: string; error?: string } {
   return { text: (deltas || completedText).trim(), error: errorMsg };
 }
 
+function providerMatchesModel(connection: PiDurableConnection): boolean {
+  return !connection.subscriptionAuth ||
+    connection.model.split("/")[0] === connection.subscriptionAuth.providerId;
+}
+
 async function executeModelTurn(
   ctx: PluginContext,
   connection: PiDurableConnection,
@@ -1508,12 +1513,14 @@ export function workspacePage(
             type: "button",
             label: "Complete OAuth Sign-In",
             action_id: "poll_oauth_device",
+            value: String(pendingOAuth.generation ?? 0),
             style: "primary",
           },
           {
             type: "button",
             label: "Cancel",
             action_id: "cancel_oauth",
+            value: String(pendingOAuth.generation ?? 0),
             style: "secondary",
           },
         ],
@@ -1537,6 +1544,7 @@ export function workspacePage(
               type: "button",
               label: "Cancel",
               action_id: "cancel_oauth",
+              value: String(pendingOAuth.generation ?? 0),
               style: "secondary",
             },
           ],
@@ -1847,6 +1855,14 @@ export async function piDurableAdmin(
   const pendingState = await loadPendingVersioned(ctx, connection);
   const pendingOAuth = pendingState?.session ?? null;
 
+  if (isAdmin && event.type === "block_action" &&
+      (event.action_id === "cancel_oauth" || event.action_id === "poll_oauth_device") &&
+      (!pendingOAuth || event.value !== String(pendingOAuth.generation ?? 0))) {
+    return workspacePage(connection, collections, proposals, activeTurn, isAdmin, undefined,
+      { type: "error", message: "The sign-in changed. Check the current attempt before continuing." },
+      pendingOAuth, 1);
+  }
+
   if (event.type === "block_action" && event.action_id === "cancel_oauth" && isAdmin) {
     if (pendingState?.revision && ctx.kv) {
       await ctx.kv.compareAndDelete("pending_oauth", pendingState.revision);
@@ -1930,7 +1946,7 @@ export async function piDurableAdmin(
           type: "info",
           message: `OpenAI device code ready (${json.user_code}). Copy the code and authorize in your browser.`,
         },
-        nextOAuth,
+        storedOAuth,
         1,
       );
     } catch (err) {
@@ -2009,7 +2025,7 @@ export async function piDurableAdmin(
           type: "info",
           message: `xAI SuperGrok code ready (${json.user_code}). Copy the code and authorize in your browser.`,
         },
-        nextOAuth,
+        storedOAuth,
         1,
       );
     } catch (err) {
@@ -2087,7 +2103,7 @@ export async function piDurableAdmin(
           type: "info",
           message: `Meta Muse code ready (${json.user_code}). Copy the code and authorize in your browser.`,
         },
-        nextOAuth,
+        storedOAuth,
         1,
       );
     } catch (err) {
@@ -2154,7 +2170,7 @@ export async function piDurableAdmin(
         type: "info",
         message: "Click 'Open Claude OAuth Sign-In', then paste the code#state shown by Anthropic.",
       },
-      nextOAuth,
+      storedOAuth,
       1,
     );
   }
@@ -2598,6 +2614,9 @@ export async function piDurableAdmin(
     const prompt = cleanText(event.values.prompt, 500);
     if (!prompt) return taskError("Enter a prompt for your Pi assistant.");
     if (!ctx.kv) return taskError("Task storage is unavailable. The prompt was not sent.");
+    if (!providerMatchesModel(connection)) {
+      return taskError("The signed-in provider does not match the selected model. The prompt was not sent.");
+    }
 
     // Reserve this task before dispatch. A slower response may only complete
     // its own reservation, even if the next prompt has already been cleared.
@@ -2606,6 +2625,11 @@ export async function piDurableAdmin(
     if (fresh.error) {
       return workspacePage(fresh.connection, collections, proposals, activeTurn, isAdmin,
         undefined, { type: "info", message: fresh.error });
+    }
+    if (fresh.connection.model !== connection.model || !providerMatchesModel(fresh.connection) ||
+        fresh.connection.workerBinding !== connection.workerBinding ||
+        fresh.connection.subscriptionAuth?.providerId !== connection.subscriptionAuth?.providerId) {
+      return taskError("The model or connection changed. Reload before sending the prompt.");
     }
     const turn: ActiveTurn = {
       turnId: `turn_${randomId()}`,

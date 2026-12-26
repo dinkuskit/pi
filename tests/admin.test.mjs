@@ -295,7 +295,7 @@ test("keeps a device session pending only for authorization_pending and fails cl
       httpFetch: async () => Response.json({ error: "access_denied" }, { status: 400 }),
     },
   );
-  const deniedResponse = await admin(denied.route({ type: "block_action", action_id: "poll_oauth_device" }), denied.ctx);
+  const deniedResponse = await admin(denied.route({ type: "block_action", action_id: "poll_oauth_device", value: "3" }), denied.ctx);
   assert.equal(deniedResponse.toast?.type, "error");
   assert.doesNotMatch(deniedResponse.toast?.message ?? "", /still waiting/i);
   assert.equal(await denied.ctx.kv.get("pending_oauth"), null);
@@ -319,7 +319,7 @@ test("keeps a device session pending only for authorization_pending and fails cl
     },
   );
   const pendingResponse = await admin(
-    pending.route({ type: "block_action", action_id: "poll_oauth_device" }),
+    pending.route({ type: "block_action", action_id: "poll_oauth_device", value: "3" }),
     pending.ctx,
   );
   assert.match(pendingResponse.toast?.message ?? "", /still waiting/i);
@@ -356,11 +356,57 @@ test("does not store an OAuth success or clear the session when the token body h
       httpFetch: async () => Response.json({ token_type: "Bearer" }),
     },
   );
-  const response = await admin(route({ type: "block_action", action_id: "poll_oauth_device" }), ctx);
+  const response = await admin(route({ type: "block_action", action_id: "poll_oauth_device", value: "5" }), ctx);
   assert.notEqual(response.toast?.type, "success");
   assert.equal((await ctx.kv.get("pending_oauth"))?.deviceCode, "device-1");
   const stored = JSON.parse(await ctx.settings.get("connection"));
   assert.equal(stored.subscriptionAuth.access, "kept-access");
+});
+
+test("a mismatched model never sends the prompt or refreshes the wrong provider", async () => {
+  for (const [model, providerId] of [
+    ["openai-codex/gpt-6.1-sol:high", "anthropic"],
+    ["anthropic/claude-opus-4.6:high", "openai-codex"],
+    ["xai/grok-4.7:high", "anthropic"],
+  ]) {
+    const calls = [];
+    const host = connectedHost({
+      model, subscriptionAuth: { providerId, authType: "oauth", access: "sample", refresh: "old", expires: 1 },
+    }, {
+      httpFetch: async url => { calls.push(url); return Response.json({ access_token: "fresh" }); },
+    });
+    const page = await ask(host, "Private store question");
+    assert.deepEqual(calls, []);
+    assert.equal(page.toast.type, "error");
+    assert.match(page.toast.message, /model/i);
+    assert.equal(await host.ctx.kv.get("active_turn"), null);
+  }
+});
+
+test("a model change while refreshing stops the prompt before reservation", async () => {
+  const started = Promise.withResolvers();
+  const exchange = Promise.withResolvers();
+  let modelCalls = 0;
+  const host = connectedHost({
+    workerToken: "default",
+    subscriptionAuth: { providerId: "anthropic", authType: "oauth", access: "sample", refresh: "old", expires: 1 },
+  }, { httpFetch: async url => {
+    if (url.endsWith("/v1/oauth/token")) {
+      started.resolve();
+      return exchange.promise;
+    }
+    modelCalls++;
+    return Response.json({});
+  } });
+  const prompt = ask(host, "Keep this local");
+  await started.promise;
+  const connection = JSON.parse(await host.ctx.settings.get("connection"));
+  await admin(host.route({ type: "form_submit", action_id: "save_connection",
+    values: { ...connection, model: "openai-codex/gpt-6.1-sol:high" } }), host.ctx);
+  exchange.resolve(Response.json({ access_token: "fresh", expires_in: 3600 }));
+  assert.equal((await prompt).toast.type, "error");
+  assert.equal(modelCalls, 0);
+  assert.equal(await host.ctx.kv.get("active_turn"), null);
 });
 
 test("sends a prompt to the signed-in provider and refreshes an expired Anthropic token once", async () => {
@@ -373,7 +419,7 @@ test("sends a prompt to the signed-in provider and refreshes an expired Anthropi
   });
   const { ctx, route } = connectedHost(
     {
-      model: "openai-codex/gpt-6.1-sol:high",
+      model: "anthropic/claude-opus-4.6:high",
       subscriptionAuth: {
         providerId: "anthropic",
         authType: "oauth",
@@ -462,7 +508,7 @@ test("preserves Meta OAuth field meanings on device sign-in", async () => {
       },
     },
   );
-  const response = await admin(route({ type: "block_action", action_id: "poll_oauth_device" }), ctx);
+  const response = await admin(route({ type: "block_action", action_id: "poll_oauth_device", value: "6" }), ctx);
   assert.equal(response.toast?.type, "success");
   assert.equal(await ctx.kv.get("pending_oauth"), null);
   const stored = JSON.parse(await ctx.settings.get("connection"));
@@ -990,6 +1036,63 @@ test("leaves unknown stored shapes untouched and keeps unreadable entries", asyn
   assert.deepEqual((await mixed.ctx.kv.get("pending_proposals")).pending, [null, broken]);
 });
 
+function oauthButtons(page) {
+  const controls = {};
+  JSON.stringify(page.blocks, (_, item) => {
+    if (item?.type === "button" && ["poll_oauth_device", "cancel_oauth"].includes(item.action_id)) {
+      controls[item.action_id] = { type: "block_action", action_id: item.action_id, value: item.value };
+    }
+    return item;
+  });
+  return controls;
+}
+
+test("each new device sign-in renders its saved attempt on both controls", async () => {
+  for (const action_id of ["start_oauth_xai", "start_oauth_openai", "start_oauth_muse"]) {
+    const host = connectedHost({}, {
+      httpFetch: async () => Response.json({ device_code: "sample", device_auth_id: "sample", user_code: "TEST" }),
+    });
+    const page = await admin(host.route({ type: "block_action", action_id }), host.ctx);
+    const controls = oauthButtons(page);
+    const session = await host.ctx.kv.get("pending_oauth");
+    assert.equal(controls.cancel_oauth.value, String(session.generation));
+    assert.equal(controls.poll_oauth_device.value, String(session.generation));
+    const stale = await admin(host.route({ type: "block_action", action_id: "cancel_oauth" }), host.ctx);
+    assert.equal(stale.toast.type, "error");
+    assert.deepEqual(await host.ctx.kv.get("pending_oauth"), session);
+    await admin(host.route(controls.cancel_oauth), host.ctx);
+    assert.equal(await host.ctx.kv.get("pending_oauth"), null);
+  }
+});
+
+test("buttons on an old page cannot cancel or poll a replacement sign-in", async () => {
+  for (const action of ["poll_oauth_device", "cancel_oauth"]) {
+    let calls = 0;
+    const original = {
+      providerId: "xai", flow: "device_code", deviceCode: "old", userCode: "OLD",
+      verificationUri: "https://example.test", generation: 8,
+    };
+    const host = connectedHost({}, {
+      initialKv: { pending_oauth: original },
+      httpFetch: async () => { calls++; return Response.json({ error: "authorization_pending" }, { status: 400 }); },
+    });
+    const shown = await admin(host.route({ type: "page_load" }), host.ctx);
+    const button = oauthButtons(shown)[action];
+    assert.ok(button);
+    const newer = { ...original, deviceCode: "new", userCode: "NEW", generation: 9 };
+    await host.ctx.kv.set("pending_oauth", newer);
+    const stale = await admin(host.route(button), host.ctx);
+    assert.equal(calls, 0);
+    assert.deepEqual(await host.ctx.kv.get("pending_oauth"), newer);
+    assert.equal(stale.toast.type, "error");
+    const latest = oauthButtons(stale)[action];
+    assert.notEqual(latest.value, button.value);
+    await admin(host.route(latest), host.ctx);
+    assert.equal(calls, action === "poll_oauth_device" ? 1 : 0);
+    assert.equal((await host.ctx.kv.get("pending_oauth")) === null, action === "cancel_oauth");
+  }
+});
+
 test("does not cancel a newer OAuth session when an older cancel finishes late", async () => {
   const session = {
     providerId: "xai",
@@ -1022,7 +1125,7 @@ test("does not cancel a newer OAuth session when an older cancel finishes late",
     await pause(name);
     return originalCompareAndDelete(name, revision);
   };
-  const cancel = admin(route({ type: "block_action", action_id: "cancel_oauth" }), ctx);
+  const cancel = admin(route({ type: "block_action", action_id: "cancel_oauth", value: "1" }), ctx);
   await waitUntil(() => attempts === 1);
   await ctx.kv.set("pending_oauth", { ...session, deviceCode: "new-device", generation: 2 });
   releaseDelete();
@@ -1252,7 +1355,7 @@ test("legacy Meta refresh data stays in settings and is never a bearer for a mod
     access: "example-access", refresh: "example-refresh", expires: 1,
   };
   const calls = [];
-  const host = connectedHost({ subscriptionAuth: legacy }, {
+  const host = connectedHost({ model: "meta/muse-wonder-1.0:high", subscriptionAuth: legacy }, {
     httpFetch: async url => { calls.push(url); return Response.json({}); },
   });
   const reply = await ask(host, "Draft");
@@ -1272,7 +1375,7 @@ test("explicit OAuth denial and expiry override OpenAI pending status codes", as
       },
       httpFetch: async () => Response.json({ error }, { status }),
     });
-    const result = await admin(host.route({ type: "block_action", action_id: "poll_oauth_device" }), host.ctx);
+    const result = await admin(host.route({ type: "block_action", action_id: "poll_oauth_device", value: "0" }), host.ctx);
     assert.equal(result.toast?.type, error ? "error" : "info");
     assert.equal(Boolean(await host.ctx.kv.get("pending_oauth")), !error);
   }
@@ -1421,7 +1524,7 @@ test("a legacy sign-in can finish only before the first versioned credential is 
       } },
       httpFetch: async () => { started.resolve(); return exchange.promise; },
     });
-    const poll = admin(host.route({ type: "block_action", action_id: "poll_oauth_device" }), host.ctx);
+    const poll = admin(host.route({ type: "block_action", action_id: "poll_oauth_device", value: "0" }), host.ctx);
     await started.promise;
     if (replace) await saveKey(host, "newer");
     exchange.resolve(Response.json({ access_token: "older", expires_in: 3600 }));
@@ -1455,9 +1558,12 @@ test("late device codes cannot displace a newer sign-in or reappear after setup 
           values: { ...settings, workerToken: "changed" } }), host.ctx);
       }
       if (change !== "token-only") {
-        await block("start_oauth_anthropic");
+        const next = await block("start_oauth_anthropic");
         assert.equal((await host.ctx.kv.get("pending_oauth")).providerId, "anthropic");
-        if (change === "cancel-newer") await block("cancel_oauth");
+        if (change === "cancel-newer") {
+          await admin(host.route(oauthButtons(next).cancel_oauth), host.ctx);
+          assert.equal(await host.ctx.kv.get("pending_oauth"), null);
+        }
       }
       const before = await host.ctx.kv.get("pending_oauth");
       response.resolve(Response.json({ device_code: "old", device_auth_id: "old", user_code: "old" }));
@@ -1478,7 +1584,7 @@ test("a key supersedes a pending session even if the old generation counter is m
     httpFetch: async () => { calls++; return Response.json({ access_token: "old" }); },
   });
   await saveKey(host, "current");
-  await admin(host.route({ type: "block_action", action_id: "poll_oauth_device" }), host.ctx);
+  await admin(host.route({ type: "block_action", action_id: "poll_oauth_device", value: "12" }), host.ctx);
   const auth = JSON.parse(await host.ctx.settings.get("connection")).subscriptionAuth;
   assert.equal(auth.generation, 13);
   assert.equal(auth.apiKey, "current");
@@ -1535,7 +1641,7 @@ test("a legacy sign-in cannot cross setup and a fresh session works afterwards",
     type: "form_submit", action_id: "save_connection",
     values: { workerUrl: "https://new.example.test", model: "anthropic/claude-opus-4.6:high" },
   }), host.ctx);
-  const poll = await admin(host.route({ type: "block_action", action_id: "poll_oauth_device" }), host.ctx);
+  const poll = await admin(host.route({ type: "block_action", action_id: "poll_oauth_device", value: "0" }), host.ctx);
   assert.equal(poll.toast?.type, "error");
   assert.deepEqual(calls, []);
   await admin(host.route({ type: "block_action", action_id: "start_oauth_anthropic" }), host.ctx);
