@@ -664,6 +664,26 @@ function promptAction(connection: PiDurableConnection): string {
   return "ask_agent_" + base64urlEncode(new TextEncoder().encode(destination));
 }
 
+function sendForm(connection: PiDurableConnection) {
+  const destination = promptAction(connection);
+  return connection.provider ? destination + "." + Date.now() + "." + randomId() : destination;
+}
+
+// A rendered form has one send, independent of the shared task slot.
+// Keep a bounded window per editor. Remember the oldest expired timestamp
+// so evicting a receipt never makes that form usable again.
+type Sends = { expired: number; recent: Array<{ at: number; id: string }> };
+async function claimSend(ctx: PluginContext, actor: string, at: number, id: string) {
+  if (!actor || !Number.isSafeInteger(at) || !/^[A-Za-z0-9_-]{22}$/.test(id)) return false;
+  const saved = await mutateKey<Sends>(ctx, "state:pi-sends:" + actor, prior => {
+    const { recent, expired } = prior ?? { recent: [], expired: 0 };
+    if (at <= expired || recent.some(send => send.id === id)) return "keep";
+    const next = [...recent, { at, id }].sort((a, b) => b.at - a.at);
+    return { recent: next.slice(0, 64), expired: next[64]?.at ?? expired };
+  });
+  return saved === "stored";
+}
+
 export function workspacePage(
   connection: PiDurableConnection,
   collections: Array<{ slug: string; label: string }>,
@@ -742,7 +762,7 @@ export function workspacePage(
           placeholder: "Can you see my product collection? Draft a headline...",
         },
       ],
-      submit: { label: connection.provider?.scope === "store" ? "Send using store billing" : "Send to Pi", action_id: promptAction(connection) },
+      submit: { label: connection.provider?.scope === "store" ? "Send using store billing" : "Send to Pi", action_id: sendForm(connection) },
     },
   ];
 
@@ -1333,7 +1353,8 @@ export async function piDurableAdmin(
   }
 
   if (asking) {
-    if (event.action_id !== promptAction(connection)) {
+    const [destination, issued, requestId, extra] = event.action_id.split(".");
+    if (extra !== undefined || destination !== promptAction(connection)) {
       return taskError("The provider or model changed. Reload before sending. The prompt was not sent.");
     }
     const prompt = cleanText(event.values.prompt, 500);
@@ -1348,9 +1369,13 @@ export async function piDurableAdmin(
     const seen = await ctx.kv.getVersioned<ActiveTurn>("active_turn");
     const settings = await ctx.settings.getVersioned<string>("connection");
     const current = parseStoredConnection(settings?.value, route.user?.id);
-    if (!settings || !current || promptAction(current) !== event.action_id ||
+    if (!settings || !current || promptAction(current) !== destination ||
         current.workerBinding !== connection.workerBinding || current.model !== connection.model) {
       return taskError("The model or connection changed. Reload before sending the prompt.");
+    }
+    if (current.provider && (!issued || !requestId ||
+        !await claimSend(ctx, route.user?.id ?? "", Number(issued), requestId).catch(() => false))) {
+      return taskError("This Send form was already used or could not be reserved. Check the current task before sending again.");
     }
     const turn: ActiveTurn = {
       turnId: `turn_${randomId()}`,

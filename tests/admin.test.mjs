@@ -1425,3 +1425,25 @@ test("a failed personal overflow copy warns while the full task reply is still a
   assert.match(reply.toast.message,/copy.*before/i);
   assert.ok(validateBlockResponse(reply).valid);
 });
+
+test("a store-funded Send form can dispatch at most once, including after the task is replaced",async()=>{
+  let sends=0;
+  const gate=Promise.withResolvers();
+  const host=connectedHost({provider:{...testSubscription,scope:"store"}},{httpFetch:async()=>{
+    if(++sends===1) await gate.promise;
+    return Response.json({...await answer("Answer").json(),scope:"store"});
+  }});
+  const send=id=>submit(host,id,{prompt:"One draft"});
+  const id=await promptButton(host);
+  const next=await promptButton(host);
+  const first=send(id);
+  await waitUntil(()=>sends===1);
+  const duplicate=await send(id);
+  gate.resolve();
+  await first;
+  assert.equal(sends,1);
+  assert.equal(duplicate.toast?.type,"error");
+  assert.equal((await send(next)).toast?.type,"success");
+  assert.equal((await send(id)).toast?.type,"error");
+  assert.equal(sends,2);
+});

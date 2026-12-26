@@ -118,6 +118,10 @@ UI and Worker with Pi and exercise the device flows.
   supports classification, when Azure needs a Worker resource name,
   or when Pi’s Bedrock adapter cannot enforce the Worker’s request
   checks. These providers remain visible in the catalog.
+- Pi 1.11.0 can reject some otherwise valid Codex account responses
+  when their encoded payload uses URL-specific characters. Device-code
+  tests here cover starting and cancelling sign-in. They do not establish
+  that every account can complete it.
 - The separate OpenAI and OpenRouter browser flows need local callbacks.
   The terminal registers Google AI Ultra with an additional OAuth client.
   **Other Pi sign-in methods** explains unavailable built-in account options.
@@ -130,8 +134,11 @@ UI and Worker with Pi and exercise the device flows.
 
 ### Prompt and reply state
 
-A prompt reserves the local task before a single request to the selected
-model. A late reply cannot replace a newer task. An unconfirmed request
+Each rendered Send form can start one model request. Repeated submissions
+of that form stop, even after another task starts. To send again, use the
+new form. If an older tab can no longer reserve a prompt, reload and check
+the current task first. A prompt reserves the local task before a single
+request to the selected model. A late reply cannot replace a newer task. An unconfirmed request
 may already have reached the provider. Check before retrying. Reloading
 does not send another prompt. Recognized provider refusals display safe
 guidance without storing the raw error. If the model reaches its output
