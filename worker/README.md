@@ -4,6 +4,15 @@ The [Worker](src/index.ts) forwards requests to a Durable Object. The object
 stores provider settings and incoming turns in SQLite. A turn marked
 `running` means the request was recorded. No model has run at that point.
 
+## Upgrading an existing object
+
+The first open adds a `written_at` integer to the existing provider table.
+Older rows start at zero and keep their original contents. Upgrade the
+Worker before the plugin. Legacy clients can update unversioned rows.
+Once a versioned copy arrives, the Worker only accepts a later version
+for that provider. The plugin saves this value with each credential
+change, including a refresh, before sending a copy to the Worker.
+
 ## Planned execution
 
 Use [Pi Durable](https://earendil.com/posts/pi-durable-on-cloudflare/) to run

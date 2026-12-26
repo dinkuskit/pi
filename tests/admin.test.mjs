@@ -135,7 +135,7 @@ test("renders 1-Click Deploy to Cloudflare button and dynamic collection toggles
   assert.equal(connected.toast?.type, "success");
 });
 
-test("supports live mid-task steer and configurable editor side-panel collaboration", async () => {
+test("stores steering notes locally and supports enabled editor collections", async () => {
   const { ctx, route } = createHost({
     role: 50,
     initialConnection: {
@@ -365,6 +365,7 @@ test("does not store an OAuth success or clear the session when the token body h
 
 test("sends a prompt to the signed-in provider and refreshes an expired Anthropic token once", async () => {
   const urls = [];
+  let syncedVersion;
   let refreshCalls = 0;
   let releaseRefresh;
   const refreshGate = new Promise(resolve => {
@@ -388,6 +389,7 @@ test("sends a prompt to the signed-in provider and refreshes an expired Anthropi
       httpFetch: async (url, init) => {
         const href = String(url);
         urls.push(href);
+        if (href.endsWith("/auth/store")) syncedVersion = JSON.parse(init.body).writtenAt;
         if (href.includes("chatgpt.com")) {
           return Response.json({ error: { message: "wrong host" } }, { status: 401 });
         }
@@ -429,9 +431,11 @@ test("sends a prompt to the signed-in provider and refreshes an expired Anthropi
   const stored = JSON.parse(await ctx.settings.get("connection"));
   assert.equal(stored.subscriptionAuth.refresh, "refresh-2");
   assert.equal(stored.subscriptionAuth.access, "access-2");
+  assert.ok(Number.isSafeInteger(syncedVersion));
+  assert.equal(stored.subscriptionAuth.writtenAt, syncedVersion);
 });
 
-test("mints a Meta model key and does not treat the identity token as the stored access token", async () => {
+test("preserves Meta OAuth field meanings on device sign-in", async () => {
   const calls = [];
   const { ctx, route } = connectedHost(
     {},
@@ -452,11 +456,7 @@ test("mints a Meta model key and does not treat the identity token as the stored
         const href = String(url);
         calls.push(href);
         if (href.includes("/oidc/device/token/")) {
-          return Response.json({ access_token: "identity-token", expires_in: 3600 });
-        }
-        if (href === "https://api.meta.ai/muse-code/key") {
-          assert.equal(new Headers(init?.headers).get("authorization"), "Bearer identity-token");
-          return Response.json({ api_key: "minted-key" });
+          return Response.json({ access_token: "identity-token", refresh_token: "refresh-only", expires_in: 3600 });
         }
         return Response.json({ ok: false }, { status: 404 });
       },
@@ -466,9 +466,9 @@ test("mints a Meta model key and does not treat the identity token as the stored
   assert.equal(response.toast?.type, "success");
   assert.equal(await ctx.kv.get("pending_oauth"), null);
   const stored = JSON.parse(await ctx.settings.get("connection"));
-  assert.equal(stored.subscriptionAuth.access, "minted-key");
-  assert.equal(stored.subscriptionAuth.refresh, "identity-token");
-  assert.equal(calls.includes("https://api.meta.ai/muse-code/key"), true);
+  assert.equal(stored.subscriptionAuth.access, "identity-token");
+  assert.equal(stored.subscriptionAuth.refresh, "refresh-only");
+  assert.equal(calls.includes("https://api.meta.ai/muse-code/key"), false);
 });
 
 test("does not let a late prompt completion overwrite a newer active turn", async () => {
@@ -1028,4 +1028,204 @@ test("does not cancel a newer OAuth session when an older cancel finishes late",
   releaseDelete();
   await cancel;
   assert.equal((await ctx.kv.get("pending_oauth"))?.deviceCode, "new-device");
+});
+
+test("an administrator can reconnect the new plugin to the existing Worker and reload", async () => {
+  const { ctx, route, stored } = createHost();
+  const workerUrl = "https://original-worker.example.test";
+  const model = "openai-codex/gpt-6.1-sol:high";
+  const initial = await admin(route({ type: "page_load" }), ctx);
+  assert.ok(initial.blocks.some(block => block.type === "columns" &&
+    block.columns.flat().some(item => item.block_id === "pi-connect-form")));
+  assert.equal(stored.size, 0);
+
+  const saved = await admin(route({
+    type: "form_submit",
+    action_id: "save_connection",
+    values: { workerUrl, model, authorityMode: "read_only", enabledCollections: ["pages"] },
+  }), ctx);
+  assert.equal(saved.toast?.type, "success");
+  const record = JSON.parse(stored.get("connection").value);
+  assert.deepEqual(record, {
+    workerUrl, model, workerToken: "default", authorityMode: "read_only", enabledCollections: ["pages"],
+  });
+  const next = createHost({ initialConnection: record });
+  const reloaded = await admin(next.route({ type: "page_load" }), next.ctx);
+  validateBlockResponse(reloaded);
+  assert.ok(JSON.stringify(reloaded.blocks).includes(workerUrl));
+  assert.ok(!JSON.stringify(reloaded.blocks).includes("pi-connect-form"));
+});
+
+const ask = (host, prompt) =>
+  admin(host.route({ type: "form_submit", action_id: "ask_agent", values: { prompt } }), host.ctx);
+const saveKey = (host, apiKey) =>
+  admin(host.route({
+    type: "form_submit", action_id: "save_subscription_key",
+    values: { providerId: "anthropic", apiKey },
+  }), host.ctx);
+const testSubscription = {
+  providerId: "anthropic", authType: "api_key", apiKey: "sample", label: "Example", connectedAt: "2026-01-01",
+};
+
+test("a new prompt owns the task even when the preceding response arrives first", async () => {
+  const replies = [];
+  const host = connectedHost({ subscriptionAuth: testSubscription }, {
+    httpFetch: async () => {
+      const gate = Promise.withResolvers();
+      replies.push(gate);
+      return gate.promise;
+    },
+  });
+  const first = ask(host, "First");
+  await waitUntil(() => replies.length === 1);
+  const second = ask(host, "Second");
+  await waitUntil(() => replies.length === 2);
+  replies[0].resolve(Response.json({ content: [{ text: "first reply" }] }));
+  const late = await first;
+  replies[1].resolve(Response.json({ content: [{ text: "second reply" }] }));
+  const latest = await second;
+  assert.notEqual(late.toast?.type, "success");
+  assert.equal(latest.toast?.type, "success");
+  assert.equal((await host.ctx.kv.get("active_turn")).prompt, "Second");
+  const third = ask(host, "Third");
+  await waitUntil(() => replies.length === 3);
+  replies[2].resolve(Response.json({ content: [{ text: "third reply" }] }));
+  assert.equal((await third).toast?.type, "success");
+  assert.equal((await host.ctx.kv.get("active_turn")).prompt, "Third");
+});
+
+test("failed writes never confirm a prompt, steer, or clear", async () => {
+  const prior = { turnId: "kept", prompt: "Original", status: "running", lastUpdate: "Waiting" };
+  let calls = 0;
+  const host = connectedHost({ subscriptionAuth: testSubscription }, {
+    initialKv: { active_turn: prior }, httpFetch: async () => { calls++; return Response.json({}); },
+  });
+  const { ctx, route } = host;
+  ctx.kv.compareAndSet = ctx.kv.compareAndDelete = async () => ({ applied: false });
+  for (const result of [
+    await ask(host, "Do something"),
+    await admin(route({ type: "form_submit", action_id: "steer_agent", values: { steerMessage: "Change" } }), ctx),
+    await admin(route({ type: "block_action", action_id: "check_status" }), ctx),
+  ]) {
+    assert.equal(result.toast?.type, "error");
+    assert.doesNotMatch(JSON.stringify(result), /Completed task|Sent mid-task/);
+    assert.deepEqual(await ctx.kv.get("active_turn"), prior);
+  }
+  assert.equal(calls, 0);
+});
+
+test("failed generation allocation leaves the existing credential replaceable", async () => {
+  const previous = { ...testSubscription, generation: 1700000000000 };
+  const host = connectedHost({ subscriptionAuth: previous });
+  const set = host.ctx.kv.compareAndSet;
+  host.ctx.kv.compareAndSet = async () => ({ applied: false });
+  assert.equal((await saveKey(host, "withheld")).toast?.type, "error");
+  const auth = async () => JSON.parse(await host.ctx.settings.get("connection")).subscriptionAuth;
+  assert.deepEqual(await auth(), previous);
+  host.ctx.kv.compareAndSet = set;
+  assert.equal((await saveKey(host, "new")).toast?.type, "success");
+  assert.equal((await auth()).generation, previous.generation + 1);
+});
+
+test("Worker copies follow committed settings order even after a delayed response", async () => {
+  const copies = [];
+  const host = connectedHost({}, {
+    httpFetch: async (_, init) => { copies.push(JSON.parse(init.body)); return Response.json({ ok: true }); },
+  });
+  const saved = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const set = host.ctx.settings.compareAndSet;
+  host.ctx.settings.compareAndSet = async (...args) => {
+    const result = await set(...args);
+    if (JSON.parse(args[2]).subscriptionAuth.apiKey === "first") {
+      saved.resolve();
+      await release.promise;
+    }
+    return result;
+  };
+  const first = saveKey(host, "first");
+  await saved.promise;
+  await saveKey(host, "second");
+  release.resolve();
+  await first;
+  assert.deepEqual(copies.map(entry => entry.credential.key), ["second", "first"]);
+  assert.ok(copies[0].writtenAt > copies[1].writtenAt);
+  const stored = JSON.parse(await host.ctx.settings.get("connection")).subscriptionAuth;
+  assert.equal(stored.writtenAt, copies[0].writtenAt);
+});
+
+test("legacy Meta refresh data stays in settings and is never a bearer for a model key", async () => {
+  const legacy = {
+    providerId: "meta", authType: "oauth", label: "Meta", connectedAt: "2026-01-01",
+    access: "example-access", refresh: "example-refresh", expires: 1,
+  };
+  const calls = [];
+  const host = connectedHost({ subscriptionAuth: legacy }, {
+    httpFetch: async url => { calls.push(url); return Response.json({}); },
+  });
+  const reply = await ask(host, "Draft");
+  assert.notEqual(reply.toast?.type, "success");
+  assert.deepEqual(calls, []);
+  assert.deepEqual(JSON.parse(await host.ctx.settings.get("connection")).subscriptionAuth, legacy);
+});
+
+test("explicit OAuth denial and expiry override OpenAI pending status codes", async () => {
+  for (const [status, error] of [[403, "access_denied"], [404, "expired_token"], [403, undefined]]) {
+    const host = connectedHost({}, {
+      initialKv: {
+        pending_oauth: {
+          providerId: "openai-codex", flow: "device_code", verificationUri: "https://example.test",
+          deviceAuthId: "sample", userCode: "example",
+        },
+      },
+      httpFetch: async () => Response.json({ error }, { status }),
+    });
+    const result = await admin(host.route({ type: "block_action", action_id: "poll_oauth_device" }), host.ctx);
+    assert.equal(result.toast?.type, error ? "error" : "info");
+    assert.equal(Boolean(await host.ctx.kv.get("pending_oauth")), !error);
+  }
+});
+
+test("a lost reply save reports uncertainty and never calls the provider twice", async () => {
+  let calls = 0;
+  const host = connectedHost({ subscriptionAuth: testSubscription }, {
+    httpFetch: async () => {
+      calls++;
+      host.ctx.kv.compareAndSet = async () => ({ applied: false });
+      return Response.json({ content: [{ text: "One reply" }] });
+    },
+  });
+  const result = await ask(host, "Test reply");
+  assert.equal(result.toast?.type, "error");
+  assert.match(JSON.stringify(result.blocks), /One reply/);
+  assert.equal(calls, 1);
+  assert.notEqual((await host.ctx.kv.get("active_turn")).status, "completed");
+});
+
+test("an expired refresh claim cannot overwrite the new owner's result using the same refresh value", async () => {
+  const started = Promise.withResolvers();
+  const resumed = Promise.withResolvers();
+  const host = connectedHost({
+    subscriptionAuth: {
+      ...testSubscription, authType: "oauth", access: "expired", refresh: "same", expires: 1,
+    },
+  }, {
+    httpFetch: async () => {
+      started.resolve();
+      await resumed.promise;
+      return Response.json({ access_token: "late", refresh_token: "same", expires_in: 3600 });
+    },
+  });
+  const request = ask(host, "First");
+  await started.promise;
+  const { settings } = host.ctx;
+  const row = await settings.getVersioned("connection");
+  const replacement = JSON.parse(row.value);
+  delete replacement.subscriptionAuth.refreshClaim;
+  replacement.subscriptionAuth.access = "current";
+  replacement.subscriptionAuth.expires = Date.now() + 3600000;
+  await settings.compareAndSet("connection", row.revision, JSON.stringify(replacement));
+  resumed.resolve();
+  assert.notEqual((await request).toast?.type, "success");
+  assert.deepEqual(JSON.parse(await settings.get("connection")), replacement);
 });

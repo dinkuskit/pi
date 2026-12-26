@@ -45,6 +45,7 @@ export interface PiDurableConnection {
     expires?: number;
     apiKey?: string;
     generation?: number;
+    writtenAt?: number;
     refreshClaim?: { id: string; until: number };
   };
 }
@@ -317,10 +318,13 @@ async function pluginFetch(
 async function syncCredentialToWorker(
   ctx: PluginContext,
   connection: PiDurableConnection,
-  providerId: string,
-  authType: "oauth" | "api_key",
-  credential: unknown,
 ): Promise<boolean> {
+  const auth = connection.subscriptionAuth;
+  if (!auth?.writtenAt) return false;
+  const { providerId, authType, writtenAt } = auth;
+  const credential = authType === "oauth"
+    ? { type: authType, access: auth.access, refresh: auth.refresh, expires: auth.expires }
+    : { type: authType, key: auth.apiKey };
   try {
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (connection.workerToken && connection.workerToken !== "default") {
@@ -330,7 +334,7 @@ async function syncCredentialToWorker(
     const response = await pluginFetch(ctx, `${baseUrl}/auth/store`, {
       method: "POST",
       headers,
-      body: JSON.stringify({ providerId, authType, credential, writtenAt: Date.now() }),
+      body: JSON.stringify({ providerId, authType, credential, writtenAt }),
     });
     return response.ok;
   } catch {
@@ -341,7 +345,6 @@ async function syncCredentialToWorker(
 
 const REFRESH_SKEW_MS = 30_000;
 const REFRESH_CLAIM_MS = 30_000;
-const META_KEY_LIFETIME_MS = 24 * 60 * 60 * 1000;
 
 function randomId(): string {
   const bytes = new Uint8Array(16);
@@ -383,10 +386,10 @@ function devicePollKind(
   ) {
     return "pending";
   }
-  if (providerId === "openai-codex" && (status === 403 || status === 404)) return "pending";
   if (code === "access_denied" || code === "authorization_denied" || code === "expired_token") {
     return "terminal";
   }
+  if (!code && providerId === "openai-codex" && (status === 403 || status === 404)) return "pending";
   return "retry";
 }
 
@@ -436,14 +439,16 @@ async function mutateKey<T>(
   return "unavailable";
 }
 
-async function allocateGeneration(ctx: PluginContext): Promise<number> {
+async function allocateGeneration(ctx: PluginContext): Promise<number | null> {
+  // Older builds could store an epoch value while leaving the counter behind.
+  const floor = authGeneration((await loadConnection(ctx))?.subscriptionAuth);
   let issued = 0;
   const result = await mutateKey<number>(ctx, "oauth_generation", current => {
-    const base = typeof current === "number" && Number.isFinite(current) ? current : 0;
-    issued = base + 1;
-    return issued;
+    if (current !== null && !Number.isSafeInteger(current)) return "keep";
+    issued = Math.max(current ?? 0, floor) + 1;
+    return Number.isSafeInteger(issued) ? issued : "keep";
   });
-  return result === "stored" ? issued : Date.now();
+  return result === "stored" ? issued : null;
 }
 
 async function deletePendingRevision(ctx: PluginContext, revision: string | null): Promise<void> {
@@ -455,8 +460,12 @@ async function beginOAuth(
   ctx: PluginContext,
   session: Omit<PendingOAuthSession, "generation">,
 ): Promise<PendingOAuthSession | null> {
-  const next: PendingOAuthSession = { ...session, generation: await allocateGeneration(ctx) };
-  const stored = await mutateKey<PendingOAuthSession>(ctx, "pending_oauth", () => next);
+  const generation = await allocateGeneration(ctx);
+  if (generation === null) return null;
+  const next: PendingOAuthSession = { ...session, generation };
+  const stored = await mutateKey<PendingOAuthSession>(ctx, "pending_oauth", current =>
+    (current?.generation ?? 0) > generation ? "keep" : next,
+  );
   return stored === "stored" ? next : null;
 }
 
@@ -472,25 +481,26 @@ function withoutClaim(
   return next;
 }
 
+// Commit the Worker ordering value with the credential. A delayed settings
+// response or two saves in one millisecond cannot reverse that order.
+function nextWrittenAt(current: PiDurableConnection["subscriptionAuth"]): number {
+  return Math.max(Date.now(), (current?.writtenAt ?? 0) + 1);
+}
+
 async function writeSubscription(
   ctx: PluginContext,
-  fallback: PiDurableConnection,
   auth: NonNullable<PiDurableConnection["subscriptionAuth"]>,
-  generation: number,
+  generation: number | null,
 ): Promise<{ status: "stored" | "stale"; connection: PiDurableConnection } | { status: "failed" }> {
-  const nextAuth = withoutClaim({ ...auth, generation });
-  let stale = false;
+  if (generation === null || !Number.isSafeInteger(generation)) return { status: "failed" };
   const saved = await persistConnection(ctx, current => {
-    stale = false;
-    if (authGeneration(current?.subscriptionAuth) > generation) {
-      stale = true;
-      return { action: "keep" };
-    }
-    return { action: "write", value: { ...(current ?? fallback), subscriptionAuth: nextAuth } };
+    if (!current) return { action: "abort" };
+    if (authGeneration(current.subscriptionAuth) >= generation) return { action: "keep" };
+    const subscriptionAuth = { ...auth, generation, writtenAt: nextWrittenAt(current.subscriptionAuth) };
+    return { action: "write", value: { ...current, subscriptionAuth } };
   });
   if (saved.status === "aborted") return { status: "failed" };
-  if (stale) return { status: "stale", connection: saved.connection };
-  return { status: "stored", connection: saved.connection };
+  return { status: saved.status === "kept" ? "stale" : "stored", connection: saved.connection };
 }
 
 function tokenCredential(
@@ -517,13 +527,14 @@ async function finishOAuth(
   label: string,
   credential: { access: string; refresh: string; expires: number },
 ): Promise<{ status: "stored" | "stale" | "failed"; connection: PiDurableConnection }> {
-  const generation =
-    typeof pending.generation === "number" && Number.isFinite(pending.generation)
-      ? pending.generation
-      : await allocateGeneration(ctx);
+  const latest = await loadPendingVersioned(ctx);
+  if (!latest || latest.revision !== pendingRevision) return { status: "stale", connection };
+  // An older pending session cannot supersede an already versioned sign-in.
+  const generation = pending.generation ?? (authGeneration(connection.subscriptionAuth) > 0
+    ? 0
+    : await allocateGeneration(ctx));
   const saved = await writeSubscription(
     ctx,
-    connection,
     {
       providerId: pending.providerId,
       authType: "oauth",
@@ -540,18 +551,15 @@ async function finishOAuth(
       ? { status: "failed", connection }
       : { status: "stale", connection: saved.connection };
   }
-  await syncCredentialToWorker(ctx, saved.connection, pending.providerId, "oauth", {
-    type: "oauth",
-    access: credential.access,
-    refresh: credential.refresh,
-    expires: credential.expires,
-  });
+  await syncCredentialToWorker(ctx, saved.connection);
   await deletePendingRevision(ctx, pendingRevision);
   return { status: "stored", connection: saved.connection };
 }
 
 function needsRefresh(auth: PiDurableConnection["subscriptionAuth"] | undefined): boolean {
-  if (!auth || auth.authType !== "oauth" || !auth.refresh || !auth.expires) return false;
+  // Meta device sign-in stores OAuth access and refresh values. A refresh
+  // value is never a Muse identity bearer. There is no live Muse turn yet.
+  if (!auth || auth.providerId === "meta" || auth.authType !== "oauth" || !auth.refresh || !auth.expires) return false;
   return Date.now() >= auth.expires - REFRESH_SKEW_MS;
 }
 
@@ -599,21 +607,6 @@ async function refreshFromProvider(
     if (!response.ok) return null;
     return tokenCredential(await readJsonObject(response), refreshToken);
   }
-  if (providerId === "meta") {
-    const response = await pluginFetch(ctx, "https://api.meta.ai/muse-code/key", {
-      method: "POST",
-      headers: {
-        accept: "application/json",
-        authorization: `Bearer ${refreshToken}`,
-        "content-type": "application/json",
-        "x-api-version": "1.0.0",
-      },
-      body: "{}",
-    });
-    const data = await readJsonObject(response);
-    if (!response.ok || !data || typeof data.api_key !== "string" || data.api_key.length === 0) return null;
-    return { access: data.api_key, refresh: refreshToken, expires: Date.now() + META_KEY_LIFETIME_MS };
-  }
   return null;
 }
 
@@ -637,30 +630,22 @@ async function ensureFreshSubscription(
   if (!needsRefresh(connection.subscriptionAuth)) return { connection };
   const claimId = randomId();
   const until = Date.now() + REFRESH_CLAIM_MS;
-  let claimed = false;
-  let alreadyFresh = false;
   const claim = await persistConnection(ctx, current => {
-    claimed = false;
-    alreadyFresh = false;
-    const base = current ?? connection;
-    const auth = base.subscriptionAuth;
-    if (!needsRefresh(auth) || !auth?.refresh) {
-      alreadyFresh = true;
-      return current ? { action: "keep" } : { action: "abort" };
-    }
+    if (!current) return { action: "abort" };
+    const auth = current.subscriptionAuth;
+    if (!needsRefresh(auth) || !auth?.refresh) return { action: "keep" };
     if (auth.refreshClaim && auth.refreshClaim.until > Date.now() && auth.refreshClaim.id !== claimId) {
       return { action: "keep" };
     }
-    claimed = true;
     return {
       action: "write",
-      value: { ...base, subscriptionAuth: { ...auth, refreshClaim: { id: claimId, until } } },
+      value: { ...current, subscriptionAuth: { ...auth, refreshClaim: { id: claimId, until } } },
     };
   });
   if (claim.status === "aborted") {
     return { connection, error: "Could not refresh the subscription token. Try again." };
   }
-  if (!claimed || alreadyFresh) {
+  if (claim.status === "kept") {
     if (!needsRefresh(claim.connection.subscriptionAuth)) return { connection: claim.connection };
     return { connection: claim.connection, error: "Subscription token is refreshing. Try again in a moment." };
   }
@@ -676,27 +661,22 @@ async function ensureFreshSubscription(
       }
       return { connection: cleared };
     }
-    let rejected = false;
     const saved = await persistConnection(ctx, current => {
-      rejected = false;
-      const base = current ?? claim.connection;
-      const currentAuth = base.subscriptionAuth;
-      if (!currentAuth) return { action: "abort" };
-      const ownsClaim = currentAuth.refreshClaim?.id === claimId;
-      const sameRefresh = currentAuth.refresh === previousRefresh;
-      if (!ownsClaim && !sameRefresh) {
-        rejected = true;
+      if (!current?.subscriptionAuth) return { action: "abort" };
+      const currentAuth = current.subscriptionAuth;
+      if (currentAuth.refreshClaim?.id !== claimId || currentAuth.refresh !== previousRefresh) {
         return { action: "keep" };
       }
       return {
         action: "write",
         value: {
-          ...base,
+          ...current,
           subscriptionAuth: withoutClaim({
             ...currentAuth,
             access: refreshed.access,
             refresh: refreshed.refresh,
             expires: refreshed.expires,
+            writtenAt: nextWrittenAt(currentAuth),
           }),
         },
       };
@@ -707,14 +687,10 @@ async function ensureFreshSubscription(
         error: "Refreshed the subscription but could not store the new token. Sign in again if the next prompt fails.",
       };
     }
-    if (!rejected) {
-      await syncCredentialToWorker(ctx, saved.connection, auth.providerId, "oauth", {
-        type: "oauth",
-        access: refreshed.access,
-        refresh: refreshed.refresh,
-        expires: refreshed.expires,
-      });
+    if (saved.status === "kept") {
+      return { connection: saved.connection, error: "The subscription changed during refresh. Try again." };
     }
+    await syncCredentialToWorker(ctx, saved.connection);
     return { connection: saved.connection };
   } catch (err) {
     const cleared = await clearRefreshClaim(ctx, claim.connection, claimId);
@@ -787,17 +763,10 @@ async function executeModelTurn(
   prompt: string,
   collections: Array<{ slug: string; label: string }> = [],
 ): Promise<{ ok: boolean; reply: string }> {
-  if (!connection.subscriptionAuth) {
-    return {
-      ok: true,
-      reply: `Dispatched to Pi Durable DO (${connection.model}, ${connection.authorityMode}): "${prompt}"`,
-    };
-  }
-  const fresh = await ensureFreshSubscription(ctx, connection);
-  connection.subscriptionAuth = fresh.connection.subscriptionAuth;
-  if (fresh.error) return { ok: false, reply: fresh.error };
   const subAuth = connection.subscriptionAuth;
-  if (!subAuth) return { ok: false, reply: "Subscription credentials are missing." };
+  if (!subAuth) {
+    return { ok: true, reply: "Saved locally. Connect a provider to send a prompt." };
+  }
   const token = subAuth.access || subAuth.apiKey;
   if (!token) {
     return {
@@ -1248,7 +1217,7 @@ export function workspacePage(
           label: "Subscription Auth",
           value: subAuth ? `Connected (${subAuth.label})` : "Not Signed In",
           description: subAuth
-            ? `Verified via ${subAuth.authType === "oauth" ? "Pi OAuth" : "API Key"}`
+            ? `Saved via ${subAuth.authType === "oauth" ? "Pi OAuth" : "API Key"}`
             : "Open 'Subscription & OAuth' tab to sign in",
           trend: subAuth ? "up" : "down",
         },
@@ -1307,6 +1276,9 @@ export function workspacePage(
   ];
 
   const assistantRight: Block[] = [];
+  if (activeTurn?.status === "completed") {
+    assistantRight.push(context(`Prompt: ${activeTurn.prompt}`));
+  }
   if (replyText) {
     assistantRight.push(banner("default", `Model Response (${modelLabel})`, replyText));
   } else if (activeTurn && activeTurn.status === "completed") {
@@ -1318,7 +1290,7 @@ export function workspacePage(
     assistantRight.push(
       banner(
         "alert",
-        `Pi is working (${activeTurn.status})`,
+        "Current task",
         `Task: "${activeTurn.prompt}" — ${activeTurn.lastUpdate}`,
       ),
       {
@@ -1328,18 +1300,18 @@ export function workspacePage(
           {
             type: "text_input",
             action_id: "steerMessage",
-            label: "Live Steer (whenBusy: steer)",
+            label: "Local steering note",
             placeholder: "Adjust tone, narrow scope, or change target fields...",
           },
         ],
-        submit: { label: "Steer agent", action_id: "steer_agent" },
+        submit: { label: "Save note", action_id: "steer_agent" },
       },
       {
         type: "actions",
         elements: [
           {
             type: "button",
-            label: "Check status",
+            label: "Clear task",
             action_id: "check_status",
             style: "primary",
           },
@@ -1457,8 +1429,8 @@ export function workspacePage(
     oauthLeftBlocks.push(
       banner(
         "default",
-        `Subscription Verified — ${subAuth.label}`,
-        `Connected via ${subAuth.authType === "oauth" ? "Pi OAuth" : "API Key"} (${subAuth.connectedAt}). Your Pi Durable Worker can now execute turns using ${modelLabel}.`,
+        `Subscription saved — ${subAuth.label}`,
+        `Connected via ${subAuth.authType === "oauth" ? "Pi OAuth" : "API Key"} (${subAuth.connectedAt}). Model availability depends on your provider.`,
       ),
     );
   }
@@ -1813,7 +1785,7 @@ export async function piDurableAdmin(
   }
 
   const proposals = await loadProposals(ctx);
-  let activeTurn = await loadActiveTurn(ctx);
+  const activeTurn = await loadActiveTurn(ctx);
   const pendingState = await loadPendingVersioned(ctx);
   const pendingOAuth = pendingState?.session ?? null;
 
@@ -2246,25 +2218,6 @@ export async function piDurableAdmin(
         }
         credential = tokenCredential(tokenBody);
         if (!credential) return oauthError("The token response did not include an access token.", false);
-        if (pending.providerId === "meta") {
-          const identity = credential.access;
-          const mintResp = await pluginFetch(ctx, "https://api.meta.ai/muse-code/key", {
-            method: "POST",
-            headers: {
-              accept: "application/json",
-              authorization: `Bearer ${identity}`,
-              "content-type": "application/json",
-              "x-api-version": "1.0.0",
-            },
-            body: "{}",
-          });
-          const mintBody = await readJsonObject(mintResp);
-          const apiKey = mintBody?.api_key;
-          if (!mintResp.ok || typeof apiKey !== "string" || apiKey.length === 0) {
-            return oauthError("Meta did not issue a model API key. The device session is still active.", false);
-          }
-          credential = { access: apiKey, refresh: identity, expires: Date.now() + META_KEY_LIFETIME_MS };
-        }
         label = pending.providerId === "xai" ? "xAI (SuperGrok / X Premium)" : "Meta (Muse Account)";
       } else {
         return oauthError("This sign-in session is not a device-code flow.", false);
@@ -2470,7 +2423,6 @@ export async function piDurableAdmin(
     const generation = await allocateGeneration(ctx);
     const saved = await writeSubscription(
       ctx,
-      connection,
       {
         providerId,
         authType: "api_key",
@@ -2499,10 +2451,7 @@ export async function piDurableAdmin(
         1,
       );
     }
-    const synced = await syncCredentialToWorker(ctx, saved.connection, providerId, "api_key", {
-      type: "api_key",
-      key: apiKey,
-    });
+    const synced = await syncCredentialToWorker(ctx, saved.connection);
     return workspacePage(
       saved.connection,
       collections,
@@ -2541,114 +2490,82 @@ export async function piDurableAdmin(
     });
   }
 
-  if (event.type === "form_submit" && event.action_id === "steer_agent" && activeTurn) {
-    const steerMessage = cleanText(event.values.steerMessage, 500);
-    const seenId = activeTurn.turnId;
-    if (steerMessage) {
-      const steered: ActiveTurn = {
-        ...activeTurn,
-        status: "steered",
-        lastUpdate: `Steered mid-task (whenBusy: steer): "${steerMessage}"`,
-      };
-      let applied = false;
-      await mutateKey<ActiveTurn>(ctx, "active_turn", current => {
-        applied = false;
-        if (!current || current.turnId !== seenId) return "keep";
-        applied = true;
-        return steered;
-      });
-      activeTurn = applied ? steered : ((await loadActiveTurn(ctx)) ?? activeTurn);
-    }
-    return workspacePage(
-      connection,
-      collections,
-      proposals,
-      activeTurn,
-      isAdmin,
-      undefined,
-      {
-        type: "info",
-        message: "Sent mid-task steer to Pi Durable Worker.",
-      },
-    );
+  const taskError = async (message: string) =>
+    workspacePage(connection, collections, proposals, await loadActiveTurn(ctx).catch(() => null),
+      isAdmin, undefined, { type: "error", message });
+
+  if (event.type === "form_submit" && event.action_id === "steer_agent") {
+    const note = cleanText(event.values.steerMessage, 500);
+    if (!note || !activeTurn) return taskError("Select a task and enter a steering note.");
+    const steered: ActiveTurn = {
+      ...activeTurn,
+      status: "steered",
+      lastUpdate: `Steering note: "${note}"`,
+    };
+    const result = await mutateKey<ActiveTurn>(ctx, "active_turn", current =>
+      current?.turnId === activeTurn.turnId ? steered : "keep",
+    ).catch(() => "unavailable");
+    if (result !== "stored") return taskError("Could not confirm the steering note. Check the current task.");
+    return workspacePage(connection, collections, proposals, steered, isAdmin, undefined, {
+      type: "info", message: "Steering note saved locally.",
+    });
   }
 
   if (event.type === "block_action" && event.action_id === "check_status") {
-    const seenId = activeTurn?.turnId;
-    let cleared = false;
-    await mutateKey<ActiveTurn>(ctx, "active_turn", current => {
-      cleared = false;
-      if (!current || current.turnId !== seenId) return "keep";
-      cleared = true;
-      return "delete";
+    if (!activeTurn) return workspacePage(connection, collections, proposals, null, isAdmin);
+    const result = await mutateKey<ActiveTurn>(ctx, "active_turn", current =>
+      current?.turnId === activeTurn.turnId ? "delete" : "keep",
+    ).catch(() => "unavailable");
+    if (result !== "deleted") return taskError("Could not confirm the task was cleared. Reload to check.");
+    return workspacePage(connection, collections, proposals, null, isAdmin, undefined, {
+      type: "info", message: "Cleared the local task.",
     });
-    const remaining = cleared ? null : await loadActiveTurn(ctx);
-    return workspacePage(
-      connection,
-      collections,
-      proposals,
-      remaining,
-      isAdmin,
-      cleared && activeTurn
-        ? `Completed task "${activeTurn.prompt}" (${activeTurn.lastUpdate}).`
-        : remaining
-          ? remaining.lastUpdate
-          : "No active task is currently running.",
-    );
   }
 
   if (event.type === "form_submit" && event.action_id === "ask_agent") {
     const prompt = cleanText(event.values.prompt, 500);
-    if (!prompt) {
-      return workspacePage(
-        connection,
-        collections,
-        proposals,
-        activeTurn,
-        isAdmin,
-        "Enter a prompt for your Pi assistant.",
-      );
+    if (!prompt) return taskError("Enter a prompt for your Pi assistant.");
+    if (!ctx.kv) return taskError("Task storage is unavailable. The prompt was not sent.");
+
+    // Reserve this task before dispatch. A slower response may only complete
+    // its own reservation, even if the next prompt has already been cleared.
+    const seen = await ctx.kv.getVersioned<ActiveTurn>("active_turn");
+    const fresh = await ensureFreshSubscription(ctx, connection);
+    if (fresh.error) {
+      return workspacePage(fresh.connection, collections, proposals, activeTurn, isAdmin,
+        undefined, { type: "info", message: fresh.error });
     }
-    const turnId = `turn_${randomId()}`;
-    const result = await executeModelTurn(ctx, connection, prompt, collections);
     const turn: ActiveTurn = {
-      turnId,
+      turnId: `turn_${randomId()}`,
       prompt,
       status: "running",
+      lastUpdate: "Waiting for a response.",
+    };
+    const reserved = await ctx.kv.compareAndSet("active_turn", seen?.revision ?? null, turn)
+      .catch(() => null);
+    if (!reserved?.applied) return taskError("Could not reserve the task. The prompt was not sent.");
+    const result = await executeModelTurn(ctx, fresh.connection, prompt, collections);
+    const updated: ActiveTurn = {
+      ...turn,
+      status: fresh.connection.subscriptionAuth ? "completed" : "running",
       lastUpdate: result.reply,
     };
-    if (!result.ok) {
-      return workspacePage(
-        connection,
-        collections,
-        proposals,
-        activeTurn,
-        isAdmin,
-        result.reply,
-        { type: "info", message: result.reply },
-      );
+    const saved = await mutateKey<ActiveTurn>(ctx, "active_turn", current =>
+      current?.turnId === turn.turnId && current.status === "running" ? updated : "keep",
+    ).catch(() => "unavailable");
+    if (saved !== "stored") {
+      return workspacePage(fresh.connection, collections, proposals,
+        await loadActiveTurn(ctx).catch(() => null), isAdmin, saved === "kept" ? undefined : result.reply, {
+          type: "error",
+          message: saved === "kept"
+            ? "The active task changed. Its current state was preserved."
+            : "Could not confirm that the reply was saved. Check the task before retrying.",
+        });
     }
-    let superseded = false;
-    await mutateKey<ActiveTurn>(ctx, "active_turn", current => {
-      superseded = false;
-      if (current && current.turnId !== turnId) {
-        superseded = true;
-        return "keep";
-      }
-      return turn;
-    });
-    const visibleTurn = superseded ? ((await loadActiveTurn(ctx)) ?? activeTurn) : turn;
-    return workspacePage(
-      connection,
-      collections,
-      proposals,
-      visibleTurn,
-      isAdmin,
-      result.reply,
-      superseded
-        ? { type: "info", message: "A newer prompt replaced this one." }
-        : { type: "success", message: "Pi Assistant responded." },
-    );
+    return workspacePage(fresh.connection, collections, proposals, updated, isAdmin, result.reply,
+      result.ok && fresh.connection.subscriptionAuth
+        ? { type: "success", message: "Pi Assistant responded." }
+        : { type: "info", message: result.reply });
   }
 
   return workspacePage(

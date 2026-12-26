@@ -1,56 +1,19 @@
 import test from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
 import { EmDashPiDurableAgent } from "../worker/src/index.ts";
 
-function createSql() {
-  const auth = new Map();
-  const columns = new Set(["provider_id", "auth_type", "credential_json", "updated_at", "written_at"]);
-  return {
-    auth,
-    exec(sql, ...params) {
-      const text = sql.replace(/\s+/g, " ").trim();
-      if (text.startsWith("CREATE TABLE") || text.startsWith("ALTER TABLE")) {
-        return { toArray: () => [] };
-      }
-      if (text.startsWith("PRAGMA table_info")) {
-        return { toArray: () => [...columns].map(name => ({ name })) };
-      }
-      if (text.startsWith("SELECT provider_id")) {
-        return {
-          toArray: () =>
-            [...auth.values()].map(row => ({
-              provider_id: row.providerId,
-              auth_type: row.authType,
-              updated_at: row.updatedAt,
-            })),
-        };
-      }
-      if (text.startsWith("SELECT written_at")) {
-        const row = auth.get(params[0]);
-        return { toArray: () => (row ? [{ written_at: row.writtenAt }] : []) };
-      }
-      if (text.startsWith("INSERT OR REPLACE INTO subscription_auth")) {
-        auth.set(params[0], {
-          providerId: params[0],
-          authType: params[1],
-          credential: params[2],
-          updatedAt: params[3],
-          writtenAt: params[4],
-        });
-        return { toArray: () => [] };
-      }
-      if (text.startsWith("INSERT OR REPLACE INTO turns")) {
-        return { toArray: () => [] };
-      }
-      throw new Error(`unexpected sql: ${text}`);
+function createAgent(t) {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const sql = {
+    exec(query, ...args) {
+      if (query.trimStart().startsWith("CREATE")) return db.exec(query);
+      const rows = db.prepare(query).all(...args);
+      return { toArray: () => rows };
     },
   };
-}
-
-function createAgent() {
-  const sql = createSql();
-  const agent = new EmDashPiDurableAgent({ storage: { sql } }, {});
-  return { agent, sql };
+  return { agent: new EmDashPiDurableAgent({ storage: { sql } }, {}), db };
 }
 
 async function store(agent, body) {
@@ -63,8 +26,8 @@ async function store(agent, body) {
   );
 }
 
-test("rejects a stale credential write and keeps the newer stored credential", async () => {
-  const { agent, sql } = createAgent();
+test("rejects a stale credential write and keeps the newer stored credential", async t => {
+  const { agent, db } = createAgent(t);
   const first = await store(agent, {
     providerId: "openai-codex",
     authType: "oauth",
@@ -81,11 +44,12 @@ test("rejects a stale credential write and keeps the newer stored credential", a
   assert.equal(stale.status, 409);
   const body = await stale.json();
   assert.equal(body.error, "STALE_CREDENTIAL");
-  assert.equal(sql.auth.get("openai-codex").credential, JSON.stringify({ access: "newer" }));
+  const row = db.prepare("SELECT credential_json FROM subscription_auth WHERE provider_id = ?").get("openai-codex");
+  assert.deepEqual(JSON.parse(row.credential_json), { access: "newer" });
 });
 
-test("returns a client error for an unreadable auth body instead of throwing", async () => {
-  const { agent } = createAgent();
+test("returns a client error for an unreadable auth body instead of throwing", async t => {
+  const { agent } = createAgent(t);
   const response = await agent.fetch(
     new Request("https://worker.test/auth/store", {
       method: "POST",
@@ -99,8 +63,8 @@ test("returns a client error for an unreadable auth body instead of throwing", a
   assert.equal(body.error, "INVALID_BODY");
 });
 
-test("returns a client error for an unreadable turn body instead of throwing", async () => {
-  const { agent } = createAgent();
+test("returns a client error for an unreadable turn body instead of throwing", async t => {
+  const { agent } = createAgent(t);
   const response = await agent.fetch(
     new Request("https://worker.test/turn", {
       method: "POST",
@@ -112,4 +76,16 @@ test("returns a client error for an unreadable turn body instead of throwing", a
   const body = await response.json();
   assert.equal(body.ok, false);
   assert.equal(body.error, "INVALID_BODY");
+});
+
+test("legacy clients can still replace unversioned data and invalid versions are refused", async t => {
+  const { agent, db } = createAgent(t);
+  for (const access of ["before", "after"]) {
+    assert.equal((await store(agent, { credential: { access } })).status, 200);
+  }
+  for (const writtenAt of [null, -1, 1.5, "invalid", Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal((await store(agent, { writtenAt })).status, 400);
+  }
+  const row = db.prepare("SELECT credential_json FROM subscription_auth").get();
+  assert.deepEqual(JSON.parse(row.credential_json), { access: "after" });
 });

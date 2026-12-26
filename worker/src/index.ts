@@ -75,10 +75,11 @@ export class EmDashPiDurableAgent {
           : "openai-codex";
       const authType =
         typeof body.authType === "string" && body.authType.length > 0 ? body.authType : "oauth";
-      const writtenAt =
-        typeof body.writtenAt === "number" && Number.isFinite(body.writtenAt)
-          ? body.writtenAt
-          : Date.now();
+      // Legacy clients omit the version. They may update legacy rows only.
+      const writtenAt = body.writtenAt === undefined ? 0 : body.writtenAt;
+      if (typeof writtenAt !== "number" || !Number.isSafeInteger(writtenAt) || writtenAt < 0) {
+        return Response.json({ ok: false, error: "INVALID_VERSION" }, { status: 400 });
+      }
       const existing = this.ctx.storage.sql
         .exec(`SELECT written_at FROM subscription_auth WHERE provider_id = ?`, providerId)
         .toArray();
@@ -87,7 +88,7 @@ export class EmDashPiDurableAgent {
         storedRow && typeof storedRow === "object"
           ? (storedRow as { written_at?: unknown }).written_at
           : undefined;
-      if (typeof storedWrittenAt === "number" && writtenAt < storedWrittenAt) {
+      if (typeof storedWrittenAt === "number" && storedWrittenAt > 0 && writtenAt <= storedWrittenAt) {
         return Response.json({ ok: false, error: "STALE_CREDENTIAL" }, { status: 409 });
       }
       this.ctx.storage.sql.exec(

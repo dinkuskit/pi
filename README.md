@@ -12,8 +12,7 @@ The [DinkusKit vision](https://github.com/dinkuskit/.github/blob/main/VISION.md)
 calls for an operator to be able to pick up work across devices. The first
 step here is keeping proposal reviews in the store independently of a chat
 or browser session. The store admin is the primary interface on desktop and
-phone browsers. Roam will have its own build and dependencies so merchants
-can use the EmDash plugin without it.
+phone browsers.
 
 | Directory | Responsibility |
 | --- | --- |
@@ -30,6 +29,46 @@ It never saves a page, publishes a change or calls an external service.
 A future draft writer must check current permission and the approved content
 revision, then confirm the saved result. If the outcome is uncertain, check
 the original operation before offering a retry.
+
+The store keeps up to 100 pending requests and shows 20 at a time. It
+retains the 20 most recent decisions. A stale review cannot overwrite a
+decision. If confirmation is lost, reload the queue before taking action.
+
+### Provider and task state
+
+The admin saves the active prompt before contacting the model. A late
+response cannot replace a newer task. Steering notes stay in the store.
+The settings record remains authoritative when the companion is offline.
+
+Meta device sign-in keeps the original OAuth access and refresh fields.
+Neither value is a Muse model key. These fields still load after an upgrade.
+Muse inference and key exchange are outside this release.
+
+## Reconnecting an experimental installation
+
+The plugin ID changed from `dinkus-pi-durable` to `dinkus-pi`. The new
+plugin starts in setup. Settings, pending approvals and active turns in
+the old plugin do not transfer automatically. Finish any outstanding
+work in the old plugin first.
+
+To keep the existing Worker data, keep the original Worker and its Durable
+Object namespace. Open the new Pi setup page as an administrator, enter the
+original Worker URL, configure access again and choose the model and
+collections. Start in read-only mode. Reload the page and verify the
+endpoint before retiring the old plugin. Sign in again if prompted.
+
+The new deployment name `dinkus-pi-worker` creates a separate installation.
+It starts empty even though the SQLite migration and object class are
+unchanged. If the new setup fails, keep the original Worker and reopen the
+old plugin with its original settings. No data migration runs during setup.
+
+## Optional clients
+
+The store admin is the primary interface on desktop and mobile browsers.
+A future [Pi Roam plugin](https://docs.earendil.com/pi/latest/roam) can live
+in `roam/` in this repository. It would open the same store-owned work through
+the store's permissions. Keep its dependencies and build separate so installing
+the EmDash plugin never requires Roam.
 
 ## Verification
 
