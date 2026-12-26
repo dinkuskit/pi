@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `ce72b5343cc499e75485885c4f68aabdc64e739f`
+Head: `b096aea39bdb8e68cd0db24a5970ea1ce509783c`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -11,10 +11,10 @@ request implementations.
 
 ## Checks on this revision
 
-- `bin/verify-pi quick` ran type checking, the registry build and 65 passing
-  tests on Node 24.22.1. The EmDash backend was 39,315 bytes.
+- `bin/verify-pi quick` ran type checking, the registry build and 66 passing
+  tests on Node 24.22.1. The EmDash backend was 40,085 bytes.
 - After installing the Worker dependencies, `bin/verify-pi full` also ran
-  23 [bundled Worker tests](../../worker/tests/native.test.mjs) in Miniflare.
+  24 [bundled Worker tests](../../worker/tests/native.test.mjs) in Miniflare.
   The Worker was built locally using Wrangler's dry run. All provider
   traffic went to synthetic fixtures.
 - The compiled EmDash page opened the native xAI device flow, recovered
@@ -58,6 +58,7 @@ captures use a browser viewport. No physical device was involved.
 | Screen | CSS width | Bytes | SHA-256 |
 | --- | ---: | ---: | --- |
 | consent | 390 px | 24,944 | `866f8e2a91ca55042a2cd33aa4ecba44fa6ace9ce78e5efeff3011ba2659d86f` |
+| models | 390 px | 34,304 | `1adc583f4f7d89aa71e36cd7d7743a5ea039400fa5faed77646011dcd48b4acb` |
 | providers | 390 px | 84,211 | `3efe924015eb4a4f5e91b62dd23d41b9b0f1a746022997fe51da4e6e800c9b2e` |
 | providers | 790 px | 89,319 | `ad11ef520823b52864e0fc8217a98bb9111ca9200a2580964139046eac86d3c5` |
 | share | 390 px | 30,166 | `93b962576c5de78382628abf392f3578252c45dcc5ae70175077f500ac607b7c` |
@@ -114,7 +115,7 @@ the installed Worker dependencies. A separate dry run copied just
 `worker/src`, the two package files and `wrangler.jsonc` to a fresh
 directory. After `npm ci --offline --ignore-scripts --no-audit --no-fund`,
 `node_modules/.bin/wrangler deploy --dry-run --outdir dist` succeeded
-(625.73 KiB compressed). No Worker was deployed.
+(625.91 KiB compressed). No Worker was deployed.
 
 Reopening the saved copy of a 200,000-character answer after a task
 change kept the interruption or output-limit warning on both pages.
@@ -128,13 +129,29 @@ After opting into shared billing the editor could choose from all 432
 OpenRouter chat entries. Removing the key cleared the store selection
 while leaving the owner's personal selection intact.
 
-Pi 1.11.0 supplied 43 providers. The fixtures exercised all 42 API key
-methods in the Worker and matched their static chat lists with Pi.
-The UI stops before key entry for a classifier with no chat models.
+Pi 1.11.0 supplied 43 providers including 42 with key methods.
+The fixtures compared the Worker inventory with Pi and matched the
+available static chat catalogs. The UI stops before key entry for
+a classifier with no chat models, an unconfigured Azure resource
+and the incompatible Bedrock transport.
 The Radius fixture returned one allowed model, then refused the next
 catalog request. No prompt was dispatched. The device tests covered
 Copilot, Kimi Code, OpenAI Codex, Radius and xAI. These tests verify
 Pi's interfaces with simulated responses, not subscription entitlement.
+
+## Large catalogs and Worker routing
+
+At 20 pending cards, 20 recent decisions and 432 model options, the old
+response exceeded EmDash’s 2,000-node limit. The compiled test now checks
+each response against EmDash’s validator, traverses five pages, compares
+the full list with Pi, then selects and reopens the last model. The mobile
+browser emitted the expected next-page action.
+
+With a synthetic Azure resource, one model per selectable static key
+provider reached the simulated transport. All 39 requests received a
+controlled denial. The routing-error, incompatible-response and invalid
+bearer fixtures left Worker setup unsaved. No live routing changes were
+made. Local simulation cannot establish Cloudflare edge routing.
 
 ## Repeat the upgrade
 
