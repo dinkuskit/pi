@@ -1340,6 +1340,54 @@ test("Codex fallback must still own the task and cannot retry a billing refusal"
   }
 });
 
+test("Codex fallback recognizes unsupported-model detail without retrying other request errors", async () => {
+  for (const supportedFallback of [true, false]) {
+    const models = [];
+    const host = connectedHost({
+      model: "openai-codex/gpt-6.1-sol:high",
+      subscriptionAuth: { ...testSubscription, providerId: "openai-codex" },
+    }, { httpFetch: async (_, init) => {
+      models.push(JSON.parse(init.body).model);
+      if (models.length === 1) {
+        const detail = supportedFallback
+          ? "The fixture model is not supported with a ChatGPT account."
+          : "The request parameter was invalid.";
+        return Response.json({ detail }, { status: 400 });
+      }
+      return new Response('data: {"type":"response.output_text.delta","delta":"Done"}\n\ndata: [DONE]');
+    } });
+    const result = await ask(host, "Diagnostic");
+    assert.equal(models.length, supportedFallback ? 2 : 1);
+    assert.equal(result.toast.type === "success", supportedFallback);
+    assert.doesNotMatch(JSON.stringify(result), /fixture model/);
+  }
+});
+
+test("Codex token-limited text survives reload without replay or duplicate text", async () => {
+  for (const hasDeltas of [true, false]) {
+    let calls = 0;
+    const host = connectedHost({
+      model: "openai-codex/gpt-6.1-sol:high",
+      subscriptionAuth: { ...testSubscription, providerId: "openai-codex" },
+    }, { httpFetch: async () => {
+      calls++;
+      const lines = hasDeltas ? ['data: {"type":"response.output_text.delta","delta":"Partial draft"}'] : [];
+      lines.push('data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"output":[{"content":[{"type":"output_text","text":"Partial draft"}]}]}}');
+      return new Response(lines.join("\n\n"));
+    } });
+    const result = await ask(host, "Draft");
+    const saved = await host.ctx.kv.get("active_turn");
+    assert.equal(saved.status, "truncated");
+    assert.equal(saved.lastUpdate, "Partial draft");
+    const reload = await admin(host.route({ type: "page_load" }), host.ctx);
+    for (const page of [result, reload]) {
+      assert.match(JSON.stringify(page.blocks), /truncated/i);
+      assert.match(JSON.stringify(page.blocks), /Partial draft/);
+    }
+    assert.equal(calls, 1);
+  }
+});
+
 test("a terminal Codex stream refusal preserves billing guidance without replay or raw error text", async () => {
   let calls = 0;
   const host = connectedHost({

@@ -793,24 +793,33 @@ function parseCodexStream(rawSse: string): TurnResult {
       const evt = JSON.parse(payload) as Record<string, unknown>;
       if (evt.type === "response.output_text.delta" && typeof evt.delta === "string") {
         deltas += evt.delta;
-      } else if (evt.type === "response.completed" || evt.type === "response.done") {
-        const respObj = evt.response as { status?: string; output?: Array<Record<string, unknown>> } | undefined;
-        if (respObj?.status && respObj.status !== "completed") return UNCONFIRMED;
-        finished = true;
+      } else if (evt.type === "response.completed" || evt.type === "response.done" ||
+          evt.type === "response.incomplete") {
+        const respObj = evt.response as {
+          status?: string;
+          incomplete_details?: { reason?: string };
+          output?: Array<Record<string, unknown>>;
+        } | undefined;
+        const limited = respObj?.incomplete_details?.reason === "max_output_tokens";
+        if (!limited && (evt.type === "response.incomplete" ||
+            (respObj?.status && respObj.status !== "completed"))) return UNCONFIRMED;
         if (Array.isArray(respObj?.output)) {
           for (const item of respObj.output) {
             const content = item.content as Array<Record<string, unknown>> | undefined;
             if (Array.isArray(content)) {
               for (const part of content) {
-                if (typeof part.text === "string") {
+                if ((!part.type || part.type === "output_text") && typeof part.text === "string") {
                   completedText += part.text;
                 }
               }
             }
           }
         }
-      } else if (evt.type === "response.incomplete") {
-        return UNCONFIRMED;
+        if (limited) {
+          const reply = (completedText || deltas).trim();
+          return reply ? { status: "truncated", reply } : UNCONFIRMED;
+        }
+        finished = true;
       } else if (evt.type === "error" || evt.error || evt.type === "response.failed") {
         const response = evt.response;
         return rejectionGuidance(null, response && typeof response === "object"
@@ -848,7 +857,7 @@ function rejectionGuidance(
   // Only our own recovery instructions and the HTTP status leave this helper.
   const error = body?.error;
   const detail = error && typeof error === "object" ? error as Record<string, unknown> : body;
-  const reason = [detail?.code, detail?.type, detail?.message, error]
+  const reason = [detail?.code, detail?.type, detail?.message, body?.detail, error]
     .filter(field => typeof field === "string").join(" ").toLowerCase().replace(/[_-]/g, " ");
   const failed = (message: string): TurnResult => ({
     status: "failed", reply: status === null ? message : `${message} (HTTP ${status})`,
