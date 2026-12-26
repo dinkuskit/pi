@@ -21,6 +21,7 @@ async function readJsonBody(request: Request): Promise<Record<string, unknown> |
 }
 
 export class EmDashPiDurableAgent {
+  private native?: import("./native").NativePi;
   private readonly ctx: DurableObjectState;
 
   constructor(ctx: DurableObjectState, _env: Env) {
@@ -56,6 +57,20 @@ export class EmDashPiDurableAgent {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === "/pi") {
+      if (request.method !== "POST") return new Response(null, { status: 405 });
+      const body = await readJsonBody(request);
+      if (!body) return new Response(null, { status: 400 });
+      try {
+        const { NativePi } = await import("./native");
+        this.native ??= new NativePi(this.ctx);
+        const result = await this.native.handle(body);
+        return Response.json(result, { headers: { "cache-control": "no-store" } });
+      } catch {
+        // SDK errors can contain private provider payloads.
+        return Response.json({ ok: false }, { status: 503 });
+      }
+    }
     if (request.method === "GET" && url.pathname === "/auth/status") {
       const rows = this.ctx.storage.sql
         .exec(`SELECT provider_id, auth_type, updated_at FROM subscription_auth ORDER BY updated_at DESC`)
@@ -137,7 +152,9 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const auth = request.headers.get("authorization");
     const storing = request.method === "POST" && new URL(request.url).pathname === "/auth/store";
-    if ((storing && !env.PI_WORKER_TOKEN) ||
+    const native = new URL(request.url).pathname === "/pi";
+    if ((native && (!env.PI_WORKER_TOKEN?.trim() || env.PI_WORKER_TOKEN === "default")) ||
+        (storing && !env.PI_WORKER_TOKEN) ||
         (env.PI_WORKER_TOKEN && auth !== `Bearer ${env.PI_WORKER_TOKEN}`)) {
       return Response.json({ ok: false, error: "UNAUTHORIZED" }, { status: 401 });
     }

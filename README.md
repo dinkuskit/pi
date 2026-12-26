@@ -27,7 +27,7 @@ phone browsers.
 | --- | --- |
 | [`src/`](src/) | EmDash admin, editor panel and store-side persistence |
 | [`worker/`](worker/README.md) | Companion Worker and Durable Object for provider and turn state |
-| [`shared/`](shared/) | Proposal data and review rules, independent of the UI and model |
+| [`shared/`](shared/) | Proposal review rules and the provider screen data format |
 | [`roam/`](roam/README.md) | Design and acceptance criteria for an optional Roam client |
 | [`tests/`](tests/) | Admin and Worker behavior, including concurrent requests |
 
@@ -53,46 +53,52 @@ Pi picks up new legacy submissions by ID and remembers imported IDs even
 after their decisions leave the recent history. Older builds cannot undo
 a recorded review by resubmitting the old list.
 
-### Provider and task state
+### Connect a provider
 
-The admin saves the active prompt before contacting the model. A late
-response cannot replace a newer task. Steering notes stay in the store.
-If a provider times out or returns an incomplete response, Pi saves
-**Outcome unconfirmed**. Reloading also shows that warning when a request
-is still waiting after 30 seconds. Check the task before sending it again.
-The provider may already have accepted it. Pi never retries on reload.
-When a provider rejects the request, the task keeps the HTTP status and
-guidance for resolving issues such as insufficient credit or missing
-model access. It omits the raw error because providers may echo private
-prompt text or parts of a credential.
+1. Configure `PI_WORKER_TOKEN` on a dedicated [companion Worker](worker/README.md)
+   and save the same value with its HTTPS URL in EmDash. Without this step
+   you can still use the local proposal queue.
+2. As an administrator, open **Providers → Connect a provider**. Choose a
+   subscription, or select a provider in the separate API key form. The
+   selected account is shared with editors of this store. Usage limits and
+   charges depend on your provider.
+3. For a subscription, use the code on the provider’s page and return to
+   **Check sign-in**. To resume after a reload, reopen **Providers**.
+   The initiating administrator can cancel. Another administrator sees
+   only that sign-in is in progress. An interrupted attempt may need a
+   fresh code.
+4. Choose one of Pi’s available chat models and select **Use this model**.
+   Saving a key does not verify access to a model. You can change models
+   or sign out under **Manage provider**. Sign out before changing Workers.
+   Disconnecting locally leaves the old Worker’s stored data in place.
 
-For an unavailable Codex model, Pi may try another model if the task
-and connection are still current and enough calls remain to save the
-result. A saved reply shows the model reported by the provider, or the
-model used in that request if the provider omitted it. Older replies
-without a model keep a generic label.
-Use **Read more** to page through long saved replies without contacting
-the provider again. When Codex exhausts its output limit before returning
-any text, the task suggests asking for a shorter response.
+The Worker calls the same `pi-ai` library behind Pi’s `/login` command.
+Pi handles the provider exchange, refresh and sign-out. The store’s
+Worker keeps the resulting credential. EmDash stores the Worker connection
+and selected provider and model. It does not use your computer’s Pi
+account, a Radius account or Pi Roam.
 
-If a reply arrives after a different task takes over, copy it before
-reloading. If the whole reply cannot fit on that screen, Pi keeps one
-separate copy per signed-in user in store storage. Use **Read more** to
-continue, then **Discard copy** to remove it. The next such copy replaces
-the previous one. If storage is unavailable, Pi warns when it can only
-display part of the answer.
+This Worker supports the native device flows for OpenAI Codex, GitHub
+Copilot on github.com, Kimi Code, Meta Muse and xAI. The Worker builds
+labels and model choices from the installed Pi providers. It offers a
+subset of the CLI methods. The separate OpenAI browser login expects a
+local callback listener. Google AI Ultra needs its own OAuth client.
+Use an API key for Anthropic or Google here. A Pi upgrade that changes
+the subscription catalog needs a compatibility check in the Worker tests.
 
-The settings record remains authoritative when the companion is offline.
-To keep provider credentials in the store, leave the Worker token blank.
-To sync copies, configure `PI_WORKER_TOKEN` on the Worker and enter the
-matching token in setup. Changing the destination or its token requires a
-fresh provider sign-in. Pi only confirms a copy after the Worker acknowledges
-the provider and sign-in type. Reconfiguring the store does not erase old Worker
-data.
+### Prompt and reply state
 
-Meta device sign-in keeps the original OAuth access and refresh fields.
-Neither value is a Muse model key. These fields still load after an upgrade.
-Muse inference and key exchange are outside this release.
+A prompt reserves the local task before a single request to the selected
+model. A late reply cannot replace a newer task. An unconfirmed request
+may already have reached the provider. Check before retrying. Reloading
+does not send another prompt. Recognized provider refusals display safe
+guidance without storing the raw error. If the model reaches its output
+limit, the reply keeps any text returned and a warning.
+
+Use **Read more** to page through long replies. If another task takes over,
+the original user can reopen the latest saved overflow reply after a reload.
+**Discard copy** removes that separate copy. A later overflow replaces it.
+If storage fails, copy the visible answer before leaving the page.
 
 ## Reconnecting an experimental installation
 
@@ -103,9 +109,8 @@ work in the old plugin first.
 
 To keep the existing Worker data, keep the original Worker and its Durable
 Object namespace. Open the new Pi setup page as an administrator, enter the
-original Worker URL, configure access again and choose the model and
-collections. Start in read-only mode. Reload the page and verify the
-endpoint before retiring the old plugin. Sign in again if prompted.
+original Worker URL, configure access again and choose the collections. Start in read-only mode. Reload the page and verify the
+endpoint before retiring the old plugin. Connect your provider again. Old credential fields are never reinterpreted as Pi login records.
 
 The new deployment name `dinkus-pi-worker` creates a separate installation.
 It starts empty even though the SQLite migration and object class are
@@ -125,10 +130,10 @@ the EmDash plugin never requires Roam.
 ```sh
 npm ci --ignore-scripts
 npm run verify:quick
+(cd worker && npm ci --ignore-scripts)
+npm run verify:full
 ```
 
 ## Status
 
-Unpublished scaffold (`0.0.0`, `private: true`). The Worker records incoming
-turns. Running the agent, applying approved edits to drafts and connecting
-Roam are still planned. MIT.
+Unpublished scaffold (`0.0.0`, `private: true`). The Worker supports native Pi provider sign-in and one text response per prompt. A persistent agent session, approved draft edits and Roam integration are still planned. MIT.

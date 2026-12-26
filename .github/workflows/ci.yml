@@ -50,12 +50,13 @@ jobs:
           package-manager-cache: false
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run verify:quick
-      - name: Build companion Worker locally
+      - name: Test native Pi sign-in and build the companion Worker locally
         working-directory: worker
         env:
           WRANGLER_SEND_METRICS: "false"
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
+          npm test
           node_modules/.bin/wrangler deploy --dry-run --outdir "$RUNNER_TEMP/pi-worker"
 
   proposal:

@@ -17,6 +17,7 @@ async function run(config, version, namespace, expected, turn) {
       script: readFileSync(join(root, "built-" + version, "index.js"), "utf8"),
       modules: true,
       compatibilityDate: config.compatibility_date,
+      compatibilityFlags: config.compatibility_flags ?? [],
       durableObjects: { [b.name]: { className: b.class_name, useSQLite: true } },
     }),
     resourcePersistencePath: data,

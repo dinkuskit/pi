@@ -17,4 +17,8 @@ case "$mode" in
     ;;
 esac
 
+if [ "$mode" = full ]; then
+  (cd worker && npm test)
+fi
+
 printf 'verify-pi: %s passed\n' "$mode"

@@ -1,25 +1,37 @@
 # Companion Cloudflare Worker
 
-The [Worker](src/index.ts) forwards requests to a Durable Object. The object
-stores provider settings and incoming turns in SQLite. A turn marked
-`running` means the request was recorded. No model has run at that point.
+Deploy one Worker per store with a private `PI_WORKER_TOKEN` secret.
+The EmDash plugin uses the matching bearer for `POST /pi`. Keep the
+SQLite object binding and enable the checked-in Node compatibility flag
+for Pi’s bundled authentication code. No local CLI or terminal is needed.
+
+[NativePi](src/native.ts) uses Pi’s `models.login`, `getAvailable`,
+`completeSimple` and `logout`. Each connection has one active provider.
+Device approvals wait up to five minutes in memory. Expiry, cancellation
+or a restart may require starting again. Only the initiating admin sees
+the device prompt. The Worker stores the resulting Pi credential in the
+object’s SQLite-backed key-value store under the connection’s random
+binding. The Worker token authorizes requests for this store, so keep
+it private. An editor can consume the selected account’s quota.
+
+The plugin receives a list of compatible methods and models, status,
+temporary sign-in instructions and text replies. The Worker never returns
+stored credentials. Pi refreshes credentials on demand. A completed
+refresh cannot overwrite a newer grant or undo sign-out. Signing out
+removes the local grant. Manage provider-side revocation at the provider.
 
 ## Upgrading an existing object
 
-The first open adds a `written_at` integer to the existing provider table.
-Older rows start at zero and keep their original contents. Upgrade the
-Worker before the plugin.
+The old `/auth/store`, `/auth/status` and `/turn` handlers remain for
+compatibility. They use separate SQLite tables and cannot create a Pi
+grant. The original provider table gains a `written_at` column. Existing
+rows start at zero and keep their data. Authenticated legacy writes need
+a newer version once a row is versioned. A legacy turn marked `running`
+only confirms storage. Update the Worker before the plugin and connect
+your provider again using the new admin page.
 
-The `/auth/store` endpoint requires a configured `PI_WORKER_TOKEN` and
-a matching bearer. Without a token, the updated plugin keeps credentials
-in the store. Authenticated legacy clients can update unversioned rows.
-Once a versioned copy arrives, the Worker accepts only a later version
-for that provider. Versions more than one minute ahead are refused.
-The plugin saves this value with each credential change, including a
-refresh. It checks the current destination and credential version again
-before sending a copy. The plugin waits up to one second for confirmation.
-A timeout leaves the local save intact. A request already in flight can
-still reach the Worker, which checks the version before storing it.
+Run the [full local checks](../README.md#verification) to exercise the
+bundled Worker using simulated providers. No account is required.
 
 ## Planned execution
 
