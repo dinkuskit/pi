@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `c7e8ae8333c9e4b388afc4ee0840bc12c2968885`
+Head: `273b692a102f0d4e88ad5aa225c37d61e22d231c`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -11,8 +11,8 @@ copies and a change to the meaning of Meta sign-in fields.
 
 ## What passed
 
-- `bin/verify-pi quick` ran type checking, the registry build and 53 passing
-  tests with Node 24.22.1. The backend bundle was 47,667 bytes.
+- `bin/verify-pi quick` ran type checking, the registry build and 57 passing
+  tests with Node 24.22.1. The backend bundle was 48,146 bytes.
 - [Admin tests](../../tests/admin.test.mjs) exercised the compiled plugin
   against versioned store fixtures. Two competing reviews saved one
   decision. Rejecting every write did not show success. Losing a response
@@ -23,8 +23,8 @@ copies and a change to the meaning of Meta sign-in fields.
   A failed reply save did not repeat the model call.
 - Two copies already in flight kept their original versions when the
   replies arrived in reverse order. A refresh advanced the version on
-  the saved credential. A
-  superseded refresh could not commit. Explicit denial and expiry took
+  the saved credential. A superseded refresh could not commit.
+  Explicit denial and expiry took
   precedence over pending HTTP statuses. A failed counter update left
   the old connection replaceable.
 - Existing Meta OAuth values loaded unchanged. A new device sign-in kept
@@ -67,6 +67,14 @@ the Worker never acknowledged a refresh. The prompt still reached the
 simulated provider and the reply was saved. The one-second wait limits
 how long the plugin waits for a response. It cannot recall a request
 that has already left the store.
+
+Legacy sign-in completion could replace a newer key when a provider
+responded late. Another test held back a device code until a newer
+sign-in had started. Both failed before the repair. The compiled plugin
+now preserves the newer key and session. Tests for all three device
+flows cover changes to Worker settings and cancellation of a newer
+sign-in. A failed attempt reservation makes no provider call. A missing
+counter recovers from the version on an existing session.
 
 ## Repeat the upgrade
 
