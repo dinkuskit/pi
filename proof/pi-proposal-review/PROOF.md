@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `ee0407c9e2dfa46a72d1551c23d63e4346507080`
+Head: `d24b8e905e89f544c4caddea16e72e247c124237`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -11,8 +11,8 @@ copies and a change to the meaning of Meta sign-in fields.
 
 ## What passed
 
-- `bin/verify-pi quick` ran type checking, the registry build and 78 passing
-  tests with Node 24.22.1. The backend bundle was 51,639 bytes.
+- `bin/verify-pi quick` ran type checking, the registry build and 82 passing
+  tests with Node 24.22.1. The backend bundle was 52,450 bytes.
 - [Admin tests](../../tests/admin.test.mjs) exercised the compiled plugin
   against versioned store fixtures. Two competing reviews saved one
   decision. Rejecting every write did not show success. Losing a response
@@ -145,6 +145,23 @@ and displayed a truncation warning, both with and without earlier deltas.
 
 Run `npm ci --ignore-scripts --no-audit --no-fund` and `bin/verify-pi quick`
 from the repository root to repeat the host checks and prompt budget test.
+
+### Refresh and fallback in the same request
+
+The first combined test reached call 31 trying to save a successful
+fourth Codex response after a settings conflict. Retries now share the
+budget left after reserving a conditional save and reload. The fixture
+covers a four-model request, an early stop on a model rejection, and a
+contended refresh that finishes saving the new sign-in and stops before
+inference. A local sweep of zero through four write conflicts at each
+of the two refresh writes covered 25 combinations. None exceeded 30 calls.
+
+Tests also checked a completed refusal with deltas, terminal content or
+both, an interrupted stream, the model shown after a fallback and a
+settings change, and a legacy reply without a model. A malformed provider
+ID no longer replaces the default Worker row. Omitting the ID still selects
+the legacy provider. The dry builds and local restart reproduced the same
+persisted rows as before.
 
 ## Repeat the upgrade
 
