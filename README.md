@@ -45,13 +45,16 @@ decision. If confirmation is lost, reload the queue before taking action.
 If old timestamp IDs collide, the store preserves the original queue and
 blocks reviews until the records can be distinguished.
 
-If you switch between experimental builds with the same plugin ID,
-finish active writes before switching. Pi keeps reviews in `proposal_ledger`.
-The old editor can only see and replace its own `pending_proposals` list.
-It may show stale items. Review proposals in the new build. On return,
-Pi picks up new legacy submissions by ID and remembers imported IDs even
-after their decisions leave the recent history. Older builds cannot undo
-a recorded review by resubmitting the old list.
+Pi keeps reviews in `proposal_ledger`. It imports older
+`pending_proposals` entries by ID and remembers those IDs even after
+decisions leave the recent history. Replaying an old list cannot reverse
+a recorded review.
+
+**Same-ID downgrades are unsupported.** Older experimental builds expect
+a site-wide model. They may show setup even with a saved connection.
+Saving settings there can discard the binding and disconnect every user
+from their stored grants. Keep the new build for the existing site. Test
+an older build with separate settings and storage.
 
 ### Connect a provider
 
@@ -77,7 +80,11 @@ a recorded review by resubmitting the old list.
    not verify model access. Each provider controls availability and billing.
 
 **Optional store billing.** An administrator can open **Store API access**
-and share one API key with all editors and administrators. Each person
+and share one store-owned API key with all editors and administrators.
+Use a key the provider allows the whole store to use. Pi also supports
+[plans with API keys](https://docs.earendil.com/pi/latest/subscriptions).
+Known plan and seat methods stay personal. A key's owner and billing
+terms cannot be inferred from the key field alone. Each person
 must select a store model and confirm **Use store billing**. A failed
 personal request stops. Pi never switches billing sources or retries on
 another model automatically. Removing the shared key revokes it for

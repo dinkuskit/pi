@@ -18,7 +18,11 @@ Use stable EmDash IDs and sign out before retiring an account.
 
 The Durable Object keeps one personal grant per store binding and editor
 in SQLite-backed storage. Administrators can also configure one store API
-key. A store grant cannot hold a subscription. Each editor chooses which
+key. Store access excludes OAuth and known plan or seat key methods.
+Check Pi’s subscription documentation when upgrading, since Pi 1.11
+marks subscription OAuth but lacks this field for API keys. The
+administrator must verify ownership and sharing rights for the supplied
+key. Each editor chooses which
 connection and model to use. The shared workspace still displays prompts
 and replies. Older site-wide grants remain separate and require a new
 sign-in. The plugin stores selections, not provider credentials.

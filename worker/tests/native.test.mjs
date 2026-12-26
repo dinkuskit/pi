@@ -533,3 +533,19 @@ test("each selectable static key provider reaches the guarded synthetic transpor
     assert.equal(turn.reason,"access",p.id);
   }
 });
+
+test("plan keys remain available personally and cannot be shared even by an administrator",async t=>{
+  const {call}=worker(t,()=>assert.fail("No model request expected"));
+  const personal=await call({action:"list"});
+  const shared=await call({action:"list",scope:"store"});
+  for (const id of ["qwen-token-plan-individual","qwen-token-plan-individual-cn","qwen-token-plan","qwen-token-plan-cn",
+    "github-copilot","kimi-coding","opencode-go","zai","zai-coding-cn",
+    "xiaomi-token-plan-ams","xiaomi-token-plan-sgp","xiaomi-token-plan-cn"]) {
+    assert.ok(personal.providers.find(p=>p.id===id)?.key,id);
+    const key={action:"start",providerId:id,actor:id,revision:"initial",secret:"sample-api-key"};
+    assert.equal((await call({...key,scope:"store",manageStore:true})).ok,false,id);
+    assert.equal(shared.providers.find(p=>p.id===id)?.key,false,id);
+    assert.equal((await call(key)).active?.providerId,id);
+  }
+  assert.equal((await call({action:"list",scope:"store"})).active,undefined);
+});

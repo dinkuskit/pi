@@ -98,7 +98,7 @@ export function providerBlocks(connection: PiDurableConnection, isAdmin: boolean
   }
   if (store && !isAdmin) return [...blocks, hint("An administrator has not enabled store billing."), switchScope];
   blocks.push(hint(store
-    ? "Saving a store API key lets all editors and administrators choose it. Their requests will be billed to the store."
+    ? "Use a store-owned API key approved for shared use. All editors and administrators can choose it and bill requests to the store."
     : "Only you can use this connection in EmDash. The store’s Worker saves the credential. Connect only to a store you trust. Prompts and answers are visible in the shared workspace."));
   const keys = providers.filter(p => p.key);
   if (view.keyForm) {

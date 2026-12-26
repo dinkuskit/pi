@@ -1406,7 +1406,13 @@ export async function piDurableAdmin(
       });
     }
     if (answer && copyKey && replyPart(result.reply).length < result.reply.length) {
-      await ctx.kv.set(copyKey, answer).catch(() => undefined);
+      try {
+        await ctx.kv.set(copyKey, answer);
+      } catch {
+        return workspacePage(current, collections, proposals, visible, isAdmin, undefined, {
+          type: "error", message: "Could not save a recovery copy. Copy the reply before another task replaces it.",
+        });
+      }
     }
     return workspacePage(current, collections, proposals, visible, isAdmin, undefined,
       result.status === "completed"

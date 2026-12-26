@@ -1411,3 +1411,17 @@ test("a rejected Worker check leaves setup open and never saves the supplied bea
     assert.ok(!(await host.ctx.settings.get("connection")));
   }
 });
+
+test("a failed personal overflow copy warns while the full task reply is still available",async()=>{
+  const text="T".repeat(200_000);
+  const host=connectedHost({provider:testSubscription},{httpFetch:async()=>answer(text)});
+  const write=host.ctx.kv.set;
+  host.ctx.kv.set=async(key,value)=>{
+    if(key==="reply_copy:u1") throw new Error("Fixture failure");
+    return write(key,value);
+  };
+  const reply=await ask(host,"Draft");
+  assert.equal((await host.ctx.kv.get("active_turn")).lastUpdate,text);
+  assert.match(reply.toast.message,/copy.*before/i);
+  assert.ok(validateBlockResponse(reply).valid);
+});

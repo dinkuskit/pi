@@ -36,6 +36,15 @@ function accountLimit(id: string) {
     case "openai": case "openrouter": return "Requires a browser callback that this Worker cannot receive.";
   }
 }
+// Pi 1.11 marks subscription OAuth methods, but its ApiKeyAuth type does
+// not distinguish a seat/plan key from a metered API key. This restriction
+// applies only to sharing, never to the personal Pi catalog.
+function personalKey(id: string) {
+  return id.startsWith("qwen-token-plan") || id.startsWith("xiaomi-token-plan") ||
+    id === "kimi-coding" || id === "opencode-go" || id === "zai" || id === "zai-coding-cn" ||
+    id === "github-copilot";
+}
+
 const invalid = { ok: false } as const;
 type Grant = { id: string; providerId: string; credential: Credential };
 type RecordState = { revision: string; grant?: Grant };
@@ -176,7 +185,7 @@ export class NativePi {
     const { revision, grant } = this.state(key);
     const models = runtime(this.store(key, grant?.id));
     const providers = models.getProviders().map(p => ({
-      id: p.id, name: p.name, key: !!p.auth.apiKey?.login,
+      id: p.id, name: p.name, key: !!p.auth.apiKey?.login && (scope === "personal" || !personalKey(p.id)),
       keyLabel: p.auth.apiKey?.name, keyLimit: this.keyLimit(p.id) ??
         (!p.refreshModels && !p.getModels().length ? "Pi lists this provider without chat models." : undefined),
       ...(scope === "personal" && p.auth.oauth?.login ? {
@@ -184,7 +193,8 @@ export class NativePi {
         unavailable: accountLimit(p.id),
       } : {}),
     }));
-    const catalog = grant && await available(models, grant.providerId);
+    const restricted = scope === "store" && grant && personalKey(grant.providerId);
+    const catalog = grant && !restricted ? await available(models, grant.providerId) : undefined;
     const active = grant && {
       id: grant.id, label: models.getProvider(grant.providerId)?.name ?? grant.providerId, providerId: grant.providerId,
       authType: grant.credential.type,
@@ -208,6 +218,8 @@ export class NativePi {
     // Never open the old site-wide subscription record as a personal login.
     const scope = input.scope;
     if (scope !== "store" && scope !== "personal") return invalid;
+    if (scope === "store" && (action === "start" || action === "turn") &&
+        (typeof providerId !== "string" || personalKey(providerId))) return invalid;
     if (scope === "store" && action !== "list" && action !== "turn") {
       if (input.manageStore !== true || (action === "start" && typeof input.secret !== "string")) return invalid;
     }
