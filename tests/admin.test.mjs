@@ -1421,6 +1421,38 @@ test("Claude output at the token limit keeps its text and truncation warning acr
   }
 });
 
+test("an oversized reply keeps the workspace and clear control usable after reload", async () => {
+  for (const text of ["A".repeat(70_000), "🌿".repeat(20_000)]) {
+    const host = connectedHost({ subscriptionAuth: testSubscription }, {
+      httpFetch: async () => Response.json({ content: [{ text }] }),
+    });
+    const result = await ask(host, "Large draft");
+    const reload = await admin(host.route({ type: "page_load" }), host.ctx);
+    assert.equal((await host.ctx.kv.get("active_turn")).lastUpdate, text);
+    for (const page of [result, reload]) {
+      const checked = validateBlockResponse(page);
+      assert.equal(checked.valid, true, JSON.stringify(checked.errors));
+      assert.match(JSON.stringify(page.blocks), /preview shortened/i);
+      assert.match(JSON.stringify(page.blocks), /Clear task/);
+      assert.match(JSON.stringify(page.blocks), /Approval Queue/);
+    }
+  }
+});
+
+test("xAI length stops retain the partial reply and its warning on reload", async () => {
+  const host = connectedHost({
+    model: "xai/grok-4.7:high", subscriptionAuth: { ...testSubscription, providerId: "xai" },
+  }, {
+    httpFetch: async () => Response.json({ choices: [{ finish_reason: "length", message: { content: "Clipped" } }] }),
+  });
+  const result = await ask(host, "Draft");
+  assert.notEqual(result.toast.type, "success");
+  assert.equal((await host.ctx.kv.get("active_turn")).status, "truncated");
+  const reload = await admin(host.route({ type: "page_load" }), host.ctx);
+  assert.match(JSON.stringify(reload.blocks), /truncated/i);
+  assert.match(JSON.stringify(reload.blocks), /Clipped/);
+});
+
 test("a prompt past its deadline warns on reload without retrying or losing a late reply", async () => {
   const started = Promise.withResolvers();
   const reply = Promise.withResolvers();

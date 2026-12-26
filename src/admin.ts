@@ -131,6 +131,13 @@ function cleanText(value: unknown, max = 500): string | undefined {
 
 const header = (text: string): Block => ({ type: "header", text });
 const context = (text: string): Block => ({ type: "context", text });
+function bannerPreview(text: string): string {
+  // Block Kit allows 64 KiB per string. Shorten the display only, at a
+  // whole Unicode character, leaving room for the visible notice.
+  if (text.length <= 20_000) return text;
+  const { read } = new TextEncoder().encodeInto(text, new Uint8Array(60 * 1024));
+  return read === text.length ? text : text.slice(0, read) + "\n… Preview shortened.";
+}
 const banner = (
   variant: "default" | "alert" | "error",
   title: string,
@@ -139,7 +146,7 @@ const banner = (
   type: "banner",
   variant,
   title,
-  description,
+  description: bannerPreview(description),
 });
 const fields = (...pairs: [string, string][]): Block => ({
   type: "fields",
@@ -993,8 +1000,12 @@ async function executeModelTurn(
         }),
       });
       if (!resp.ok) return providerFailure(resp);
-      const data = (await resp.json()) as { choices?: Array<{ message?: { content?: string } }> };
-      const text = data.choices?.[0]?.message?.content?.trim();
+      const data = (await resp.json()) as {
+        choices?: Array<{ message?: { content?: string }; finish_reason?: string }>;
+      };
+      const choice = data.choices?.[0];
+      const text = choice?.message?.content?.trim();
+      if (text && choice?.finish_reason === "length") return { status: "truncated", reply: text };
       return text ? { status: "completed", reply: text } : UNCONFIRMED;
     }
   } catch {
