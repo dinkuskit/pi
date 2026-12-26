@@ -53,8 +53,19 @@ export function providerBlocks(connection: PiDurableConnection, view?: ProviderV
     } : hint("Waiting for Pi to start sign-in.");
     return [step, refresh, button("Cancel sign-in", "pi_cancel", version)];
   }
+  if (view.confirmCopilot) return [
+    { type: "header", text: "GitHub Copilot" },
+    hint("Pi may enable additional models on your GitHub Copilot account when you approve the device code. This can change account settings before you choose a model for the store. Signing out here does not undo those changes."),
+    button("Allow model changes and sign in", "pi_allow_copilot", version),
+    button("Back to providers", "pi_list"),
+  ];
   const blocks: Block[] = [];
-  if (view.failed) blocks.push(hint("Pi could not finish sign-in. Start again to request a new code."));
+  if (view.failed === "meta_setup") blocks.push({
+    type: "empty", size: "sm", title: "Finish Meta Model API setup",
+    description: "Open Meta’s developer site with the same account, complete the requested account setup, then sign in with Meta again here.",
+    actions: [{ type: "link", label: "Open Meta developer site", target: { kind: "external", url: "https://dev.meta.ai/" } }],
+  });
+  else if (view.failed) blocks.push(hint("Pi could not finish sign-in. Start again to request a new code."));
   if (active) {
     blocks.push({ type: "header", text: active.label });
     if (active.models.length) {
@@ -79,6 +90,9 @@ export function providerBlocks(connection: PiDurableConnection, view?: ProviderV
     if (provider.subscription) blocks.push(button(provider.subscription, "pi_start_" + provider.id, version));
   }
   const keys = providers.filter(p => p.key);
+  if (keys.some(p => p.id === "anthropic" && !p.subscription)) {
+    blocks.push(hint("For Claude, select Anthropic below. API usage is billed separately from Claude Pro or Max."));
+  }
   if (keys.length) blocks.push({
     type: "form", block_id: "pi-api-key",
     fields: [
@@ -104,7 +118,12 @@ export async function providerAction(
   const [binding, revision] = typeof version === "string" ? version.split(".") : [];
   if (action !== "pi_list" && (!revision || binding !== connection.workerBinding)) throw new Error("Changed");
   let body: Record<string, unknown>;
-  if (!form && action.startsWith("pi_start_")) {
+  const copilot = !form && action === "pi_start_github-copilot";
+  if (copilot) {
+    body = { action: "list" };
+  } else if (!form && action === "pi_allow_copilot") {
+    body = { action: "start", providerId: "github-copilot", revision, allowModelChanges: true };
+  } else if (!form && action.startsWith("pi_start_")) {
     body = { action: "start", providerId: action.slice("pi_start_".length), revision };
   } else if (form && action.startsWith("pi_key.") && typeof event.values.secret === "string") {
     if (!event.values.secret.trim() || typeof event.values.providerId !== "string" ||
@@ -117,6 +136,8 @@ export async function providerAction(
   } else throw new Error("Invalid action");
   const view = await callPi(ctx, connection, actor, body) as ProviderView;
   if (!Array.isArray(view.providers) || !view.revision) throw new Error("Incomplete response");
+  if (copilot && !view.active && !view.pending && view.revision === revision &&
+      view.providers.some(p => p.id === "github-copilot" && p.subscription)) view.confirmCopilot = true;
   if (action === "pi_logout" && view.active) throw new Error("Sign-out not confirmed");
   if (action === "pi_logout" || (action === "pi_list" && connection.provider && connection.provider.id !== view.active?.id)) {
     return { view, selection: null };

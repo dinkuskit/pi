@@ -304,7 +304,8 @@ async function executeModelTurn(
     if (result.id !== provider.id || result.model !== model) return UNCONFIRMED;
     if (result.status === "failed") {
       const reason = result.reason;
-      const reply = reason === "auth" ? "Check your sign-in under Providers." :
+      const reply = reason === "renew" ? "Pi could not renew your sign-in. The prompt was not sent. Ask an administrator to sign out and reconnect under Providers." :
+        reason === "auth" ? "Check your sign-in under Providers." :
         reason === "billing" ? "Check your provider’s billing and usage limits." :
         reason === "access" ? "Check your access to the selected model." :
         reason === "limit" ? "Provider rate limit reached. Wait before retrying." : undefined;

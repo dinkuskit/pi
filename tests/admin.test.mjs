@@ -1193,7 +1193,7 @@ test("mismatched turn receipts cannot confirm or display an answer", async () =>
 
 test("safe guidance and truncated text survive reload without raw errors or replay", async () => {
   for (const [status, reason, reply, expected] of [
-    ["failed","auth","",/sign-in/],["failed","billing","",/billing/],["failed","access","",/access/],
+    ["failed","renew","",/prompt was not sent/],["failed","auth","",/sign-in/],["failed","billing","",/billing/],["failed","access","",/access/],
     ["failed","limit","",/rate limit/],["truncated",undefined,"",/shorter response/],
     ["truncated",undefined,"A partial reply",/A partial reply/],
   ]) {
@@ -1312,4 +1312,37 @@ test("a prompt rendered before login cannot use a newly selected provider", asyn
   assert.equal(requests,0);
   assert.equal(result.toast?.type,"error");
   assert.equal(await host.ctx.kv.get("active_turn"),null);
+});
+
+test("a Copilot button requires explicit policy consent before requesting a device code", async () => {
+  const calls = [];
+  const host = connectedHost({}, {httpFetch:async (_,init)=>{
+    calls.push(JSON.parse(init.body));
+    return Response.json({...mockView,providers:[{id:"github-copilot",name:"GitHub Copilot",subscription:"GitHub Copilot",key:true}]});
+  }});
+  const page = await piAction(host,"pi_start_github-copilot",binding+".one");
+  assert.ok(validateBlockResponse(page).valid);
+  assert.match(JSON.stringify(page),/enable additional models/i);
+  assert.deepEqual(calls.map(c=>c.action),["list"]);
+  const confirm = page.blocks.find(b=>b.type==="tab").panels[1].blocks.flatMap(b=>b.elements??[])
+    .find(b=>b.action_id==="pi_allow_copilot");
+  await piAction(host,confirm.action_id,confirm.value);
+  assert.equal(calls[1].action,"start");
+  assert.equal(calls[1].allowModelChanges,true);
+});
+
+test("Meta account setup has a recovery step and never opens a returned third-party URL", async () => {
+  const host = connectedHost({}, {httpFetch:async () => Response.json({...mockView,failed:"meta_setup"})});
+  const result = await piAction(host,"pi_list");
+  assert.equal(validateBlockResponse(result).valid,true);
+  assert.match(JSON.stringify(result),/finish Meta Model API setup/i);
+});
+
+test("the Anthropic API option discloses separate billing without a Claude subscription button", async () => {
+  const providers = [{id:"anthropic", name:"Anthropic", key:true}];
+  const host = connectedHost({}, {httpFetch:async () => Response.json({...mockView, providers})});
+  const page = await piAction(host, "pi_list");
+  assert.equal(validateBlockResponse(page).valid,true);
+  assert.match(JSON.stringify(page),/billed separately from Claude Pro or Max/);
+  assert.doesNotMatch(JSON.stringify(page),/pi_start_anthropic/);
 });

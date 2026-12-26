@@ -81,13 +81,29 @@ Worker keeps the resulting credential. EmDash stores the Worker connection
 and selected provider and model. It does not use your computer’s Pi
 account, a Radius account or Pi Roam.
 
+Pi can enable additional models on your GitHub Copilot account when
+you approve its device code. Review the confirmation first. Signing out
+does not undo those changes. If Meta requires Model API setup, complete
+it on the Meta developer site with the same account and sign in again.
+
 This Worker supports the native device flows for OpenAI Codex, GitHub
 Copilot on github.com, Kimi Code, Meta Muse and xAI. The Worker builds
-labels and model choices from the installed Pi providers. It offers a
+labels and model choices from the installed Pi providers. The model
+picker shows the full chat list returned by Pi for the connected account.
+Copilot checks its account catalog during login and tries to enable eligible
+models. Provider policy, plan limits and models missing from this Pi version
+can make this list differ from the provider’s own app. The Worker offers a
 subset of the CLI methods. The separate OpenAI browser login expects a
-local callback listener. Google AI Ultra needs its own OAuth client.
-Use an API key for Anthropic or Google here. A Pi upgrade that changes
+local callback listener. Google AI Ultra uses a local callback and its own
+OAuth client. Google API keys use separate billing. A Pi upgrade that changes
 the subscription catalog needs a compatibility check in the Worker tests.
+
+**Claude Pro and Max** appear in the Pi terminal, including a
+[copy-code option](https://github.com/earendil-works/pi/pull/10194).
+[Anthropic’s developer rules](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use)
+exclude offering those subscription credentials to run a third-party app
+for other users. Choose **Anthropic** in the API key form to use Claude
+here. Anthropic bills API usage separately from the subscription.
 
 ### Prompt and reply state
 

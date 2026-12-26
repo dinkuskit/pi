@@ -12,5 +12,6 @@ export type ProviderView = {
     models: string[];
   };
   pending?: { busy: boolean; url?: string; code?: string };
-  failed?: boolean;
+  failed?: "meta_setup" | "sign_in";
+  confirmCopilot?: boolean;
 };

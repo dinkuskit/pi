@@ -105,7 +105,7 @@ for (const [providerId, path] of [
     return Response.json({ ...fixture, device_auth_id: "private-device",
       verification_uri_complete: "https://example.test/approve" });
   });
-  const start = { action: "start", revision: "initial", providerId };
+  const start = { action: "start", revision: "initial", providerId, allowModelChanges: providerId === "github-copilot" };
   const page = await call(start);
   assert.equal(page.pending?.code, "sample");
   assert.equal(seen[0], path);
@@ -125,7 +125,7 @@ test("denial leaves no active grant and exposes no provider error payload", asyn
     Response.json({ error:"access_denied", error_description:"sample-identity" }, {status:400}));
   assert.ok((await call({action:"start",providerId:"meta",revision:"initial"})).pending);
   const status = await finish(call);
-  assert.equal(status.failed, true);
+  assert.equal(status.failed, "sign_in");
   assert.equal(status.active, undefined);
 });
 
@@ -270,4 +270,74 @@ for (const logout of [false, true]) test(logout ?
     assert.equal(sends,2);
     for (const result of results) assert.equal(result.reason,"billing");
   }
+});
+
+test("Copilot cannot start policy-changing login without confirmation", async t => {
+  let contacted = false;
+  const {call} = worker(t,()=>{ contacted=true;return Response.json(fixture); });
+  const denied = await call({action:"start",providerId:"github-copilot",revision:"initial"});
+  assert.equal(denied.ok,false);
+  assert.equal(contacted,false);
+});
+
+test("Meta provider setup is distinct from denial and discloses no action URL", async t => {
+  const {call}=worker(t,req => {
+    if (req.url.endsWith("/device/authorization/")) return Response.json(fixture);
+    if (req.url.endsWith("/device/token/")) return Response.json({access_token:"sample-identity"});
+    return Response.json({action_url:"https://example.test/sample-identity"});
+  });
+  await call({action:"start",providerId:"meta",revision:"initial"});
+  const result=await finish(call);
+  assert.equal(result.failed,"meta_setup");
+  assert.equal(result.active,undefined);
+  assert.equal((await call({action:"list",actor:"second"})).failed,undefined);
+});
+
+test("a revoked native subscription stops before model dispatch with sign-in guidance", async t => {
+  let attempts=0;
+  let sent=0;
+  const {call}=worker(t, req => {
+    if (req.url.endsWith("/device/code")) return Response.json(fixture);
+    if (req.url.endsWith("/token")) {
+      if (++attempts===1) return Response.json({access_token:"sample-identity",refresh_token:"private-device",expires_in:30});
+      return Response.json({error:"invalid_grant", error_description:"sample-identity"},{status:401});
+    }
+    sent++;
+    return Response.json({},{status:403});
+  });
+  await call({action:"start",providerId:"xai",revision:"initial"});
+  const {active}=await finish(call);
+  const result=await call({action:"turn",id:active.id,providerId:"xai",model:active.models[0],prompt:"Example",system:"Example"});
+  assert.equal(attempts,2);
+  assert.equal(sent,0);
+  assert.equal(result.status,"failed");
+  assert.equal(result.reason,"renew");
+});
+
+test("Pi attempts every eligible Copilot model and exposes its complete filtered chat list", async t => {
+  const ids = builtinProviders().find(p=>p.id==="github-copilot").getModels().map(m=>m.id);
+  const eligible = ids.slice(1,-1);
+  const changes = [];
+  const {call}=worker(t,req=>{
+    const path = new URL(req.url).pathname;
+    if (path==="/login/device/code") return Response.json(fixture);
+    if (path==="/login/oauth/access_token") return Response.json({access_token:"sample-identity"});
+    if (path==="/copilot_internal/v2/token") {
+      return Response.json({token:"sample-model-key",expires_at:Math.floor(Date.now()/1000)+3600});
+    }
+    if (path==="/models") return Response.json({data:[
+      ...ids.map(id=>({id, model_picker_enabled:true,policy:{state:id===ids[0]?"enabled":
+        id===ids.at(-1)?"disabled":"unconfigured"}})),
+      {id:"absent-from-pi", model_picker_enabled:true,policy:{state:"unconfigured"}},
+    ]});
+    if (req.method==="POST" && path.endsWith("/policy")) {
+      changes.push(decodeURIComponent(path.slice("/models/".length,-"/policy".length)));
+      return Response.json({});
+    }
+    return Response.json({}, {status:403});
+  });
+  await call({action:"start",providerId:"github-copilot",revision:"initial",allowModelChanges:true});
+  const view=await finish(call);
+  assert.deepEqual(changes.sort(),eligible.sort());
+  assert.deepEqual(view.active?.models.sort(),ids.slice(0,-1).sort());
 });

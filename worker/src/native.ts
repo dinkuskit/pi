@@ -41,7 +41,7 @@ type Input = Record<string, unknown>;
 export class NativePi {
   private readonly ctx: DurableObjectState;
   private readonly pending = new Map<string, Attempt>();
-  private readonly failed = new Map<string, string>();
+  private readonly failed = new Map<string, { actor: string; reason: ProviderView["failed"] }>();
   private readonly writes = new Map<string, Promise<unknown>>();
 
   constructor(ctx: DurableObjectState) { this.ctx = ctx; }
@@ -133,10 +133,14 @@ export class NativePi {
         attempt.display = { url: url.href, code: event.userCode };
         ready();
       },
-    }).catch(() => {
+    }).catch(error => {
       if (this.pending.get(key) === attempt) {
         this.pending.delete(key);
-        this.failed.set(key, actor);
+        // Pi 1.11 reports this prerequisite in a message containing an
+        // account-specific URL. Only the category may leave the Worker.
+        const setup = provider === "meta" && error instanceof Error &&
+          error.message.startsWith("Meta did not issue an API key. Complete setup at ");
+        this.failed.set(key, { actor, reason: setup ? "meta_setup" : "sign_in" });
       }
     }).finally(() => { clearTimeout(timer); ready(); });
     this.ctx.waitUntil(login);
@@ -159,10 +163,11 @@ export class NativePi {
       models: (await models.getAvailable(grant.providerId)).map(m => m.id),
     };
     const pending = this.pending.get(key);
+    const failure = this.failed.get(key);
     const latest = this.state(key);
     if (revision !== latest.revision || grant?.id !== latest.grant?.id) throw new Error("Changed");
     return {
-      ok: true, binding, revision, providers, active, failed: this.failed.get(key) === actor,
+      ok: true, binding, revision, providers, active, failed: failure?.actor === actor ? failure.reason : undefined,
       pending: pending && (pending.actor === actor ? { busy: false, ...pending.display } : { busy: true }),
     };
   }
@@ -188,6 +193,7 @@ export class NativePi {
       if (!model || this.state(key).grant?.id !== grant.id) {
         return { ...receipt, status: "failed", reason: "access" };
       }
+      let sent = false;
       let rejection: string | undefined;
       const result = await models.completeSimple(model, {
         systemPrompt: input.system, messages: [{ role: "user", content: input.prompt, timestamp: Date.now() }],
@@ -195,6 +201,7 @@ export class NativePi {
         maxRetries: 0, signal: AbortSignal.timeout(25_000),
         fetch: async (url, init) => {
           if (this.state(key).grant?.id !== grant.id) throw new Error("Provider changed");
+          sent = true;
           const response = await fetch(url, { ...init, redirect: "manual" });
           rejection = response.status === 401 ? "auth" : response.status === 402 ? "billing" :
             response.status === 403 ? "access" : response.status === 429 ? "limit" : undefined;
@@ -203,6 +210,11 @@ export class NativePi {
       });
       const reply = result.content.flatMap(b => b.type === "text" ? [b.text] : []).join("").trim();
       if (result.stopReason !== "stop" && result.stopReason !== "length") {
+        // Pi wraps authentication setup failures in a terminal message.
+        // Never include the error, an account identifier or a URL in a receipt.
+        if (!sent && result.errorMessage?.startsWith(`OAuth refresh failed for ${grant.providerId}`)) {
+          return { ...receipt, status: "failed", reason: "renew" };
+        }
         if (rejection) return { ...receipt, status: "failed", reason: rejection };
         if (reply && (result.stopReason === "aborted" || result.stopReason === "error")) {
           return { ...receipt, status: "interrupted", reply, responseModel: result.responseModel };
@@ -222,6 +234,9 @@ export class NativePi {
     } else if (pending) return invalid;
     else if (action === "start" && !grant && typeof providerId === "string") {
       if (input.secret !== undefined && typeof input.secret !== "string") return invalid;
+      if (providerId === "github-copilot" && input.secret === undefined && input.allowModelChanges !== true) {
+        return invalid;
+      }
       await this.start(key, actor, providerId, input.secret);
     } else if (action === "logout" && grant) {
       await runtime(this.store(key, grant.id)).logout(grant.providerId);
