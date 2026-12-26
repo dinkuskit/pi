@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `a4946746721c2538b20ee05043432e0980a48a81`
+Head: `56e0c89a91f7be28c4a0e98f4d2291bf916e6511`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -11,8 +11,8 @@ copies and a change to the meaning of Meta sign-in fields.
 
 ## What passed
 
-- `bin/verify-pi quick` ran type checking, the registry build and 61 passing
-  tests with Node 24.22.1. The backend bundle was 48,964 bytes.
+- `bin/verify-pi quick` ran type checking, the registry build and 64 passing
+  tests with Node 24.22.1. The backend bundle was 49,732 bytes.
 - [Admin tests](../../tests/admin.test.mjs) exercised the compiled plugin
   against versioned store fixtures. Two competing reviews saved one
   decision. Rejecting every write did not show success. Losing a response
@@ -86,6 +86,12 @@ Buttons from an older page could cancel or check a newer sign-in.
 Tests use the rendered buttons to verify that stale attempts leave the
 current session intact and make no request. The new buttons work for
 each device flow and for cancellation of a pending Claude sign-in.
+
+Changing settings during Worker sync stopped the prompt before a
+reservation. Replacing a task or disconnecting during the reservation
+also prevented dispatch. An overdue reservation showed an unconfirmed
+outcome and a clear action on reload. The test simulated a delayed reply
+and verified that it appeared with a single model call.
 
 ## Repeat the upgrade
 
