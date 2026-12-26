@@ -8,10 +8,15 @@ stores provider settings and incoming turns in SQLite. A turn marked
 
 The first open adds a `written_at` integer to the existing provider table.
 Older rows start at zero and keep their original contents. Upgrade the
-Worker before the plugin. Legacy clients can update unversioned rows.
-Once a versioned copy arrives, the Worker only accepts a later version
-for that provider. The plugin saves this value with each credential
-change, including a refresh, before sending a copy to the Worker.
+Worker before the plugin.
+
+The `/auth/store` endpoint requires a configured `PI_WORKER_TOKEN` and
+a matching bearer. Without a token, the updated plugin keeps credentials
+in the store. Authenticated legacy clients can update unversioned rows.
+Once a versioned copy arrives, the Worker accepts only a later version
+for that provider. Versions more than one minute ahead are refused.
+The plugin saves this value with each credential change, including a
+refresh, before sending a copy to the Worker.
 
 ## Planned execution
 

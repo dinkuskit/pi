@@ -168,7 +168,7 @@ test("stores steering notes locally and supports enabled editor collections", as
   const steered = await admin(
     route({
       type: "form_submit",
-      action_id: "steer_agent",
+      action_id: taskActions(started).note.action_id,
       values: { steerMessage: "Prioritize the About page" },
     }),
     ctx,
@@ -220,7 +220,7 @@ function connectedHost(overrides = {}, options = {}) {
     initialConnection: {
       workerUrl: "https://pi-durable-assistant.example.workers.dev",
       model: "anthropic/claude-opus-4.6:high",
-      workerToken: "default",
+      workerToken: "example",
       authorityMode: "read_only",
       enabledCollections: ["pages"],
       ...overrides,
@@ -644,7 +644,7 @@ test("does not clear a newer active turn when an older status check finishes lat
     await pause(name);
     return originalCompareAndDelete(name, revision);
   };
-  const statusCheck = admin(route({ type: "block_action", action_id: "check_status" }), ctx);
+  const statusCheck = admin(route({ type: "block_action", action_id: "check_status", value: "turn-old" }), ctx);
   await waitUntil(() => attempts === 1);
   await ctx.kv.set("active_turn", {
     turnId: "turn-new",
@@ -695,7 +695,7 @@ test("does not let a late steer overwrite a newer active turn", async () => {
   const steer = admin(
     route({
       type: "form_submit",
-      action_id: "steer_agent",
+      action_id: "steer_agent_turn-old",
       values: { steerMessage: "Keep the old task" },
     }),
     ctx,
@@ -1104,8 +1104,8 @@ test("failed writes never confirm a prompt, steer, or clear", async () => {
   ctx.kv.compareAndSet = ctx.kv.compareAndDelete = async () => ({ applied: false });
   for (const result of [
     await ask(host, "Do something"),
-    await admin(route({ type: "form_submit", action_id: "steer_agent", values: { steerMessage: "Change" } }), ctx),
-    await admin(route({ type: "block_action", action_id: "check_status" }), ctx),
+    await admin(route({ type: "form_submit", action_id: "steer_agent_kept", values: { steerMessage: "Change" } }), ctx),
+    await admin(route({ type: "block_action", action_id: "check_status", value: "kept" }), ctx),
   ]) {
     assert.equal(result.toast?.type, "error");
     assert.doesNotMatch(JSON.stringify(result), /Completed task|Sent mid-task/);
@@ -1228,4 +1228,92 @@ test("an expired refresh claim cannot overwrite the new owner's result using the
   resumed.resolve();
   assert.notEqual((await request).toast?.type, "success");
   assert.deepEqual(JSON.parse(await settings.get("connection")), replacement);
+});
+
+test("ambiguous legacy IDs cannot approve a different proposal or record a second decision", async () => {
+  // The original generator used the millisecond clock. Two editors could
+  // submit different proposals with the same ID.
+  const first = sampleProposal("prop_pi_1", { summary: "First" });
+  const second = sampleProposal("prop_pi_1", { summary: "Second" });
+  const reviewed = {
+    decision: "rejected", proposal: first, reviewerId: "u2", decidedAt: first.createdAt,
+  };
+  for (const value of [
+    [first, second],
+    { version: 1, pending: [second], decisions: [reviewed] },
+  ]) {
+    const host = connectedHost({}, { initialKv: { pending_proposals: value } });
+    const result = await review(host, "approve", second.proposalId);
+    assert.equal(result.toast.type, "error");
+    assert.deepEqual(await host.ctx.kv.get("pending_proposals"), value);
+    assert.doesNotMatch(JSON.stringify(approvalPanel(result)), /approve_proposal/);
+  }
+});
+
+test("a replacement Worker starts without the previous subscription", async () => {
+  const host = connectedHost({ subscriptionAuth: testSubscription });
+  const result = await admin(host.route({
+    type: "form_submit", action_id: "save_connection",
+    values: {
+      workerUrl: "https://replacement.example.test",
+      model: "anthropic/claude-opus-4.6:high", enabledCollections: ["pages"],
+    },
+  }), host.ctx);
+  assert.equal(result.toast?.type, "success");
+  const saved = JSON.parse(await host.ctx.settings.get("connection"));
+  assert.equal(saved.workerUrl, "https://replacement.example.test");
+  assert.equal(saved.subscriptionAuth, undefined);
+});
+
+test("an unconfigured Worker receives no credential copy", async () => {
+  let calls = 0;
+  const host = connectedHost({ workerToken: "default" }, {
+    httpFetch: async () => { calls++; return Response.json({ ok: true }); },
+  });
+  const result = await saveKey(host, "example");
+  assert.equal(calls, 0);
+  assert.match(result.toast.message, /locally/);
+});
+
+function taskActions(page) {
+  const panels = page.blocks.find(block => block.type === "tab").panels;
+  const task = panels[0].blocks.find(block => block.type === "columns").columns[1];
+  const form = task.find(block => block.block_id === "pi-steer-form");
+  const clear = task.find(block => block.type === "actions").elements.find(item => item.action_id === "check_status");
+  return {
+    note: { type: "form_submit", action_id: form.submit.action_id, values: { steerMessage: "Keep me" } },
+    clear: { type: "block_action", action_id: clear.action_id, value: clear.value },
+  };
+}
+
+test("old task buttons cannot change the task a second browser opened", async () => {
+  const host = connectedHost();
+  const actions = taskActions(await ask(host, "Old"));
+  await ask(host, "Current");
+  const current = await host.ctx.kv.get("active_turn");
+  for (const action of [actions.note, actions.clear]) {
+    const response = await admin(host.route(action), host.ctx);
+    assert.equal(response.toast?.type, "error");
+    assert.deepEqual(await host.ctx.kv.get("active_turn"), current);
+  }
+});
+
+test("a note entered during a model call survives alongside the response", async () => {
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const host = connectedHost({ subscriptionAuth: testSubscription }, {
+    httpFetch: async () => { started.resolve(); return gate.promise; },
+  });
+  const request = ask(host, "Draft");
+  await started.promise;
+  const page = await admin(host.route({ type: "page_load" }), host.ctx);
+  const noted = await admin(host.route(taskActions(page).note), host.ctx);
+  assert.equal(noted.toast?.type, "info");
+  gate.resolve(Response.json({ content: [{ text: "Model reply" }] }));
+  const response = await request;
+  assert.equal(response.toast?.type, "success");
+  const reload = await admin(host.route({ type: "page_load" }), host.ctx);
+  validateBlockResponse(reload);
+  assert.match(JSON.stringify(reload.blocks), /Keep me/);
+  assert.match(JSON.stringify(reload.blocks), /Model reply/);
 });

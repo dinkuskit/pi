@@ -65,8 +65,9 @@ test("reopening the original object preserves turns and provider status", async 
 
   const update = writtenAt => worker.fetch(new Request("https://example.test/auth/store", {
     method: "POST",
+    headers: { authorization: "Bearer example" },
     body: JSON.stringify({ providerId: "sample", credential: { example: writtenAt }, writtenAt }),
-  }), env);
+  }), { ...env, PI_WORKER_TOKEN: "example" });
   assert.equal((await update(10)).status, 200);
   for (const version of [9, 10, undefined]) assert.equal((await update(version)).status, 409);
   const latest = db.prepare("SELECT written_at, credential_json FROM subscription_auth").get();

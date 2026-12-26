@@ -89,3 +89,28 @@ test("legacy clients can still replace unversioned data and invalid versions are
   const row = db.prepare("SELECT credential_json FROM subscription_auth").get();
   assert.deepEqual(JSON.parse(row.credential_json), { access: "after" });
 });
+
+test("only a configured authenticated writer can send a credential version", async () => {
+  const { default: worker } = await import("../worker/src/index.ts");
+  let calls = 0;
+  const namespace = {
+    idFromName: name => name,
+    get: () => ({ fetch: async () => { calls++; return Response.json({ ok: true }); } }),
+  };
+  const send = (configured, presented) => worker.fetch(new Request("https://worker.test/auth/store", {
+    method: "POST",
+    headers: presented ? { authorization: "Bearer " + presented } : {},
+    body: JSON.stringify({ writtenAt: 42 }),
+  }), { PI_WORKER_TOKEN: configured, PI_AGENT: namespace });
+  assert.equal((await send(undefined, undefined)).status, 401);
+  assert.equal((await send("example", "other")).status, 401);
+  assert.equal(calls, 0);
+  assert.equal((await send("example", "example")).status, 200);
+  assert.equal(calls, 1);
+});
+
+test("a far future timestamp cannot prevent the next credential copy", async t => {
+  const { agent } = createAgent(t);
+  assert.equal((await store(agent, { writtenAt: Number.MAX_SAFE_INTEGER })).status, 400);
+  assert.equal((await store(agent, { writtenAt: Date.now() })).status, 200);
+});

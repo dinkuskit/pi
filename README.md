@@ -33,12 +33,19 @@ the original operation before offering a retry.
 The store keeps up to 100 pending requests and shows 20 at a time. It
 retains the 20 most recent decisions. A stale review cannot overwrite a
 decision. If confirmation is lost, reload the queue before taking action.
+If old timestamp IDs collide, the store preserves the original queue and
+blocks reviews until the records can be distinguished.
 
 ### Provider and task state
 
 The admin saves the active prompt before contacting the model. A late
 response cannot replace a newer task. Steering notes stay in the store.
 The settings record remains authoritative when the companion is offline.
+To keep provider credentials in the store, leave the Worker token blank.
+To sync copies, configure `PI_WORKER_TOKEN` on the Worker and enter the
+matching token in setup. Changing the destination or its token requires a
+fresh provider sign-in. Reconfiguring the store does not erase old Worker
+data.
 
 Meta device sign-in keeps the original OAuth access and refresh fields.
 Neither value is a Muse model key. These fields still load after an upgrade.

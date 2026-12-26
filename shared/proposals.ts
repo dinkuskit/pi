@@ -75,17 +75,26 @@ function isProposalDecision(value: unknown): value is ProposalDecision {
  */
 export function readProposalLedger(raw: unknown): ProposalLedger | null {
   if (raw === null || raw === undefined) return { version: 1, pending: [], decisions: [] };
-  if (Array.isArray(raw)) return { version: 1, pending: raw, decisions: [] };
+  const record = Array.isArray(raw) ? { version: 1, pending: raw, decisions: [] } : raw;
   if (
-    !isRecord(raw) ||
-    raw.version !== 1 ||
-    !Array.isArray(raw.pending) ||
-    !Array.isArray(raw.decisions) ||
-    !raw.decisions.every(isProposalDecision)
+    !isRecord(record) ||
+    record.version !== 1 ||
+    !Array.isArray(record.pending) ||
+    !Array.isArray(record.decisions) ||
+    !record.decisions.every(isProposalDecision)
   ) {
     return null;
   }
-  return { version: 1, pending: raw.pending, decisions: raw.decisions };
+
+  // A legacy timestamp ID may identify two different submissions. A button
+  // carries only that ID, so even a retry cannot safely pick one of them.
+  const ids = new Set<string>();
+  for (const item of [...record.pending, ...record.decisions.map(entry => entry.proposal)]) {
+    if (!isRecord(item) || typeof item.proposalId !== "string") continue;
+    if (ids.has(item.proposalId)) return null;
+    ids.add(item.proposalId);
+  }
+  return { version: 1, pending: record.pending, decisions: record.decisions };
 }
 
 /** Returns null when the queue is full. */

@@ -61,6 +61,7 @@ export interface PendingOAuthSession {
   intervalSeconds: number;
   createdAt: string;
   generation?: number;
+  workerUrl?: string;
 }
 
 export interface ActiveTurn {
@@ -68,6 +69,7 @@ export interface ActiveTurn {
   prompt: string;
   status: "running" | "steered" | "completed";
   lastUpdate: string;
+  note?: string;
 }
 
 /** What the Approval Queue tab can show from the stored proposal record. */
@@ -262,6 +264,7 @@ function asPendingSession(value: unknown): PendingOAuthSession | null {
     ...(typeof record.deviceAuthId === "string" ? { deviceAuthId: record.deviceAuthId } : {}),
     ...(typeof record.deviceCode === "string" ? { deviceCode: record.deviceCode } : {}),
     ...(typeof record.verifier === "string" ? { verifier: record.verifier } : {}),
+    ...(typeof record.workerUrl === "string" ? { workerUrl: record.workerUrl } : {}),
     ...(typeof record.generation === "number" ? { generation: record.generation } : {}),
   };
 }
@@ -320,16 +323,16 @@ async function syncCredentialToWorker(
   connection: PiDurableConnection,
 ): Promise<boolean> {
   const auth = connection.subscriptionAuth;
-  if (!auth?.writtenAt) return false;
+  if (!auth?.writtenAt || !connection.workerToken || connection.workerToken === "default") return false;
   const { providerId, authType, writtenAt } = auth;
   const credential = authType === "oauth"
     ? { type: authType, access: auth.access, refresh: auth.refresh, expires: auth.expires }
     : { type: authType, key: auth.apiKey };
   try {
-    const headers: Record<string, string> = { "content-type": "application/json" };
-    if (connection.workerToken && connection.workerToken !== "default") {
-      headers.authorization = `Bearer ${connection.workerToken}`;
-    }
+    const headers = {
+      "content-type": "application/json",
+      authorization: `Bearer ${connection.workerToken}`,
+    };
     const baseUrl = connection.workerUrl.replace(/\/+$/, "");
     const response = await pluginFetch(ctx, `${baseUrl}/auth/store`, {
       method: "POST",
@@ -458,11 +461,12 @@ async function deletePendingRevision(ctx: PluginContext, revision: string | null
 
 async function beginOAuth(
   ctx: PluginContext,
+  connection: PiDurableConnection,
   session: Omit<PendingOAuthSession, "generation">,
 ): Promise<PendingOAuthSession | null> {
   const generation = await allocateGeneration(ctx);
   if (generation === null) return null;
-  const next: PendingOAuthSession = { ...session, generation };
+  const next: PendingOAuthSession = { ...session, generation, workerUrl: connection.workerUrl };
   const stored = await mutateKey<PendingOAuthSession>(ctx, "pending_oauth", current =>
     (current?.generation ?? 0) > generation ? "keep" : next,
   );
@@ -489,12 +493,14 @@ function nextWrittenAt(current: PiDurableConnection["subscriptionAuth"]): number
 
 async function writeSubscription(
   ctx: PluginContext,
+  connection: PiDurableConnection,
   auth: NonNullable<PiDurableConnection["subscriptionAuth"]>,
   generation: number | null,
 ): Promise<{ status: "stored" | "stale"; connection: PiDurableConnection } | { status: "failed" }> {
   if (generation === null || !Number.isSafeInteger(generation)) return { status: "failed" };
   const saved = await persistConnection(ctx, current => {
-    if (!current) return { action: "abort" };
+    if (!current || current.workerUrl !== connection.workerUrl ||
+        current.workerToken !== connection.workerToken) return { action: "abort" };
     if (authGeneration(current.subscriptionAuth) >= generation) return { action: "keep" };
     const subscriptionAuth = { ...auth, generation, writtenAt: nextWrittenAt(current.subscriptionAuth) };
     return { action: "write", value: { ...current, subscriptionAuth } };
@@ -528,13 +534,17 @@ async function finishOAuth(
   credential: { access: string; refresh: string; expires: number },
 ): Promise<{ status: "stored" | "stale" | "failed"; connection: PiDurableConnection }> {
   const latest = await loadPendingVersioned(ctx);
-  if (!latest || latest.revision !== pendingRevision) return { status: "stale", connection };
+  if (!latest || latest.revision !== pendingRevision ||
+      (pending.workerUrl && pending.workerUrl !== connection.workerUrl)) {
+    return { status: "stale", connection };
+  }
   // An older pending session cannot supersede an already versioned sign-in.
   const generation = pending.generation ?? (authGeneration(connection.subscriptionAuth) > 0
     ? 0
     : await allocateGeneration(ctx));
   const saved = await writeSubscription(
     ctx,
+    connection,
     {
       providerId: pending.providerId,
       authType: "oauth",
@@ -981,7 +991,7 @@ async function reviewProposal(
     };
   }
   const proposalId = cleanText(value, 120);
-  if (!proposalId) {
+  if (!proposalId || proposalId !== value) {
     return {
       queue: await loadProposals(ctx),
       toast: { type: "error", message: "No proposal was selected, so no decision was recorded." },
@@ -1171,8 +1181,8 @@ export function setupPage(
         {
           type: "secret_input",
           action_id: "workerToken",
-          label: "Optional Worker Secret Token (leave blank for default deploy)",
-          placeholder: "Leave blank unless you set PI_WORKER_TOKEN in Cloudflare",
+          label: "Worker token for provider sync (optional)",
+          placeholder: "Leave blank to keep credentials in the store",
         },
       ],
       submit: { label: "Save Pi connection", action_id: "save_connection" },
@@ -1276,6 +1286,7 @@ export function workspacePage(
   ];
 
   const assistantRight: Block[] = [];
+  if (activeTurn?.note) assistantRight.push(context(`Steering note: ${activeTurn.note}`));
   if (activeTurn?.status === "completed") {
     assistantRight.push(context(`Prompt: ${activeTurn.prompt}`));
   }
@@ -1304,7 +1315,7 @@ export function workspacePage(
             placeholder: "Adjust tone, narrow scope, or change target fields...",
           },
         ],
-        submit: { label: "Save note", action_id: "steer_agent" },
+        submit: { label: "Save note", action_id: `steer_agent_${activeTurn.turnId}` },
       },
       {
         type: "actions",
@@ -1313,6 +1324,7 @@ export function workspacePage(
             type: "button",
             label: "Clear task",
             action_id: "check_status",
+            value: activeTurn.turnId,
             style: "primary",
           },
         ],
@@ -1727,7 +1739,9 @@ export async function piDurableAdmin(
       action: "write",
       value: {
         ...nextConnection,
-        ...(current?.subscriptionAuth ? { subscriptionAuth: current.subscriptionAuth } : {}),
+        ...(current?.workerUrl === workerUrl && current.workerToken === workerToken && current.subscriptionAuth
+          ? { subscriptionAuth: current.subscriptionAuth }
+          : {}),
       },
     }));
     if (saved.status === "aborted") {
@@ -1836,7 +1850,7 @@ export async function piDurableAdmin(
         intervalSeconds: Number(json.interval) || 5,
         createdAt: new Date().toISOString(),
       };
-      const storedOAuth = await beginOAuth(ctx, nextOAuth);
+      const storedOAuth = await beginOAuth(ctx, connection, nextOAuth);
       if (!storedOAuth) {
         return workspacePage(
           connection,
@@ -1915,7 +1929,7 @@ export async function piDurableAdmin(
         intervalSeconds: json.interval ?? 5,
         createdAt: new Date().toISOString(),
       };
-      const storedOAuth = await beginOAuth(ctx, nextOAuth);
+      const storedOAuth = await beginOAuth(ctx, connection, nextOAuth);
       if (!storedOAuth) {
         return workspacePage(
           connection,
@@ -1993,7 +2007,7 @@ export async function piDurableAdmin(
         intervalSeconds: json.interval ?? 5,
         createdAt: new Date().toISOString(),
       };
-      const storedOAuth = await beginOAuth(ctx, nextOAuth);
+      const storedOAuth = await beginOAuth(ctx, connection, nextOAuth);
       if (!storedOAuth) {
         return workspacePage(
           connection,
@@ -2060,7 +2074,7 @@ export async function piDurableAdmin(
       intervalSeconds: 0,
       createdAt: new Date().toISOString(),
     };
-    const storedOAuth = await beginOAuth(ctx, nextOAuth);
+    const storedOAuth = await beginOAuth(ctx, connection, nextOAuth);
     if (!storedOAuth) {
       return workspacePage(
         connection,
@@ -2423,6 +2437,7 @@ export async function piDurableAdmin(
     const generation = await allocateGeneration(ctx);
     const saved = await writeSubscription(
       ctx,
+      connection,
       {
         providerId,
         authType: "api_key",
@@ -2463,7 +2478,7 @@ export async function piDurableAdmin(
         type: "success",
         message: synced
           ? `Saved ${providerId} credential and synced to your Pi Durable Worker.`
-          : `Saved ${providerId} credential locally, but the Worker did not accept the sync.`,
+          : `Saved ${providerId} credential locally. Worker sync was unavailable.`,
       },
       null,
       1,
@@ -2494,25 +2509,25 @@ export async function piDurableAdmin(
     workspacePage(connection, collections, proposals, await loadActiveTurn(ctx).catch(() => null),
       isAdmin, undefined, { type: "error", message });
 
-  if (event.type === "form_submit" && event.action_id === "steer_agent") {
+  if (event.type === "form_submit" && event.action_id.startsWith("steer_agent")) {
     const note = cleanText(event.values.steerMessage, 500);
-    if (!note || !activeTurn) return taskError("Select a task and enter a steering note.");
-    const steered: ActiveTurn = {
-      ...activeTurn,
-      status: "steered",
-      lastUpdate: `Steering note: "${note}"`,
-    };
+    if (!activeTurn || event.action_id !== `steer_agent_${activeTurn.turnId}`) {
+      return taskError("The selected task has changed. Reload before adding a note.");
+    }
+    if (!note) return taskError("Enter a steering note.");
     const result = await mutateKey<ActiveTurn>(ctx, "active_turn", current =>
-      current?.turnId === activeTurn.turnId ? steered : "keep",
+      current?.turnId === activeTurn.turnId ? { ...current, note } : "keep",
     ).catch(() => "unavailable");
     if (result !== "stored") return taskError("Could not confirm the steering note. Check the current task.");
-    return workspacePage(connection, collections, proposals, steered, isAdmin, undefined, {
+    return workspacePage(connection, collections, proposals, await loadActiveTurn(ctx), isAdmin, undefined, {
       type: "info", message: "Steering note saved locally.",
     });
   }
 
   if (event.type === "block_action" && event.action_id === "check_status") {
-    if (!activeTurn) return workspacePage(connection, collections, proposals, null, isAdmin);
+    if (!activeTurn || event.value !== activeTurn.turnId) {
+      return taskError("The selected task has changed. Reload before clearing it.");
+    }
     const result = await mutateKey<ActiveTurn>(ctx, "active_turn", current =>
       current?.turnId === activeTurn.turnId ? "delete" : "keep",
     ).catch(() => "unavailable");
@@ -2551,7 +2566,7 @@ export async function piDurableAdmin(
       lastUpdate: result.reply,
     };
     const saved = await mutateKey<ActiveTurn>(ctx, "active_turn", current =>
-      current?.turnId === turn.turnId && current.status === "running" ? updated : "keep",
+      current?.turnId === turn.turnId ? { ...current, ...updated } : "keep",
     ).catch(() => "unavailable");
     if (saved !== "stored") {
       return workspacePage(fresh.connection, collections, proposals,
@@ -2562,7 +2577,9 @@ export async function piDurableAdmin(
             : "Could not confirm that the reply was saved. Check the task before retrying.",
         });
     }
-    return workspacePage(fresh.connection, collections, proposals, updated, isAdmin, result.reply,
+    const visible = await loadActiveTurn(ctx).catch(() => updated);
+    if (visible?.turnId !== turn.turnId) return taskError("The active task has changed.");
+    return workspacePage(fresh.connection, collections, proposals, visible, isAdmin, result.reply,
       result.ok && fresh.connection.subscriptionAuth
         ? { type: "success", message: "Pi Assistant responded." }
         : { type: "info", message: result.reply });

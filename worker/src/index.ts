@@ -77,7 +77,9 @@ export class EmDashPiDurableAgent {
         typeof body.authType === "string" && body.authType.length > 0 ? body.authType : "oauth";
       // Legacy clients omit the version. They may update legacy rows only.
       const writtenAt = body.writtenAt === undefined ? 0 : body.writtenAt;
-      if (typeof writtenAt !== "number" || !Number.isSafeInteger(writtenAt) || writtenAt < 0) {
+      // Allow ordinary clock skew, but never let a far-future copy lock a row.
+      if (typeof writtenAt !== "number" || !Number.isSafeInteger(writtenAt) ||
+          writtenAt < 0 || writtenAt > Date.now() + 60_000) {
         return Response.json({ ok: false, error: "INVALID_VERSION" }, { status: 400 });
       }
       const existing = this.ctx.storage.sql
@@ -134,7 +136,9 @@ export class EmDashPiDurableAgent {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const auth = request.headers.get("authorization");
-    if (env.PI_WORKER_TOKEN && auth !== `Bearer ${env.PI_WORKER_TOKEN}`) {
+    const storing = request.method === "POST" && new URL(request.url).pathname === "/auth/store";
+    if ((storing && !env.PI_WORKER_TOKEN) ||
+        (env.PI_WORKER_TOKEN && auth !== `Bearer ${env.PI_WORKER_TOKEN}`)) {
       return Response.json({ ok: false, error: "UNAUTHORIZED" }, { status: 401 });
     }
     const id = env.PI_AGENT.idFromName("default");
