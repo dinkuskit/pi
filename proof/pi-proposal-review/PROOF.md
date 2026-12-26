@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `3017c16fbec3e99b1cf8c74e83652b4d4bbfb705`
+Head: `e5bfbba4334bf48f5c1952fa9adb538ceac51876`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -11,8 +11,8 @@ request implementations.
 
 ## Checks on this revision
 
-- `bin/verify-pi quick` ran type checking, the registry build and 64 passing
-  tests on Node 24.22.1. The EmDash backend was 36,092 bytes.
+- `bin/verify-pi quick` ran type checking, the registry build and 65 passing
+  tests on Node 24.22.1. The EmDash backend was 36,014 bytes.
 - After installing the Worker dependencies, `bin/verify-pi full` also ran
   18 [bundled Worker tests](../../worker/tests/native.test.mjs) in Miniflare.
   The Worker was built locally using Wrangler's dry run. All provider
@@ -52,7 +52,7 @@ EmDash 1.8.0 BlockRenderer rendered the compiled Providers panel with its
 admin stylesheet in an isolated Chromium browser. Both viewport widths
 fit without horizontal overflow. Selecting Meta emitted `pi_start_meta`.
 The captures show synthetic data with an empty key field. The versioned
-captures from source `3017c16fbec3e99b1cf8c74e83652b4d4bbfb705`
+captures from source `e5bfbba4334bf48f5c1952fa9adb538ceac51876`
 matched this build byte for byte.
 
 | Viewport | Bytes | SHA-256 |
@@ -110,6 +110,20 @@ continued to work.
 Two simultaneous initial setup forms produced one save. A stale setup
 could not replace a provider or rotate the Worker token. Only a matching
 disconnect action could clear a connection for a new setup.
+
+## Standalone Worker and recovered replies
+
+The [deploy button](https://developers.cloudflare.com/workers/platform/deploy-buttons/#limitations)
+copies only the Worker project. The previous build failed outside the
+full repository. The tests now bundle that isolated source tree with
+the installed Worker dependencies. A separate dry run copied just
+`worker/src`, the two package files and `wrangler.jsonc` to a fresh
+directory. After `npm ci --offline --ignore-scripts --no-audit --no-fund`,
+`node_modules/.bin/wrangler deploy --dry-run --outdir dist` succeeded
+(539.42 KiB compressed). No Worker was deployed.
+
+Reopening the saved copy of a 200,000-character answer after a task
+change kept the interruption or output-limit warning on both pages.
 
 ## Repeat the upgrade
 
