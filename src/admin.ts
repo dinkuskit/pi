@@ -320,31 +320,61 @@ async function pluginFetch(
   return fetch(url, init);
 }
 
-async function syncCredentialToWorker(
+const WORKER_SYNC_TIMEOUT_MS = 1_000;
+type SyncResult = "synced" | "unavailable" | "changed";
+
+async function copyCurrentCredential(
   ctx: PluginContext,
-  connection: PiDurableConnection,
-): Promise<boolean> {
-  const auth = connection.subscriptionAuth;
-  if (!auth?.writtenAt || !connection.workerToken || connection.workerToken === "default") return false;
+  saved: PiDurableConnection,
+  signal: AbortSignal,
+): Promise<SyncResult> {
+  // The write may have committed long before its response arrived. Load the
+  // destination and payload together, immediately before starting the copy.
+  const connection = await loadConnection(ctx);
+  if (signal.aborted) return "unavailable";
+  const auth = connection?.subscriptionAuth;
+  if (!connection || !auth?.writtenAt || connection.workerBinding !== saved.workerBinding ||
+      connection.workerUrl !== saved.workerUrl || connection.workerToken !== saved.workerToken ||
+      auth.providerId !== saved.subscriptionAuth?.providerId ||
+      auth.generation !== saved.subscriptionAuth.generation ||
+      auth.writtenAt !== saved.subscriptionAuth.writtenAt) return "changed";
+  if (!connection.workerToken || connection.workerToken === "default") return "unavailable";
   const { providerId, authType, writtenAt } = auth;
   const credential = authType === "oauth"
     ? { type: authType, access: auth.access, refresh: auth.refresh, expires: auth.expires }
     : { type: authType, key: auth.apiKey };
-  try {
-    const headers = {
+  const baseUrl = connection.workerUrl.replace(/\/+$/, "");
+  const response = await pluginFetch(ctx, `${baseUrl}/auth/store`, {
+    method: "POST",
+    signal,
+    headers: {
       "content-type": "application/json",
       authorization: `Bearer ${connection.workerToken}`,
-    };
-    const baseUrl = connection.workerUrl.replace(/\/+$/, "");
-    const response = await pluginFetch(ctx, `${baseUrl}/auth/store`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ providerId, authType, credential, writtenAt }),
+    },
+    body: JSON.stringify({ providerId, authType, credential, writtenAt }),
+  });
+  return response.ok ? "synced" : "unavailable";
+}
+
+async function syncCredentialToWorker(
+  ctx: PluginContext,
+  saved: PiDurableConnection,
+): Promise<SyncResult> {
+  // Also bound the wait when the sandbox transport ignores AbortSignal.
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const timeout = new Promise<SyncResult>(resolve => {
+      timer = setTimeout(() => {
+        controller.abort();
+        resolve("unavailable");
+      }, WORKER_SYNC_TIMEOUT_MS);
     });
-    return response.ok;
+    return await Promise.race([copyCurrentCredential(ctx, saved, controller.signal), timeout]);
   } catch {
-    // Best-effort sync to Worker DO; encrypted settings remain authoritative.
-    return false;
+    return "unavailable";
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -561,9 +591,9 @@ async function finishOAuth(
       ? { status: "failed", connection }
       : { status: "stale", connection: saved.connection };
   }
-  await syncCredentialToWorker(ctx, saved.connection);
+  const sync = await syncCredentialToWorker(ctx, saved.connection);
   await deletePendingRevision(ctx, pendingRevision);
-  return { status: "stored", connection: saved.connection };
+  return { status: sync === "changed" ? "stale" : "stored", connection: saved.connection };
 }
 
 function needsRefresh(auth: PiDurableConnection["subscriptionAuth"] | undefined): boolean {
@@ -700,7 +730,9 @@ async function ensureFreshSubscription(
     if (saved.status === "kept") {
       return { connection: saved.connection, error: "The subscription changed during refresh. Try again." };
     }
-    await syncCredentialToWorker(ctx, saved.connection);
+    if (await syncCredentialToWorker(ctx, saved.connection) === "changed") {
+      return { connection: saved.connection, error: "The subscription changed during refresh. Try again." };
+    }
     return { connection: saved.connection };
   } catch (err) {
     const cleared = await clearRefreshClaim(ctx, claim.connection, claimId);
@@ -2468,7 +2500,7 @@ export async function piDurableAdmin(
         1,
       );
     }
-    const synced = await syncCredentialToWorker(ctx, saved.connection);
+    const sync = await syncCredentialToWorker(ctx, saved.connection);
     return workspacePage(
       saved.connection,
       collections,
@@ -2477,10 +2509,12 @@ export async function piDurableAdmin(
       isAdmin,
       undefined,
       {
-        type: "success",
-        message: synced
-          ? `Saved ${providerId} credential and synced to your Pi Durable Worker.`
-          : `Saved ${providerId} credential locally. Worker sync was unavailable.`,
+        type: sync === "changed" ? "error" : "success",
+        message: sync === "changed"
+          ? "The connection changed while saving. Reload to check the current subscription."
+          : sync === "synced"
+            ? `Saved ${providerId} credential and synced to your Pi Durable Worker.`
+            : `Saved ${providerId} credential locally. Worker sync was not confirmed.`,
       },
       null,
       1,

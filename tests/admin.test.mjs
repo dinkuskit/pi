@@ -1129,7 +1129,7 @@ test("failed generation allocation leaves the existing credential replaceable", 
   assert.equal((await auth()).generation, previous.generation + 1);
 });
 
-test("Worker copies follow committed settings order even after a delayed response", async () => {
+test("a delayed settings response only sends the current credential to the Worker", async () => {
   const copies = [];
   const host = connectedHost({}, {
     httpFetch: async (_, init) => { copies.push(JSON.parse(init.body)); return Response.json({ ok: true }); },
@@ -1149,11 +1149,101 @@ test("Worker copies follow committed settings order even after a delayed respons
   await saved.promise;
   await saveKey(host, "second");
   release.resolve();
-  await first;
-  assert.deepEqual(copies.map(entry => entry.credential.key), ["second", "first"]);
-  assert.ok(copies[0].writtenAt > copies[1].writtenAt);
+  const stale = await first;
+  assert.equal(stale.toast.type, "error");
+  assert.deepEqual(copies.map(entry => entry.credential.key), ["second"]);
   const stored = JSON.parse(await host.ctx.settings.get("connection")).subscriptionAuth;
   assert.equal(stored.writtenAt, copies[0].writtenAt);
+});
+
+test("copies already in flight retain their commit order when the Worker replies out of order", async () => {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const copies = [];
+  const baseline = Date.now() + 10_000;
+  const host = connectedHost({ subscriptionAuth: { ...testSubscription, writtenAt: baseline } }, {
+    httpFetch: async (_, init) => {
+      const { writtenAt } = JSON.parse(init.body);
+      if (writtenAt === baseline + 1) {
+        started.resolve();
+        await release.promise;
+      }
+      copies.push(writtenAt);
+      return Response.json({ ok: true });
+    },
+  });
+  const first = saveKey(host, "first");
+  await started.promise;
+  await saveKey(host, "second");
+  release.resolve();
+  await first;
+  assert.deepEqual(copies, [baseline + 2, baseline + 1]);
+  const stored = JSON.parse(await host.ctx.settings.get("connection")).subscriptionAuth;
+  assert.equal(stored.writtenAt, copies[0]);
+});
+
+test("a delayed save cannot sync to a disabled, replaced or disconnected Worker", async () => {
+  for (const change of ["disable", "replace", "disconnect"]) {
+    const sent = [];
+    const host = connectedHost({}, {
+      httpFetch: async url => { sent.push(url); return Response.json({ ok: true }); },
+    });
+    const saved = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const set = host.ctx.settings.compareAndSet;
+    host.ctx.settings.compareAndSet = async (...args) => {
+      const result = await set(...args);
+      if (JSON.parse(args[2]).subscriptionAuth) {
+        saved.resolve();
+        await release.promise;
+      }
+      return result;
+    };
+    const first = saveKey(host, "first");
+    await saved.promise;
+    const old = JSON.parse(await host.ctx.settings.get("connection"));
+    await admin(host.route(change === "disconnect"
+      ? { type: "block_action", action_id: "disconnect" }
+      : { type: "form_submit", action_id: "save_connection", values: {
+        model: old.model, workerUrl: change === "replace" ? "https://second.example.test" : old.workerUrl,
+        workerToken: change === "disable" ? "" : "example",
+      } }), host.ctx);
+    release.resolve();
+    const result = await first;
+    assert.deepEqual(sent, [], change);
+    assert.equal(result.toast.type, "error");
+    assert.doesNotMatch(result.toast?.message ?? "", /and synced/);
+  }
+});
+
+test("a stalled Worker cannot block a refreshed provider prompt", async () => {
+  const stalled = Promise.withResolvers();
+  let attempts = 0;
+  let timer;
+  const host = connectedHost({
+    subscriptionAuth: { ...testSubscription, authType: "oauth", access: "old", refresh: "sample", expires: 1 },
+  }, {
+    httpFetch: async url => {
+      if (url.endsWith("/auth/store")) {
+        attempts++;
+        return stalled.promise;
+      }
+      if (url.endsWith("/v1/oauth/token")) return Response.json({ access_token: "fresh", expires_in: 3600 });
+      return Response.json({ content: [{ text: "Reply while sync is stalled" }] });
+    },
+  });
+  try {
+    const page = await Promise.race([
+      ask(host, "Local prompt"),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("stalled sync blocked the prompt")), 3000); }),
+    ]);
+    assert.equal(attempts, 1);
+    assert.equal(page.toast?.type, "success");
+    assert.match(JSON.stringify(page.blocks), /Reply while sync is stalled/);
+  } finally {
+    clearTimeout(timer);
+    stalled.resolve(Response.json({ ok: true }));
+  }
 });
 
 test("legacy Meta refresh data stays in settings and is never a bearer for a model key", async () => {

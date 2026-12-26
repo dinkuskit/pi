@@ -16,7 +16,10 @@ in the store. Authenticated legacy clients can update unversioned rows.
 Once a versioned copy arrives, the Worker accepts only a later version
 for that provider. Versions more than one minute ahead are refused.
 The plugin saves this value with each credential change, including a
-refresh, before sending a copy to the Worker.
+refresh. It checks the current destination and credential version again
+before sending a copy. The plugin waits up to one second for confirmation.
+A timeout leaves the local save intact. A request already in flight can
+still reach the Worker, which checks the version before storing it.
 
 ## Planned execution
 
