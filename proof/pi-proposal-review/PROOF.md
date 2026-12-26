@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `ae1368cb9fdef647ff30c161705c37d3104fb030`
+Head: `ee0407c9e2dfa46a72d1551c23d63e4346507080`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -11,7 +11,7 @@ copies and a change to the meaning of Meta sign-in fields.
 
 ## What passed
 
-- `bin/verify-pi quick` ran type checking, the registry build and 77 passing
+- `bin/verify-pi quick` ran type checking, the registry build and 78 passing
   tests with Node 24.22.1. The backend bundle was 51,639 bytes.
 - [Admin tests](../../tests/admin.test.mjs) exercised the compiled plugin
   against versioned store fixtures. Two competing reviews saved one
@@ -122,20 +122,29 @@ result passed for both ASCII and multibyte drafts on initial display and
 reload. Both pages kept the approval queue and clear control. An xAI
 length stop retained its draft and a visible truncation warning.
 
-## Host compatibility still under review
+## Host compatibility
 
-These fixtures exercise the compiled plugin. They do not enforce a
-Cloudflare sandbox limit. In a separate check counting schema, settings,
-KV and HTTP calls with a simulated provider, the prompt used 14 calls
-with a current sign-in and 21 with refresh. Both exceeded the 10-call
-default in the Cloudflare adapter for EmDash 1.4.0. Both passed under a
-30-call ceiling without contention. This does not establish compatibility
-with a deployed site or with every retry path.
+Pi targets EmDash and the Cloudflare adapter at 1.8.0. The installed
+[runner](https://github.com/emdash-cms/emdash/blob/emdash%401.8.0/packages/cloudflare/src/sandbox/runner.ts)
+defaults to 30 subrequests. The registry client's compatibility check
+reported a mismatch for an advertised EmDash 1.4.0 and accepted 1.8.0.
+The registry does not report the host's adapter version or custom limits.
+
+The compiled admin fixture counts schema, settings, KV and HTTP calls
+against a simulated 30-call ceiling. A fresh key used 14 calls, an OAuth
+refresh used 21, and refresh with four failed conditional settings writes
+used 29. Each sent one prompt and saved a completed task. A separate
+10-call simulation blocked both uncontended requests. These checks cover
+the specified paths with a simulated provider. They do not measure a
+deployed site or establish a bound for arbitrary combinations of retries.
 
 A simulated Codex HTTP 400 with an unsupported-model detail allowed the
 existing fallback. An unrelated invalid request made one call. A terminal
 response with a max-output-tokens reason retained the partial draft once
 and displayed a truncation warning, both with and without earlier deltas.
+
+Run `npm ci --ignore-scripts --no-audit --no-fund` and `bin/verify-pi quick`
+from the repository root to repeat the host checks and prompt budget test.
 
 ## Repeat the upgrade
 
