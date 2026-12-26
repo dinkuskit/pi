@@ -8,7 +8,8 @@ export type Selection = Omit<NonNullable<ProviderView["active"]>, "models">;
 export async function callPi(
   ctx: PluginContext, connection: PiDurableConnection, actor: string, body: Record<string, unknown>,
 ) {
-  const { workerBinding: binding, workerToken, workerUrl } = connection;
+  const { workerToken, workerUrl } = connection;
+  const binding = connection.credentialBinding ?? connection.workerBinding;
   if (!ctx.http || !actor || !binding || !workerToken || workerToken === "default") throw new Error("Setup required");
   const url = new URL(workerUrl);
   if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
@@ -38,8 +39,8 @@ export function providerBlocks(connection: PiDurableConnection, view?: ProviderV
     hint("Open the list from your Pi Worker to connect an account, finish a sign-in or change models."),
     button(connection.provider ? "Manage provider" : "Connect a provider", "pi_list"),
   ];
-  const { providers, active, pending, revision, binding } = view;
-  const version = binding + "." + revision;
+  const { providers, active, pending, revision } = view;
+  const version = connection.workerBinding + "." + revision;
   const refresh = button("Check sign-in", "pi_list");
   if (pending) {
     if (pending.busy) return [hint("Another administrator is signing in."), refresh];

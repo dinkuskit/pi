@@ -71,6 +71,9 @@ a recorded review by resubmitting the old list.
    Saving a key does not verify access to a model. You can change models
    or sign out under **Manage provider**. Sign out before changing Workers.
    Disconnecting locally leaves the old Worker’s stored data in place.
+   If only its token changes, use **Collections & Connection → Update
+   Worker token**. This verifies the new bearer against the same Worker
+   and keeps the existing grant reachable. Old provider forms expire.
 
 The Worker calls the same `pi-ai` library behind Pi’s `/login` command.
 Pi handles the provider exchange, refresh and sign-out. The store’s
@@ -93,7 +96,9 @@ model. A late reply cannot replace a newer task. An unconfirmed request
 may already have reached the provider. Check before retrying. Reloading
 does not send another prompt. Recognized provider refusals display safe
 guidance without storing the raw error. If the model reaches its output
-limit, the reply keeps any text returned and a warning.
+limit, the reply keeps any text returned and a warning. When Pi reports
+an interrupted stream with partial text, the task keeps that text with an
+interruption warning.
 
 Use **Read more** to page through long replies. If another task takes over,
 the original user can reopen the latest saved overflow reply after a reload.

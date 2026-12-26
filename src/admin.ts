@@ -31,6 +31,8 @@ export interface PiDurableConnection {
   workerToken: string;
   /** Opaque setup identity, replaced when either Worker setting changes. */
   workerBinding?: string;
+  /** Stable Worker storage key if a bearer change invalidated older forms. */
+  credentialBinding?: string;
   authorityMode: "read_only" | "propose_with_approval";
   enabledCollections: string[];
   provider?: Selection;
@@ -39,7 +41,7 @@ export interface PiDurableConnection {
 export interface ActiveTurn {
   turnId: string;
   prompt: string;
-  status: "running" | "steered" | "completed" | "failed" | "unconfirmed" | "truncated";
+  status: "running" | "steered" | "completed" | "failed" | "unconfirmed" | "truncated" | "interrupted";
   lastUpdate: string;
   responseModel?: string;
   deadlineAt?: number;
@@ -174,6 +176,7 @@ function parseStoredConnection(raw: unknown): PiDurableConnection | null {
     ) {
       return {
         workerUrl: parsed.workerUrl,
+        ...(typeof parsed.credentialBinding === "string" ? { credentialBinding: parsed.credentialBinding } : {}),
         ...(typeof parsed.workerBinding === "string" ? { workerBinding: parsed.workerBinding } : {}),
         model: parsed.model,
         workerToken:
@@ -277,6 +280,10 @@ function reportedModel(value: unknown, requested: string): string {
 }
 
 type TurnResult = Pick<ActiveTurn, "status" | "responseModel"> & { reply: string };
+function hasAnswer(status: ActiveTurn["status"] | undefined) {
+  return status === "completed" || status === "truncated" || status === "interrupted";
+}
+
 const UNCONFIRMED: TurnResult = {
   status: "unconfirmed",
   reply: "The provider may have received this prompt. Check before retrying to avoid sending it twice.",
@@ -304,7 +311,7 @@ async function executeModelTurn(
       return reply ? { status: "failed", reply, responseModel: model } : UNCONFIRMED;
     }
     if (typeof result.reply !== "string" ||
-        (result.status !== "completed" && result.status !== "truncated")) return UNCONFIRMED;
+        (result.status !== "completed" && result.status !== "truncated" && result.status !== "interrupted")) return UNCONFIRMED;
     if (!result.reply.trim()) return result.status === "truncated" ? {
       status: "failed", reply: "Pi reached its output limit. Ask for a shorter response.", responseModel: model,
     } : UNCONFIRMED;
@@ -708,7 +715,8 @@ export function workspacePage(
     },
   ];
 
-  if (savedCopyId && savedCopyId !== activeTurn?.turnId) assistantLeft.push({
+  const hasReply = hasAnswer(activeTurn?.status);
+  if (savedCopyId && (!hasReply || savedCopyId !== activeTurn?.turnId)) assistantLeft.push({
     type: "actions", elements: [
       { type: "button", label: "Open saved reply", action_id: "copy_part_0", value: savedCopyId },
       { type: "button", label: "Discard copy", action_id: "discard_copy", value: savedCopyId },
@@ -716,9 +724,11 @@ export function workspacePage(
   });
   const assistantRight: Block[] = [];
   if (activeTurn?.note) assistantRight.push(context(`Steering note: ${activeTurn.note}`));
-  const hasReply = activeTurn?.status === "completed" || activeTurn?.status === "truncated";
   if (activeTurn && hasReply) {
     assistantRight.push(context(`Prompt: ${activeTurn.prompt}`));
+  }
+  if (activeTurn?.status === "interrupted") {
+    assistantRight.push(banner("alert", "Response interrupted", "This is a partial reply. Check before sending another prompt."));
   }
   if (activeTurn?.status === "truncated") {
     assistantRight.push(banner("alert", "Response truncated", "The model reached its output limit. This draft is incomplete."));
@@ -913,6 +923,11 @@ export function workspacePage(
                 ],
                 submit: { label: "Update enabled collections", action_id: "save_collections" },
               },
+              {
+                type: "form", block_id: "pi-update-worker-token",
+                fields: [{ type: "secret_input", action_id: "workerToken", label: "New token for this Worker", has_value: false }],
+                submit: { label: "Update Worker token", action_id: "worker_token_" + (connection.workerBinding ?? "legacy") },
+              },
             ],
             [
               fields(
@@ -1039,12 +1054,16 @@ export async function piDurableAdmin(
       enabledCollections,
     };
     const saved = await persistConnection(ctx, current => {
-      const sameWorker = current?.workerUrl === workerUrl && current.workerToken === workerToken;
+      const sameWorker = current?.workerUrl.replace(/\/+$/, "") === workerUrl.replace(/\/+$/, "");
+      const setup = sameWorker && current.workerToken === workerToken && current.workerBinding
+        ? current.workerBinding : randomId();
+      const scope = sameWorker ? current.credentialBinding ?? current.workerBinding : undefined;
       return {
         action: "write",
         value: {
           ...nextConnection,
-          workerBinding: sameWorker && current.workerBinding ? current.workerBinding : randomId(),
+          workerBinding: setup,
+          ...(scope && scope !== setup ? { credentialBinding: scope } : {}),
           ...(sameWorker && current.provider ? { provider: current.provider, model: current.model } : {}),
         },
       };
@@ -1108,6 +1127,26 @@ export async function piDurableAdmin(
   // A prompt reads the versioned task below. Avoid a duplicate read to
   // reserve one call for a displaced reply.
   const activeTurn = asking ? null : await loadActiveTurn(ctx);
+  if (isAdmin && route.user?.id && event.type === "form_submit" && event.action_id.startsWith("worker_token_")) {
+    const token = cleanText(event.values.workerToken, 300);
+    const failure = () => workspacePage(connection, collections, proposals, activeTurn, isAdmin,
+      undefined, { type: "error", message: "Could not verify the new Worker token. Reload and check the settings." });
+    if (!token || event.action_id !== "worker_token_" + (connection.workerBinding ?? "legacy")) return failure();
+    const next = { ...connection, workerToken: token, workerBinding: randomId(),
+      credentialBinding: connection.credentialBinding ?? connection.workerBinding };
+    try {
+      await callPi(ctx, next, route.user.id, { action: "list" });
+      const saved = await persistConnection(ctx, current =>
+        current?.workerUrl === connection.workerUrl && current.workerBinding === connection.workerBinding
+          ? { action: "write", value: { ...current, workerToken: token, workerBinding: next.workerBinding,
+            credentialBinding: next.credentialBinding } } : { action: "abort" });
+      if (saved.status === "aborted") return failure();
+      return workspacePage(saved.connection, collections, proposals, activeTurn, isAdmin, undefined,
+        { type: "success", message: "Worker token updated." });
+    } catch {
+      return failure();
+    }
+  }
   if ((event.type === "block_action" || event.type === "form_submit") && event.action_id.startsWith("pi_")) {
     const actor = route.user?.id;
     const failure = (message: string) => workspacePage(connection, collections, proposals, activeTurn, isAdmin,
@@ -1187,7 +1226,7 @@ export async function piDurableAdmin(
   if (event.type === "block_action" && event.action_id.startsWith("reply_part_")) {
     const offset = Number(event.action_id.slice("reply_part_".length));
     if (!activeTurn || event.value !== activeTurn.turnId ||
-        (activeTurn.status !== "completed" && activeTurn.status !== "truncated") ||
+        !hasAnswer(activeTurn.status) ||
         !Number.isSafeInteger(offset) || offset < 0 || offset >= activeTurn.lastUpdate.length) {
       return taskError("This reply is no longer available. Reload to see the current task.");
     }
@@ -1218,7 +1257,7 @@ export async function piDurableAdmin(
       current?.turnId === activeTurn.turnId ? "delete" : "keep",
     ).catch(() => "unavailable");
     if (result !== "deleted") return taskError("Could not confirm the task was cleared. Reload to check.");
-    if (copyKey && ctx.kv) {
+    if (copyKey && ctx.kv && hasAnswer(activeTurn.status)) {
       const copy = await ctx.kv.getVersioned<RecoveryCopy>(copyKey).catch(() => null);
       if (copy?.value.turnId === activeTurn.turnId) {
         await ctx.kv.compareAndDelete(copyKey, copy.revision).catch(() => undefined);
@@ -1285,7 +1324,8 @@ export async function piDurableAdmin(
       current?.turnId === turn.turnId ? { ...current, ...updated } : "keep",
     ).catch(() => "unavailable");
     const answer = result.status === "completed" ? result.reply :
-      result.status === "truncated" ? `Truncated response · ${result.reply}` : undefined;
+      result.status === "truncated" ? `Truncated response · ${result.reply}` :
+      result.status === "interrupted" ? `Interrupted response · ${result.reply}` : undefined;
     // Keep a completed answer in the submitting request even if a different
     // prompt now owns the workspace. Never pair it with the other task's controls.
     const visible = saved === "stored" ? await loadActiveTurn(ctx).catch(() => updated) : null;
@@ -1305,7 +1345,8 @@ export async function piDurableAdmin(
     return workspacePage(current, collections, proposals, visible, isAdmin, undefined,
       result.status === "completed"
         ? { type: "success", message: "Pi Assistant responded." }
-        : { type: "info", message: result.status === "truncated" ? "The response was truncated." : result.reply });
+        : { type: "info", message: result.status === "truncated" ? "The response was truncated." :
+          result.status === "interrupted" ? "Partial reply saved." : result.reply });
   }
 
   const copy = copyKey && ctx.kv ? await ctx.kv.get<RecoveryCopy>(copyKey).catch(() => null) : null;

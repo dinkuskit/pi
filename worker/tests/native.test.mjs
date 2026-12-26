@@ -147,7 +147,9 @@ test("only enabled Pi methods may start and a key never crosses grants", async t
   assert.equal(sends, 0);
 });
 
-test("one selected model receives a synthetic text turn through Pi", async t => {
+for (const interrupt of [false, true]) test(interrupt ?
+  "a provider interruption retains partial output without reporting completion" :
+  "one selected model receives a synthetic text turn through Pi", async t => {
   const sends = [];
   const {call} = worker(t, async req => {
     const body = await req.json();
@@ -161,6 +163,7 @@ test("one selected model receives a synthetic text turn through Pi", async t => 
       {type:"message_delta", delta:{stop_reason:"end_turn"},usage:{output_tokens:2}},
       {type:"message_stop"},
     ];
+    if (interrupt) events.splice(3, 3, {type:"error",error:{type:"api_error",message:"sample-identity"}});
     return new Response(events.map(value => "event: " + value.type + "\ndata: " + JSON.stringify(value) + "\n\n").join(""),
       {headers: {"content-type":"text/event-stream"}});
   });
@@ -168,7 +171,7 @@ test("one selected model receives a synthetic text turn through Pi", async t => 
   const model = start.active.models[0];
   const response = await call({action:"turn", id:start.active.id, providerId:"anthropic", model, prompt:"Example", system:"Test"});
   assert.deepEqual(sends,[model]);
-  assert.equal(response.status,"completed");
+  assert.equal(response.status,interrupt ? "interrupted" : "completed");
   assert.equal(response.reply,"Draft saved");
 });
 

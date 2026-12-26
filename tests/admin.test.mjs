@@ -1206,3 +1206,76 @@ test("safe guidance and truncated text survive reload without raw errors or repl
     assert.equal(calls,1);
   }
 });
+
+test("replacing the bearer on the same Worker keeps the grant reachable and expires the old form", async () => {
+  const contacted = [];
+  const host = connectedHost({provider:testSubscription}, {httpFetch:async (url, init) => {
+    const body = JSON.parse(init.body);
+    contacted.push(body.action);
+    assert.equal(body.binding, binding);
+    assert.equal(init.headers.authorization,"Bearer replacement");
+    return Response.json({...mockView, active:{...testSubscription,models:["fixture"]}});
+  }});
+  const previous = JSON.parse(await host.ctx.settings.get("connection"));
+  await submit(host, "save_connection", {...previous,workerToken:"replacement"});
+  const stale = await submit(host, "pi_key."+binding+".one", {secret:"synthetic",providerId:"meta"});
+  assert.equal(stale.toast?.type,"error");
+  const result = await piAction(host,"pi_list");
+  assert.match(JSON.stringify(result),/Sign out of Pi/);
+  assert.deepEqual(contacted,["list"]);
+});
+
+test("a failed answer save leaves its overflow copy reachable even after clearing a stalled task", async () => {
+  const text = "Q".repeat(200_000) + "end";
+  const host = connectedHost({provider:testSubscription}, {httpFetch:async () => answer(text)});
+  const write = host.ctx.kv.compareAndSet;
+  host.ctx.kv.compareAndSet = async (key,rev,next) => next.status==="completed" ? {applied:false} : write(key,rev,next);
+  const result = await ask(host, "Large draft");
+  assert.equal(result.toast.type,"error");
+  const stalled = await host.ctx.kv.get("active_turn");
+  const reload = () => admin(host.route({type:"page_load"}), host.ctx);
+  assert.ok(JSON.stringify(await reload()).includes("Open saved reply"));
+  await piAction(host, "check_status", stalled.turnId);
+  assert.ok(JSON.stringify(await reload()).includes("Open saved reply"));
+  assert.equal((await host.ctx.kv.get("reply_copy:u1")).text.length,text.length);
+});
+
+test("the token form verifies the same Worker before saving and rejects stale submissions", async () => {
+  let allowed = false;
+  const calls = [];
+  const host = connectedHost({provider:testSubscription},{httpFetch:async (_,init) => {
+    calls.push(JSON.parse(init.body));
+    if (!allowed) return Response.json({}, {status:401});
+    return Response.json({...mockView,active:{...testSubscription,models:["fixture"]}});
+  }});
+  const initial = await admin(host.route({type:"page_load"}),host.ctx);
+  const form = initial.blocks.find(b=>b.type==="tab").panels[3].blocks[0].columns[0]
+    .find(b=>b.block_id==="pi-update-worker-token");
+  const change = () => submit(host,form.submit.action_id,{workerToken:"new-fixture"});
+  const before = await host.ctx.settings.get("connection");
+  assert.equal((await change()).toast.type,"error");
+  assert.equal(await host.ctx.settings.get("connection"),before);
+  allowed = true;
+  const updated = await change();
+  assert.equal(updated.toast.type,"success");
+  assert.doesNotMatch(JSON.stringify(updated),/new-fixture/);
+  assert.equal((await change()).toast.type,"error");
+  assert.deepEqual(calls,Array(2).fill({binding,actor:"u1",action:"list"}));
+  const current = JSON.parse(await host.ctx.settings.get("connection"));
+  assert.deepEqual(current.provider,testSubscription);
+  assert.notEqual(current.workerBinding,binding);
+  assert.equal(current.credentialBinding,binding);
+});
+
+test("an interrupted reply remains a partial draft after reload without another send", async () => {
+  let sends = 0;
+  const host = connectedHost({provider:testSubscription},{
+    httpFetch:async () => {sends++;return answer("Draft fragment","interrupted");},
+  });
+  for (const page of [await ask(host,"Draft"),await admin(host.route({type:"page_load"}),host.ctx)]) {
+    assert.match(JSON.stringify(page),/Draft fragment/);
+    assert.match(JSON.stringify(page),/Response interrupted/);
+    assert.notEqual(page.toast?.type,"success");
+  }
+  assert.equal(sends,1);
+});

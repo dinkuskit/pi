@@ -203,7 +203,11 @@ export class NativePi {
       });
       const reply = result.content.flatMap(b => b.type === "text" ? [b.text] : []).join("").trim();
       if (result.stopReason !== "stop" && result.stopReason !== "length") {
-        return rejection ? { ...receipt, status: "failed", reason: rejection } : invalid;
+        if (rejection) return { ...receipt, status: "failed", reason: rejection };
+        if (reply && (result.stopReason === "aborted" || result.stopReason === "error")) {
+          return { ...receipt, status: "interrupted", reply, responseModel: result.responseModel };
+        }
+        return invalid;
       }
       return { ...receipt, responseModel: result.responseModel,
         status: result.stopReason === "length" ? "truncated" : "completed", reply };
