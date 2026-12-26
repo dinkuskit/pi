@@ -1,5 +1,5 @@
 import { callPi, providerAction, providerBlocks, type Selection } from "./providers.js";
-import { isClaudeSubscription, type ProviderView } from "../shared/provider.js";
+import { isClaudeSubscription, type ProviderView } from "../worker/src/provider.js";
 import type { Block, BlockResponse } from "@emdash-cms/blocks/server";
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import {
@@ -597,7 +597,16 @@ export function setupPage(
   return { blocks };
 }
 
-type RecoveryCopy = { turnId: string; text: string };
+type RecoveryCopy = { turnId: string; text: string; status?: ActiveTurn["status"] };
+
+function replyWarning(status: ActiveTurn["status"] | undefined): Block | undefined {
+  if (status === "interrupted") {
+    return banner("alert", "Response interrupted", "This is a partial reply. Check before sending another prompt.");
+  }
+  if (status === "truncated") {
+    return banner("alert", "Response truncated", "The model reached its output limit. This draft is incomplete.");
+  }
+}
 
 // An answer can arrive after another browser has taken the active slot.
 // Fit two blocks inline if possible. Only larger replies need a separate copy.
@@ -614,6 +623,8 @@ async function detachedReply(
     blocks.push({ type: "banner", variant: "default", title: "Model Response", description: part });
     position += part.length;
   }
+  const warning = replyWarning(copy.status);
+  if (warning) blocks.unshift(warning);
   const more = position < copy.text.length;
   if (!more && offset === undefined) return blocks;
   if (offset === undefined) {
@@ -737,12 +748,8 @@ export function workspacePage(
   if (activeTurn && hasReply) {
     assistantRight.push(context(`Prompt: ${activeTurn.prompt}`));
   }
-  if (activeTurn?.status === "interrupted") {
-    assistantRight.push(banner("alert", "Response interrupted", "This is a partial reply. Check before sending another prompt."));
-  }
-  if (activeTurn?.status === "truncated") {
-    assistantRight.push(banner("alert", "Response truncated", "The model reached its output limit. This draft is incomplete."));
-  }
+  const warning = replyWarning(activeTurn?.status);
+  if (warning) assistantRight.push(warning);
   if (replyBlocks) {
     assistantRight.push(...replyBlocks);
   } else if (activeTurn && hasReply) {
@@ -1341,14 +1348,13 @@ export async function piDurableAdmin(
     const saved = await mutateKey<ActiveTurn>(ctx, "active_turn", current =>
       current?.turnId === turn.turnId ? { ...current, ...updated } : "keep",
     ).catch(() => "unavailable");
-    const answer = result.status === "completed" ? result.reply :
-      result.status === "truncated" ? `Truncated response · ${result.reply}` :
-      result.status === "interrupted" ? `Interrupted response · ${result.reply}` : undefined;
+    const answer: RecoveryCopy | undefined = hasAnswer(result.status)
+      ? { turnId: turn.turnId, text: result.reply, status: result.status } : undefined;
     // Keep a completed answer in the submitting request even if a different
     // prompt now owns the workspace. Never pair it with the other task's controls.
     const visible = saved === "stored" ? await loadActiveTurn(ctx).catch(() => updated) : null;
     if (visible?.turnId !== turn.turnId) {
-      const blocks = answer ? await detachedReply(ctx, copyKey, { turnId: turn.turnId, text: answer }) : undefined;
+      const blocks = answer ? await detachedReply(ctx, copyKey, answer) : undefined;
       return workspacePage(current, collections, proposals, null, isAdmin, blocks, saved === "unavailable" ? {
         type: "error", message: "Could not confirm that the reply was saved to the task. Check before retrying.",
       } : {
@@ -1358,7 +1364,7 @@ export async function piDurableAdmin(
       });
     }
     if (answer && copyKey && replyPart(result.reply).length < result.reply.length) {
-      await ctx.kv.set(copyKey, { turnId: turn.turnId, text: result.reply }).catch(() => undefined);
+      await ctx.kv.set(copyKey, answer).catch(() => undefined);
     }
     return workspacePage(current, collections, proposals, visible, isAdmin, undefined,
       result.status === "completed"

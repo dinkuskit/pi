@@ -1,14 +1,23 @@
 import assert from "node:assert/strict";
-import { readFileSync, mkdtempSync } from "node:fs";
+import { cpSync, readFileSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import { execFileSync } from "node:child_process";
 
-const output = mkdtempSync(join(tmpdir(), "pi-native-"));
+// The deploy button gives Cloudflare only worker/. Build from that
+// directory layout so imports from the rest of the repo fail here too.
+const project = mkdtempSync(join(tmpdir(), "pi-native-"));
+test.after(() => rmSync(project, { recursive: true, force: true }));
+for (const file of ["src", "package.json", "wrangler.jsonc"]) {
+  cpSync(file, join(project, file), { recursive: true });
+}
+symlinkSync(resolve("node_modules"), join(project, "node_modules"), "junction");
+const output = join(project, "dist");
 execFileSync("node_modules/.bin/wrangler", ["deploy", "--dry-run", "--outdir", output], {
+  cwd: project,
   env: { PATH: process.env.PATH, WRANGLER_SEND_METRICS: "false", CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV: "false" },
 });
 const config = JSON.parse(readFileSync("wrangler.jsonc"));

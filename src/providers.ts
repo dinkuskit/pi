@@ -1,6 +1,6 @@
 import type { Block } from "@emdash-cms/blocks/server";
 import type { PluginContext } from "emdash/plugin";
-import type { ProviderView } from "../shared/provider.js";
+import type { ProviderView } from "../worker/src/provider.js";
 import type { PiDurableConnection } from "./admin.js";
 
 export type Selection = Omit<NonNullable<ProviderView["active"]>, "models">;

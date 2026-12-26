@@ -1373,3 +1373,20 @@ test("a subscription credential cannot be submitted as an API key", async () => 
   assert.match(response.toast?.message,/Anthropic API key/);
   assert.doesNotMatch(JSON.stringify(response),/sk-ant-oat/);
 });
+
+test("every saved page of a partial answer retains its warning after another task", async () => {
+  for (const status of ["interrupted","truncated"]) {
+    const host = connectedHost({provider:testSubscription},{
+      httpFetch:async () => answer("Q".repeat(200_000),status),
+    });
+    await ask(host, "Long draft");
+    const copy = await host.ctx.kv.get("reply_copy:u1");
+    await host.ctx.kv.set("active_turn",{turnId:"other",status:"completed",lastUpdate:"Other draft"});
+    for (const offset of [0,131072]) {
+      const page = await piAction(host,"copy_part_"+offset,copy.turnId);
+      assert.equal(validateBlockResponse(page).valid,true);
+      assert.ok(JSON.stringify(page).includes("Response "+status));
+      assert.doesNotMatch(JSON.stringify(page),/Other draft/);
+    }
+  }
+});

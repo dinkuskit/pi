@@ -1,4 +1,4 @@
-import { isClaudeSubscription, type ProviderView } from "../../shared/provider";
+import { isClaudeSubscription, type ProviderView } from "./provider";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { registerLazyOAuthFlows } from "@earendil-works/pi-ai/lazy-oauth";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";

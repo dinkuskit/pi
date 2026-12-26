@@ -26,8 +26,8 @@ phone browsers.
 | Directory | Responsibility |
 | --- | --- |
 | [`src/`](src/) | EmDash admin, editor panel and store-side persistence |
-| [`worker/`](worker/README.md) | Companion Worker and Durable Object for provider and turn state |
-| [`shared/`](shared/) | Proposal review rules and the provider screen data format |
+| [`worker/`](worker/README.md) | Companion Worker, Durable Object and [provider screen data format](worker/src/provider.ts) |
+| [`shared/`](shared/) | Proposal review rules |
 | [`roam/`](roam/README.md) | Design and acceptance criteria for an optional Roam client |
 | [`tests/`](tests/) | Admin and Worker behavior, including concurrent requests |
 
