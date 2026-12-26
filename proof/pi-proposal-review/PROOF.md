@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `15515c557b47acc2a02bca54213bca56ec05f648`
+Head: `ae1368cb9fdef647ff30c161705c37d3104fb030`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -11,8 +11,8 @@ copies and a change to the meaning of Meta sign-in fields.
 
 ## What passed
 
-- `bin/verify-pi quick` ran type checking, the registry build and 75 passing
-  tests with Node 24.22.1. The backend bundle was 51,394 bytes.
+- `bin/verify-pi quick` ran type checking, the registry build and 77 passing
+  tests with Node 24.22.1. The backend bundle was 51,639 bytes.
 - [Admin tests](../../tests/admin.test.mjs) exercised the compiled plugin
   against versioned store fixtures. Two competing reviews saved one
   decision. Rejecting every write did not show success. Losing a response
@@ -115,6 +115,12 @@ pending revision could finish or cancel. A Codex stream with an explicit
 quota refusal retained billing guidance without raw provider text. A
 token-limited Claude response retained the partial draft and a warning
 on reload.
+
+Block Kit rejected a single oversized reply string. The workspace now
+shortens the preview without modifying the saved reply. The validation
+result passed for both ASCII and multibyte drafts on initial display and
+reload. Both pages kept the approval queue and clear control. An xAI
+length stop retained its draft and a visible truncation warning.
 
 ## Host compatibility still under review
 
