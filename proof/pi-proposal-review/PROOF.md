@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `d26cd14aef3471365e73b2454005e50eeca2c236`
+Head: `3017c16fbec3e99b1cf8c74e83652b4d4bbfb705`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -11,10 +11,10 @@ request implementations.
 
 ## Checks on this revision
 
-- `bin/verify-pi quick` ran type checking, the registry build and 62 passing
-  tests on Node 24.22.1. The EmDash backend was 35,814 bytes.
+- `bin/verify-pi quick` ran type checking, the registry build and 64 passing
+  tests on Node 24.22.1. The EmDash backend was 36,092 bytes.
 - After installing the Worker dependencies, `bin/verify-pi full` also ran
-  17 [bundled Worker tests](../../worker/tests/native.test.mjs) in Miniflare.
+  18 [bundled Worker tests](../../worker/tests/native.test.mjs) in Miniflare.
   The Worker was built locally using Wrangler's dry run. All provider
   traffic went to synthetic fixtures.
 - The compiled EmDash page opened the native Meta device flow, recovered
@@ -52,7 +52,8 @@ EmDash 1.8.0 BlockRenderer rendered the compiled Providers panel with its
 admin stylesheet in an isolated Chromium browser. Both viewport widths
 fit without horizontal overflow. Selecting Meta emitted `pi_start_meta`.
 The captures show synthetic data with an empty key field. The versioned
-review evidence for this source includes the following files.
+captures from source `3017c16fbec3e99b1cf8c74e83652b4d4bbfb705`
+matched this build byte for byte.
 
 | Viewport | Bytes | SHA-256 |
 | --- | ---: | --- |
@@ -95,6 +96,20 @@ The Anthropic option disclosed separate API billing. The Meta setup
 fixture offered a fixed link without passing an account-specific URL to
 the browser. A failed refresh returned sign-in guidance without sending
 a prompt. These checks used synthetic provider responses.
+
+## Account boundaries
+
+Pi 1.11.0 in a clean terminal profile with extensions disabled offered
+Anthropic under **Sign in with an account**, with browser and copy-code
+options. The check stopped at the choice of method. No account was used.
+The EmDash key form rejected a synthetic Claude subscription marker
+without sending it. The standalone Worker also rejected it without
+changing the saved grant or revision. The separate API key fixture
+continued to work.
+
+Two simultaneous initial setup forms produced one save. A stale setup
+could not replace a provider or rotate the Worker token. Only a matching
+disconnect action could clear a connection for a new setup.
 
 ## Repeat the upgrade
 
