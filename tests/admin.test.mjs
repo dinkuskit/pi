@@ -620,14 +620,14 @@ test("applies both concurrent proposal decisions instead of restoring a stale qu
   const originalSet = ctx.kv.set.bind(ctx.kv);
   const originalCas = ctx.kv.compareAndSet.bind(ctx.kv);
   ctx.kv.set = async (name, value) => {
-    if (name === "pending_proposals") {
+    if (name === "proposal_ledger") {
       writes += 1;
       if (writes === 1) await gate;
     }
     return originalSet(name, value);
   };
   ctx.kv.compareAndSet = async (name, revision, value) => {
-    if (name === "pending_proposals") {
+    if (name === "proposal_ledger") {
       writes += 1;
       if (writes === 1) await gate;
     }
@@ -638,7 +638,7 @@ test("applies both concurrent proposal decisions instead of restoring a stale qu
   await admin(route({ type: "block_action", action_id: "reject_proposal", value: "proposal-b" }), ctx);
   releaseFirst();
   await first;
-  const ledger = await ctx.kv.get("pending_proposals");
+  const ledger = await ctx.kv.get("proposal_ledger");
   assert.deepEqual(ledger.pending, []);
   assert.deepEqual(
     ledger.decisions.map(item => [item.proposal.proposalId, item.decision]),
@@ -816,7 +816,7 @@ test("does not restore a proposal removed while a collaboration request was savi
   const originalSet = ctx.kv.set.bind(ctx.kv);
   const originalCompareAndSet = ctx.kv.compareAndSet.bind(ctx.kv);
   const pause = async name => {
-    if (name !== "pending_proposals") return;
+    if (name !== "proposal_ledger") return;
     attempts += 1;
     if (attempts === 1) await gate;
   };
@@ -840,10 +840,10 @@ test("does not restore a proposal removed while a collaboration request was savi
     ctx,
   );
   await waitUntil(() => attempts === 1);
-  await originalSet("pending_proposals", []);
+  await admin(route({ type: "block_action", action_id: "reject_proposal", value: "proposal-a" }), ctx);
   releaseWrite();
   await collab;
-  const { pending } = await ctx.kv.get("pending_proposals");
+  const { pending } = await ctx.kv.get("proposal_ledger");
   assert.equal(pending.some(item => item.proposalId === "proposal-a"), false);
   assert.equal(pending.length, 1);
 });
@@ -889,9 +889,9 @@ test("records the exact proposal, decision and time in the write that removes it
     assert.doesNotThrow(() => validateBlockResponse(response));
     assert.equal(response.toast.type, "success");
     assert.match(response.toast.message, /recorded\. No content was changed/);
-    assert.deepEqual(writes, ["pending_proposals"]);
+    assert.deepEqual(writes, ["proposal_ledger"]);
 
-    const ledger = await host.ctx.kv.get("pending_proposals");
+    const ledger = await host.ctx.kv.get("proposal_ledger");
     assert.equal(ledger.version, 1);
     assert.deepEqual(ledger.pending, [other]);
     assert.equal(ledger.decisions.length, 1);
@@ -905,6 +905,30 @@ test("records the exact proposal, decision and time in the write that removes it
     assert.equal(history.rows[0].summary, target.summary);
     assert.equal(history.rows[0].decision.toLowerCase(), decision);
   }
+});
+
+test("a rollback submission cannot overwrite decisions or resurrect reviewed legacy IDs", async () => {
+  const oldQueue = [sampleProposal("a"), sampleProposal("b")];
+  const host = connectedHost({}, { initialProposals: oldQueue });
+  await review(host, "approve", "a");
+  // The pre-ledger editor reads only arrays and replaces the old key.
+  const legacy = await host.ctx.kv.get("pending_proposals");
+  await host.ctx.kv.set("pending_proposals", [
+    ...(Array.isArray(legacy) ? legacy : []), sampleProposal("c"),
+  ]);
+  assert.match((await review(host, "reject", "a")).toast.message, /already approved/);
+  assert.equal((await review(host, "reject", "c")).toast.type, "success");
+  const saved = await host.ctx.kv.get("proposal_ledger");
+  assert.deepEqual(saved.pending, [sampleProposal("b")]);
+  assert.deepEqual(saved.decisions.map(d => d.proposal.proposalId), ["c", "a"]);
+  for (let i = 0; i < 21; i++) {
+    const id = `late-${i}`;
+    const queue = await host.ctx.kv.get("pending_proposals");
+    await host.ctx.kv.set("pending_proposals", [...queue, sampleProposal(id)]);
+    assert.equal((await review(host, "approve", id)).toast.type, "success");
+  }
+  assert.equal((await review(host, "reject", "a")).toast.type, "error");
+  assert.deepEqual((await host.ctx.kv.get("proposal_ledger")).pending, [sampleProposal("b")]);
 });
 
 test("does not report success when every versioned proposal write loses", async () => {
@@ -986,16 +1010,18 @@ test("a lost save response leaves one review that can be recovered on another de
   const replay = await admin(second, host.ctx);
   assert.match(replay.toast.message, /already approved/);
   assert.equal(writes, 1);
-  const { decisions } = await host.ctx.kv.get("pending_proposals");
+  const { decisions } = await host.ctx.kv.get("proposal_ledger");
   assert.deepEqual(decisions.map(d => [d.reviewerId, d.decision]), [["u1", "approved"]]);
 });
 
 test("does not overwrite a stored review it cannot read", async () => {
-  const host = connectedHost();
   const original = { version: 1, pending: [sampleProposal("a")], decisions: [{ unknown: true }] };
-  await host.ctx.kv.set("pending_proposals", original);
-  assert.equal((await review(host, "approve", "a")).toast.type, "error");
-  assert.deepEqual(await host.ctx.kv.get("pending_proposals"), original);
+  for (const key of ["pending_proposals", "proposal_ledger"]) {
+    const host = connectedHost();
+    await host.ctx.kv.set(key, original);
+    assert.equal((await review(host, "approve", "a")).toast.type, "error");
+    assert.deepEqual(await host.ctx.kv.get(key), original);
+  }
 });
 
 test("records only the first of two competing decisions on the same proposal", async () => {
@@ -1023,7 +1049,7 @@ test("records only the first of two competing decisions on the same proposal", a
     const lost = await loser;
     assert.equal(lost.toast.type, expectedToast);
     assert.match(lost.toast.message, /already rejected/);
-    const { decisions } = await host.ctx.kv.get("pending_proposals");
+    const { decisions } = await host.ctx.kv.get("proposal_ledger");
     assert.deepEqual(decisions.map(item => item.decision), ["rejected"]);
   }
 });
@@ -1043,14 +1069,14 @@ test("refuses new proposals at the queue limit, keeps pending work, and stays re
   }
   assert.doesNotThrow(() => validateBlockResponse(response));
   assert.match(JSON.stringify(approvalPanel(response)), /oldest 20 of 75/);
-  const ledger = await host.ctx.kv.get("pending_proposals");
+  const ledger = await host.ctx.kv.get("proposal_ledger");
   assert.deepEqual(ledger.pending, initial.slice(25));
   assert.equal(ledger.decisions.length, 20);
   assert.equal(ledger.decisions[0].proposal.proposalId, "p24");
 
   const queued = await collaborate(host, "Now there is room");
   assert.equal(queued.blocks[0].title, "Queued for review");
-  assert.equal((await host.ctx.kv.get("pending_proposals")).pending.length, 76);
+  assert.equal((await host.ctx.kv.get("proposal_ledger")).pending.length, 76);
 });
 
 test("leaves unknown stored shapes untouched and keeps unreadable entries", async () => {
@@ -1066,7 +1092,7 @@ test("leaves unknown stored shapes untouched and keeps unreadable entries", asyn
   assert.doesNotThrow(() => validateBlockResponse(response));
   assert.equal(response.toast.type, "success");
   assert.match(JSON.stringify(approvalPanel(response)), /2 stored proposal\(s\) could not be read/);
-  assert.deepEqual((await mixed.ctx.kv.get("pending_proposals")).pending, [null, broken]);
+  assert.deepEqual((await mixed.ctx.kv.get("proposal_ledger")).pending, [null, broken]);
 });
 
 function oauthButtons(page) {
@@ -1544,6 +1570,57 @@ test("Claude output at the token limit keeps its text and truncation warning acr
   }
 });
 
+test("a confirmed Codex limit with no visible output gives a recovery action", async () => {
+  const host = connectedHost({
+    model: "openai-codex/gpt-6.1-sol:high",
+    subscriptionAuth: { ...testSubscription, providerId: "openai-codex" },
+  }, { httpFetch: async () => new Response('data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"output":[]}}') });
+  await ask(host, "Long analysis");
+  const task = await host.ctx.kv.get("active_turn");
+  assert.equal(task.status, "failed");
+  assert.match(task.lastUpdate, /output limit.*shorter/i);
+  const reload = await admin(host.route({ type: "page_load" }), host.ctx);
+  assert.doesNotMatch(JSON.stringify(reload), /outcome unconfirmed/i);
+  assert.match(JSON.stringify(reload.blocks), /output limit/i);
+});
+
+test("replies at the Block Kit string limit are shown in full", async () => {
+  for (const text of ["A".repeat(62_000), "🌿".repeat(16_384)]) {
+    const host = connectedHost({ subscriptionAuth: testSubscription }, {
+      httpFetch: async () => Response.json({ content: [{ text }] }),
+    });
+    for (const page of [await ask(host, "Draft"), await admin(host.route({ type: "page_load" }), host.ctx)]) {
+      assert.equal(validateBlockResponse(page).valid, true);
+      assert.ok(JSON.stringify(page.blocks).includes(text));
+      assert.doesNotMatch(JSON.stringify(page.blocks), /preview shortened/i);
+    }
+  }
+});
+
+test("oversized replies can be read to the end without sending another prompt", async () => {
+  const text = "a".repeat(65535) + "🌿".repeat(17_000) + "End of reply";
+  let sends = 0;
+  const host = connectedHost({ subscriptionAuth: testSubscription }, {
+    httpFetch: async () => { sends++; return Response.json({ content: [{ text }] }); },
+  });
+  let page = await ask(host, "Draft");
+  let read = "";
+  let more;
+  for (let i = 0; i < 4; i++) {
+    assert.equal(validateBlockResponse(page).valid, true);
+    const task = page.blocks.find(b => b.type === "tab").panels[0].blocks.find(b => b.type === "columns").columns[1];
+    read += task.find(b => b.title?.startsWith("Model Response")).description;
+    const next = task.flatMap(b => b.elements ?? []).find(b => b.label === "Read more");
+    if (!next) break;
+    more = { type: "block_action", action_id: next.action_id, value: next.value };
+    page = await admin(host.route(more), host.ctx);
+  }
+  assert.ok(read === text);
+  assert.equal(sends, 1);
+  await host.ctx.kv.delete("active_turn");
+  assert.equal((await admin(host.route(more), host.ctx)).toast.type, "error");
+});
+
 test("an oversized reply keeps the workspace and clear control usable after reload", async () => {
   for (const text of ["A".repeat(70_000), "🌿".repeat(20_000)]) {
     const host = connectedHost({ subscriptionAuth: testSubscription }, {
@@ -1661,6 +1738,25 @@ test("failed generation allocation leaves the existing credential replaceable", 
   host.ctx.kv.compareAndSet = set;
   assert.equal((await saveKey(host, "new")).toast?.type, "success");
   assert.equal((await auth()).generation, previous.generation + 1);
+});
+
+test("only a matching Worker acknowledgement confirms a credential copy", async () => {
+  const ack = { ok: true, providerId: "anthropic", authType: "api_key" };
+  for (const [reply, expected] of [
+    [new Response("<html>Fallback</html>"), false],
+    [new Response(null, { status: 204 }), false],
+    [Response.json({ ok: true }), false],
+    [Response.json({ ...ack, ok: false }), false],
+    [Response.json({ ...ack, providerId: "other" }), false],
+    [Response.json({ ...ack, authType: "oauth" }), false],
+    [Response.json(ack, { status: 500 }), false],
+    [Response.json(ack), true],
+  ]) {
+    const host = connectedHost({}, { httpFetch: async () => reply });
+    const page = await saveKey(host, "sample");
+    assert.match(page.toast.message, expected ? /and synced/ : /sync was not confirmed/i);
+    assert.equal(JSON.parse(await host.ctx.settings.get("connection")).subscriptionAuth.apiKey, "sample");
+  }
 });
 
 test("Worker sync requests reject redirects and keep the local save if the endpoint refuses", async () => {

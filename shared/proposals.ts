@@ -34,6 +34,8 @@ export interface ProposalLedger {
   pending: unknown[];
   /** Newest first. */
   decisions: ProposalDecision[];
+  /** Legacy IDs must not be imported again when a decision leaves the recent history. */
+  legacyIds?: string[];
 }
 
 export type DecisionResult =
@@ -94,7 +96,36 @@ export function readProposalLedger(raw: unknown): ProposalLedger | null {
     if (ids.has(item.proposalId)) return null;
     ids.add(item.proposalId);
   }
-  return { version: 1, pending: record.pending, decisions: record.decisions };
+  if (record.legacyIds !== undefined &&
+      (!Array.isArray(record.legacyIds) || !record.legacyIds.every(id => typeof id === "string"))) {
+    return null;
+  }
+  return { version: 1, pending: record.pending, decisions: record.decisions, legacyIds: record.legacyIds };
+}
+
+/**
+ * Old editors replace pending_proposals with a bare array. Never write our
+ * ledger there. Import once per legacy ID, including submissions made during
+ * a rollback. Only a successful ledger write commits the import.
+ */
+export function reconcileProposals(current: unknown, legacy: unknown): ProposalLedger | null {
+  const previous = readProposalLedger(legacy);
+  if (!previous) return null;
+  const ledger = current == null ? previous : readProposalLedger(current);
+  if (!ledger) return null;
+  const seen = new Set(ledger.legacyIds);
+  const pending = [...ledger.pending];
+  const existing = new Set([
+    ...pending.filter(isPendingProposal).map(p => p.proposalId),
+    ...ledger.decisions.map(d => d.proposal.proposalId),
+  ]);
+  for (const item of previous.pending) {
+    if (!isPendingProposal(item)) continue;
+    if (!seen.has(item.proposalId) && !existing.has(item.proposalId)) pending.push(item);
+    seen.add(item.proposalId);
+  }
+  for (const decision of previous.decisions) seen.add(decision.proposal.proposalId);
+  return { ...ledger, pending, legacyIds: [...seen] };
 }
 
 /** Returns null when the queue is full. */
@@ -124,7 +155,7 @@ export function decideProposal(
   return {
     status: "recorded",
     ledger: {
-      version: 1,
+      ...ledger,
       pending: ledger.pending.filter((_, position) => position !== index),
       decisions: [{ proposal, decision, decidedAt, reviewerId }, ...ledger.decisions].slice(
         0,

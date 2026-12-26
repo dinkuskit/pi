@@ -6,7 +6,7 @@ import {
   isPendingProposal,
   MAX_PENDING_PROPOSALS,
   MAX_PROPOSAL_DECISIONS,
-  readProposalLedger,
+  reconcileProposals,
   type DecisionResult,
   type PendingProposal,
   type ProposalDecision,
@@ -132,12 +132,25 @@ function cleanText(value: unknown, max = 500): string | undefined {
 
 const header = (text: string): Block => ({ type: "header", text });
 const context = (text: string): Block => ({ type: "context", text });
+function replyPart(text: string): string {
+  if (text.length <= 16_384) return text;
+  // Split on a whole Unicode character at the Block Kit string limit.
+  const encoder = new TextEncoder();
+  const { read } = encoder.encodeInto(text, new Uint8Array(64 * 1024));
+  const part = text.slice(0, read);
+  // Leave room for the other blocks in the 256 KiB serialized response
+  // even if control characters expand into six-byte JSON escapes.
+  if (encoder.encode(JSON.stringify(part)).length > 144 * 1024) {
+    return text.slice(0, encoder.encodeInto(text, new Uint8Array(20 * 1024)).read);
+  }
+  return part;
+}
+
 function bannerPreview(text: string): string {
-  // Block Kit allows 64 KiB per string. Shorten the display only, at a
-  // whole Unicode character, leaving room for the visible notice.
-  if (text.length <= 20_000) return text;
-  const { read } = new TextEncoder().encodeInto(text, new Uint8Array(60 * 1024));
-  return read === text.length ? text : text.slice(0, read) + "\n… Preview shortened.";
+  const part = replyPart(text);
+  if (part === text) return text;
+  const { read } = new TextEncoder().encodeInto(part, new Uint8Array(64 * 1024 - 32));
+  return part.slice(0, read) + "\n… Preview shortened.";
 }
 const banner = (
   variant: "default" | "alert" | "error",
@@ -373,7 +386,10 @@ async function copyCurrentCredential(
     },
     body: JSON.stringify({ providerId, authType, credential, writtenAt }),
   });
-  return response.ok ? "synced" : "unavailable";
+  if (!response.ok) return "unavailable";
+  const ack = await readJsonObject(response);
+  return ack?.ok === true && ack.providerId === providerId && ack.authType === authType
+    ? "synced" : "unavailable";
 }
 
 async function syncCredentialToWorker(
@@ -853,7 +869,10 @@ function parseCodexStream(rawSse: string, requested: string): TurnResult {
         }
         if (limited) {
           const reply = (completedText || deltas).trim();
-          return reply ? { status: "truncated", reply, responseModel } : UNCONFIRMED;
+          return reply ? { status: "truncated", reply, responseModel } : {
+            status: "failed", responseModel,
+            reply: "Codex reached its output limit before producing text. Ask for a shorter response.",
+          };
         }
         finished = true;
       } else if (evt.type === "error" || evt.error || evt.type === "response.failed") {
@@ -1052,7 +1071,8 @@ async function executeModelTurn(
   };
 }
 
-const PROPOSALS_KEY = "pending_proposals";
+const PROPOSALS_KEY = "proposal_ledger";
+const LEGACY_PROPOSALS_KEY = "pending_proposals";
 /** Block Kit caps a response at 2,000 nodes, so long queues are shown in part. */
 const VISIBLE_PROPOSALS = 20;
 /** Position of the Approval Queue panel in `workspacePage`. */
@@ -1072,7 +1092,8 @@ function proposalQueue(ledger: ProposalLedger | null): ProposalQueue {
 async function loadProposals(ctx: PluginContext): Promise<ProposalQueue> {
   if (!ctx.kv) return proposalQueue(null);
   try {
-    return proposalQueue(readProposalLedger(await ctx.kv.get(PROPOSALS_KEY)));
+    const [current, legacy] = await Promise.all([ctx.kv.get(PROPOSALS_KEY), ctx.kv.get(LEGACY_PROPOSALS_KEY)]);
+    return proposalQueue(reconcileProposals(current, legacy));
   } catch {
     return proposalQueue(null);
   }
@@ -1088,8 +1109,9 @@ async function updateProposals(
   if (!ctx.kv) return "no_storage";
   let unreadable = false;
   try {
+    const legacy = await ctx.kv.get(LEGACY_PROPOSALS_KEY);
     const result = await mutateKey<unknown>(ctx, PROPOSALS_KEY, current => {
-      const ledger = readProposalLedger(current);
+      const ledger = reconcileProposals(current, legacy);
       unreadable = ledger === null;
       return (ledger && update(ledger)) ?? "keep";
     });
@@ -1344,6 +1366,7 @@ export function workspacePage(
   toast?: BlockResponse["toast"],
   pendingOAuth?: PendingOAuthSession | null,
   defaultTab?: number,
+  replyOffset = 0,
 ): BlockResponse {
   const modelLabel = SUPPORTED_PI_MODELS[connection.model] ?? connection.model;
   let workerHost = connection.workerUrl;
@@ -1435,7 +1458,22 @@ export function workspacePage(
     assistantRight.push(banner("default", "Model Response", replyText));
   } else if (activeTurn && hasReply) {
     const model = reportedModel(activeTurn.responseModel, "");
-    assistantRight.push(banner("default", model ? `Model Response (${model})` : "Model Response", activeTurn.lastUpdate));
+    const part = replyPart(activeTurn.lastUpdate.slice(replyOffset));
+    const next = replyOffset + part.length;
+    assistantRight.push(banner("default", model ? `Model Response (${model})` : "Model Response", part));
+    if (next < activeTurn.lastUpdate.length) {
+      assistantRight.push(context("Preview shortened. Read more to continue the saved reply."));
+    }
+    if (replyOffset || next < activeTurn.lastUpdate.length) {
+      const more = next < activeTurn.lastUpdate.length;
+      assistantRight.push({
+        type: "actions",
+        elements: [{
+          type: "button", label: more ? "Read more" : "Back to start",
+          action_id: `reply_part_${more ? next : 0}`, value: activeTurn.turnId,
+        }],
+      });
+    }
   }
   if (activeTurn && !hasReply) {
     const uncertain = activeTurn.status === "unconfirmed" ||
@@ -1948,7 +1986,9 @@ export async function piDurableAdmin(
 
   const proposals = await loadProposals(ctx);
   const activeTurn = await loadActiveTurn(ctx);
-  const pendingState = await loadPendingVersioned(ctx, connection);
+  // A prompt doesn't use the pending sign-in. Save that bridge call for the legacy queue.
+  const pendingState = event.type === "form_submit" && event.action_id === "ask_agent"
+    ? null : await loadPendingVersioned(ctx, connection);
   const pendingOAuth = pendingState?.session ?? null;
 
   if (isAdmin && event.type === "block_action" &&
@@ -2672,6 +2712,17 @@ export async function piDurableAdmin(
   const taskError = async (message: string) =>
     workspacePage(connection, collections, proposals, await loadActiveTurn(ctx).catch(() => null),
       isAdmin, undefined, { type: "error", message });
+
+  if (event.type === "block_action" && event.action_id.startsWith("reply_part_")) {
+    const offset = Number(event.action_id.slice("reply_part_".length));
+    if (!activeTurn || event.value !== activeTurn.turnId ||
+        (activeTurn.status !== "completed" && activeTurn.status !== "truncated") ||
+        !Number.isSafeInteger(offset) || offset < 0 || offset >= activeTurn.lastUpdate.length) {
+      return taskError("This reply is no longer available. Reload to see the current task.");
+    }
+    return workspacePage(connection, collections, proposals, activeTurn, isAdmin,
+      undefined, undefined, pendingOAuth, 0, offset);
+  }
 
   if (event.type === "form_submit" && event.action_id.startsWith("steer_agent")) {
     const note = cleanText(event.values.steerMessage, 500);

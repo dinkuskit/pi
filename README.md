@@ -39,11 +39,19 @@ A future draft writer must check current permission and the approved content
 revision, then confirm the saved result. If the outcome is uncertain, check
 the original operation before offering a retry.
 
-The store keeps up to 100 pending requests and shows 20 at a time. It
+The store stops accepting new requests at 100 pending and shows 20 at a time. It
 retains the 20 most recent decisions. A stale review cannot overwrite a
 decision. If confirmation is lost, reload the queue before taking action.
 If old timestamp IDs collide, the store preserves the original queue and
 blocks reviews until the records can be distinguished.
+
+If you switch between experimental builds with the same plugin ID,
+finish active writes before switching. Pi keeps reviews in `proposal_ledger`.
+The old editor can only see and replace its own `pending_proposals` list.
+It may show stale items. Review proposals in the new build. On return,
+Pi picks up new legacy submissions by ID and remembers imported IDs even
+after their decisions leave the recent history. Older builds cannot undo
+a recorded review by resubmitting the old list.
 
 ### Provider and task state
 
@@ -63,12 +71,16 @@ and connection are still current and enough calls remain to save the
 result. A saved reply shows the model reported by the provider, or the
 model used in that request if the provider omitted it. Older replies
 without a model keep a generic label.
+Use **Read more** to page through long saved replies without contacting
+the provider again. When Codex exhausts its output limit before returning
+any text, the task suggests asking for a shorter response.
 
 The settings record remains authoritative when the companion is offline.
 To keep provider credentials in the store, leave the Worker token blank.
 To sync copies, configure `PI_WORKER_TOKEN` on the Worker and enter the
 matching token in setup. Changing the destination or its token requires a
-fresh provider sign-in. Reconfiguring the store does not erase old Worker
+fresh provider sign-in. Pi only confirms a copy after the Worker acknowledges
+the provider and sign-in type. Reconfiguring the store does not erase old Worker
 data.
 
 Meta device sign-in keeps the original OAuth access and refresh fields.
