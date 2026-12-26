@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `56e0c89a91f7be28c4a0e98f4d2291bf916e6511`
+Head: `362756dd704b8b5e7b56b0201254169a4f6e3ffe`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -11,8 +11,8 @@ copies and a change to the meaning of Meta sign-in fields.
 
 ## What passed
 
-- `bin/verify-pi quick` ran type checking, the registry build and 64 passing
-  tests with Node 24.22.1. The backend bundle was 49,732 bytes.
+- `bin/verify-pi quick` ran type checking, the registry build and 66 passing
+  tests with Node 24.22.1. The backend bundle was 49,558 bytes.
 - [Admin tests](../../tests/admin.test.mjs) exercised the compiled plugin
   against versioned store fixtures. Two competing reviews saved one
   decision. Rejecting every write did not show success. Losing a response
@@ -92,6 +92,12 @@ reservation. Replacing a task or disconnecting during the reservation
 also prevented dispatch. An overdue reservation showed an unconfirmed
 outcome and a clear action on reload. The test simulated a delayed reply
 and verified that it appeared with a single model call.
+
+A caught provider timeout originally wrote a completed result. The
+regression suite checks exceptions, HTTP 408 and 504, empty streams and
+partial streams. Each left one unconfirmed request after reload with
+no second dispatch. Complete replies and an explicit HTTP 401 refusal
+kept their respective completed and failed states.
 
 ## Repeat the upgrade
 
