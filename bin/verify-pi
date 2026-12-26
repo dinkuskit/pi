@@ -12,9 +12,9 @@ case "$mode" in
     npm test
     ;;
   *)
-    echo "Usage: bin/verify-pi-durable [quick|full]" >&2
+    echo "Usage: bin/verify-pi [quick|full]" >&2
     exit 64
     ;;
 esac
 
-printf 'verify-pi-durable: %s passed\n' "$mode"
+printf 'verify-pi: %s passed\n' "$mode"

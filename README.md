@@ -1,19 +1,15 @@
-# pi-durable
+# DinkusKit Pi
 
-`* * *`
+DinkusKit Pi is an experimental assistant for [EmDash](https://github.com/emdash-cms/emdash)
+sites and [DinkusKit](https://github.com/dinkuskit) stores. This repository
+contains the `@dinkuskit/pi` plugin and its `@dinkuskit/pi-worker` companion.
+The planned agent runtime uses [Pi Durable](https://earendil.com/posts/pi-durable-on-cloudflare/)
+on Cloudflare Workers and Durable Objects.
 
-Bolt a serverless [Pi Durable](https://github.com/earendil-works/pi-durable)
-agent (`@earendil-works/pi-durable` + `@mariozechner/pi-agent-core` on
-Cloudflare Workers & Durable Objects) directly alongside your
-[EmDash CMS](https://github.com/emdash-cms/emdash) site or
-[DinkusKit](https://github.com/dinkuskit) store and connect your Pi-supported
-model subscription. Planned package: `@dinkuskit/pi-durable` (plugin slug
-`dinkus-pi-durable`).
+## Intended architecture
 
-## Architecture
-
-1. **Sandboxed EmDash Registry Plugin (`src/` → `dinkus-pi-durable`):**
-   - Declarative Block Kit admin page (`/_emdash/admin/pi-durable`) where site
+1. **Sandboxed EmDash Registry Plugin (`src/` → `dinkus-pi`):**
+   - Declarative Block Kit admin page (`/_emdash/admin/pi`) where site
      owners connect their companion Worker URL, pick a Pi subscription model,
      send prompts/steers, and review `WAITING_FOR_HUMAN` approval cards.
    - Uses capability-gated host APIs (`schema:read`, `content:read`,
@@ -26,6 +22,32 @@ model subscription. Planned package: `@dinkuskit/pi-durable` (plugin slug
      core CMS content or any installed DinkusKit plugins (`Commerce`,
      `Payments`, `Ship`) without sandbox plugin-to-plugin coupling.
 
+## Reconnecting an experimental installation
+
+The plugin ID changed from `dinkus-pi-durable` to `dinkus-pi`. The new
+plugin starts in setup. Settings, pending approvals and active turns in
+the old plugin do not transfer automatically. Finish any outstanding
+work in the old plugin first.
+
+To keep the existing Worker data, keep the original Worker and its Durable
+Object namespace. Open the new Pi setup page as an administrator, enter the
+original Worker URL, configure access again and choose the model and
+collections. Start in read-only mode. Reload the page and verify the
+endpoint before retiring the old plugin. Sign in again if prompted.
+
+The new deployment name `dinkus-pi-worker` creates a separate installation.
+It starts empty even though the SQLite migration and object class are
+unchanged. If the new setup fails, keep the original Worker and reopen the
+old plugin with its original settings. No data migration runs during setup.
+
+## Optional clients
+
+The store admin is the primary interface on desktop and mobile browsers.
+A future [Pi Roam plugin](https://docs.earendil.com/pi/latest/roam) can live
+in `roam/` in this repository. It would open the same store-owned work through
+the store's permissions. Keep its dependencies and build separate so installing
+the EmDash plugin never requires Roam.
+
 ## Verification
 
 ```sh
@@ -35,4 +57,6 @@ npm run verify:quick
 
 ## Status
 
-Public runnable plugin scaffold (`0.0.0`, `private: true`). MIT.
+Unpublished scaffold (`0.0.0`, `private: true`). The Worker records incoming
+turns. End-to-end agent execution, saved draft approvals and the optional
+Roam client are still planned. MIT.

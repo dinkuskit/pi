@@ -13,11 +13,11 @@ const artifact = await bundlePlugin({ dir: resolve("."), outDir: resolve(directo
 execFileSync("tar", ["-xf", artifact.tarballPath, "-C", extracted]);
 const backend = await readFile(resolve(extracted, "backend.js"));
 const manifest = JSON.parse(await readFile(resolve(extracted, "manifest.json"), "utf8"));
-if (manifest.id !== "dinkus-pi-durable") {
+if (manifest.id !== "dinkus-pi") {
   throw new Error(`unexpected plugin id ${manifest.id}`);
 }
 if (manifest.routes.some(route => route.public)) {
-  throw new Error("the Pi Durable plugin must not expose unauthenticated public routes by default");
+  throw new Error("the DinkusKit Pi plugin must not expose unauthenticated public routes by default");
 }
 console.log([
   "registry_bundle=pass",

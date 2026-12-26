@@ -1,6 +1,6 @@
 # Agent Contract
 
-This public repository owns `@dinkuskit/pi-durable` (`dinkus-pi-durable`), the
+This public repository owns `@dinkuskit/pi` (`dinkus-pi`), the
 open-source EmDash plugin that bolts a serverless Pi Durable agent
 (`@earendil-works/pi-durable` + `@mariozechner/pi-agent-core` on Cloudflare
 Workers & Durable Objects) next to an EmDash CMS site with BYO Pi subscriptions.
@@ -24,7 +24,7 @@ Assume every committed byte is immediately public.
 ## Architectural invariants
 
 - **Two-part split (Sandboxed Registry Plugin + Companion Durable Object Worker):**
-  - The EmDash Registry plugin (`src/plugin.ts`, slug `dinkus-pi-durable`) runs
+  - The EmDash Registry plugin (`src/plugin.ts`, slug `dinkus-pi`) runs
     inside EmDash's capability-gated isolate (`< 128 KiB` `backend.js` cap,
     Block Kit UI only) and acts as the setup surface, draft patch bridge
     (`admin.editor-draft:read` / `admin.editor-draft:patch`), and
@@ -44,6 +44,6 @@ Assume every committed byte is immediately public.
 
 - Public scaffold (`0.0.0`, `"private": true`). Keep out of the DinkusKit v1
   store launch critical path (`Commerce`, `Payments`, `Ship`).
-- Run `bin/verify-pi-durable quick` before every commit.
+- Run `bin/verify-pi quick` before every commit.
 - Do not publish to npm, list in an EmDash marketplace or registry, deploy,
   merge, or mutate a production site without explicit owner approval.

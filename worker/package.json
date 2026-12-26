@@ -1,9 +1,9 @@
 {
-  "name": "@dinkuskit/pi-durable-worker",
+  "name": "@dinkuskit/pi-worker",
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "1-Click Cloudflare Worker + Durable Object companion for @dinkuskit/pi-durable",
+  "description": "1-Click Cloudflare Worker + Durable Object companion for @dinkuskit/pi",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy"
