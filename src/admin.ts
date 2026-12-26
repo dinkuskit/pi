@@ -283,6 +283,7 @@ async function loadPendingVersioned(
   // Unbound sessions belong only to an unchanged legacy setup. Both device
   // and PKCE flows check this before contacting their provider.
   if (!session || session.workerBinding !== connection.workerBinding) return null;
+  if ((session.generation ?? 0) <= authGeneration(connection.subscriptionAuth)) return null;
   return { session, revision: row.revision };
 }
 
@@ -474,9 +475,13 @@ async function mutateKey<T>(
   return "unavailable";
 }
 
-async function allocateGeneration(ctx: PluginContext): Promise<number | null> {
+async function allocateGeneration(
+  ctx: PluginContext,
+  connection: PiDurableConnection,
+  pending: PendingOAuthSession | null,
+): Promise<number | null> {
   // Older builds could store an epoch value while leaving the counter behind.
-  const floor = authGeneration((await loadConnection(ctx))?.subscriptionAuth);
+  const floor = Math.max(authGeneration(connection.subscriptionAuth), pending?.generation ?? 0);
   let issued = 0;
   const result = await mutateKey<number>(ctx, "oauth_generation", current => {
     if (current !== null && !Number.isSafeInteger(current)) return "keep";
@@ -491,22 +496,28 @@ async function deletePendingRevision(ctx: PluginContext, revision: string | null
   await ctx.kv.compareAndDelete("pending_oauth", revision);
 }
 
-async function beginOAuth(
+async function savePendingOAuth(
   ctx: PluginContext,
   connection: PiDurableConnection,
+  generation: number | null,
   session: Omit<PendingOAuthSession, "generation">,
 ): Promise<PendingOAuthSession | null> {
-  const generation = await allocateGeneration(ctx);
-  if (generation === null) return null;
+  if (!ctx.kv || generation === null) return null;
+  // The request started before the provider call. A late response cannot
+  // recreate a superseded session, even if the newer attempt was cancelled.
+  const row = await ctx.kv.getVersioned<PendingOAuthSession>("pending_oauth");
+  const current = await loadConnection(ctx);
+  if (!current || current.workerBinding !== connection.workerBinding ||
+      authGeneration(current.subscriptionAuth) >= generation ||
+      await ctx.kv.get<number>("oauth_generation") !== generation) return null;
   const next: PendingOAuthSession = { ...session, generation, workerBinding: connection.workerBinding };
-  const stored = await mutateKey<PendingOAuthSession>(ctx, "pending_oauth", current =>
-    (current?.generation ?? 0) > generation ? "keep" : next,
-  );
-  return stored === "stored" ? next : null;
+  const stored = await ctx.kv.compareAndSet("pending_oauth", row?.revision ?? null, next);
+  return stored.applied ? next : null;
 }
 
 function authGeneration(auth: PiDurableConnection["subscriptionAuth"] | undefined): number {
-  return typeof auth?.generation === "number" && Number.isFinite(auth.generation) ? auth.generation : 0;
+  // Unversioned settings precede legacy sessions (0) and all new attempts (1+).
+  return typeof auth?.generation === "number" && Number.isFinite(auth.generation) ? auth.generation : -1;
 }
 
 function withoutClaim(
@@ -568,10 +579,9 @@ async function finishOAuth(
   if (!latest || latest.revision !== pendingRevision) {
     return { status: "stale", connection };
   }
-  // An older pending session cannot supersede an already versioned sign-in.
-  const generation = pending.generation ?? (authGeneration(connection.subscriptionAuth) > 0
-    ? 0
-    : await allocateGeneration(ctx));
+  // Never assign a new attempt number at completion. The conditional write
+  // compares this one against the latest settings on every retry.
+  const generation = pending.generation ?? 0;
   const saved = await writeSubscription(
     ctx,
     connection,
@@ -1860,6 +1870,17 @@ export async function piDurableAdmin(
     );
   }
 
+  let attempt: number | null = null;
+  if (isAdmin && event.type === "block_action" && [
+    "start_oauth_openai", "start_oauth_xai", "start_oauth_muse", "start_oauth_anthropic",
+  ].includes(event.action_id)) {
+    attempt = await allocateGeneration(ctx, connection, pendingOAuth);
+    if (attempt === null) {
+      return workspacePage(connection, collections, proposals, activeTurn, isAdmin, undefined,
+        { type: "error", message: "Could not start a sign-in. Try again." }, pendingOAuth, 1);
+    }
+  }
+
   if (event.type === "block_action" && event.action_id === "start_oauth_openai" && isAdmin) {
     try {
       const resp = await pluginFetch(ctx, "https://auth.openai.com/api/accounts/deviceauth/usercode", {
@@ -1884,7 +1905,7 @@ export async function piDurableAdmin(
         intervalSeconds: Number(json.interval) || 5,
         createdAt: new Date().toISOString(),
       };
-      const storedOAuth = await beginOAuth(ctx, connection, nextOAuth);
+      const storedOAuth = await savePendingOAuth(ctx, connection, attempt, nextOAuth);
       if (!storedOAuth) {
         return workspacePage(
           connection,
@@ -1963,7 +1984,7 @@ export async function piDurableAdmin(
         intervalSeconds: json.interval ?? 5,
         createdAt: new Date().toISOString(),
       };
-      const storedOAuth = await beginOAuth(ctx, connection, nextOAuth);
+      const storedOAuth = await savePendingOAuth(ctx, connection, attempt, nextOAuth);
       if (!storedOAuth) {
         return workspacePage(
           connection,
@@ -2041,7 +2062,7 @@ export async function piDurableAdmin(
         intervalSeconds: json.interval ?? 5,
         createdAt: new Date().toISOString(),
       };
-      const storedOAuth = await beginOAuth(ctx, connection, nextOAuth);
+      const storedOAuth = await savePendingOAuth(ctx, connection, attempt, nextOAuth);
       if (!storedOAuth) {
         return workspacePage(
           connection,
@@ -2108,7 +2129,7 @@ export async function piDurableAdmin(
       intervalSeconds: 0,
       createdAt: new Date().toISOString(),
     };
-    const storedOAuth = await beginOAuth(ctx, connection, nextOAuth);
+    const storedOAuth = await savePendingOAuth(ctx, connection, attempt, nextOAuth);
     if (!storedOAuth) {
       return workspacePage(
         connection,
@@ -2468,7 +2489,7 @@ export async function piDurableAdmin(
         1,
       );
     }
-    const generation = await allocateGeneration(ctx);
+    const generation = await allocateGeneration(ctx, connection, pendingOAuth);
     const saved = await writeSubscription(
       ctx,
       connection,

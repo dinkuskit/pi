@@ -1410,6 +1410,91 @@ test("a note entered during a model call survives alongside the response", async
   assert.match(JSON.stringify(reload.blocks), /Model reply/);
 });
 
+test("a legacy sign-in can finish only before the first versioned credential is saved", async () => {
+  for (const replace of [true, false]) {
+    const exchange = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    const host = connectedHost({ workerToken: "default" }, {
+      initialKv: { pending_oauth: {
+        providerId: "xai", flow: "device_code", deviceCode: "legacy",
+        verificationUri: "https://example.test", userCode: "sample",
+      } },
+      httpFetch: async () => { started.resolve(); return exchange.promise; },
+    });
+    const poll = admin(host.route({ type: "block_action", action_id: "poll_oauth_device" }), host.ctx);
+    await started.promise;
+    if (replace) await saveKey(host, "newer");
+    exchange.resolve(Response.json({ access_token: "older", expires_in: 3600 }));
+    const result = await poll;
+    const auth = JSON.parse(await host.ctx.settings.get("connection")).subscriptionAuth;
+    if (replace) {
+      assert.equal(auth.apiKey, "newer");
+      assert.equal(auth.access, undefined);
+      assert.equal(result.toast.type, "error");
+    } else {
+      assert.equal(auth.access, "older");
+      assert.equal(result.toast.type, "success");
+    }
+  }
+});
+
+test("late device codes cannot displace a newer sign-in or reappear after setup changes", async () => {
+  for (const action of ["start_oauth_xai", "start_oauth_muse", "start_oauth_openai"]) {
+    for (const change of ["same", "token", "token-only", "cancel-newer"]) {
+      const started = Promise.withResolvers();
+      const response = Promise.withResolvers();
+      const host = connectedHost({}, {
+        httpFetch: async () => { started.resolve(); return response.promise; },
+      });
+      const block = action_id => admin(host.route({ type: "block_action", action_id }), host.ctx);
+      const old = block(action);
+      await started.promise;
+      if (change.startsWith("token")) {
+        const settings = JSON.parse(await host.ctx.settings.get("connection"));
+        await admin(host.route({ type: "form_submit", action_id: "save_connection",
+          values: { ...settings, workerToken: "changed" } }), host.ctx);
+      }
+      if (change !== "token-only") {
+        await block("start_oauth_anthropic");
+        assert.equal((await host.ctx.kv.get("pending_oauth")).providerId, "anthropic");
+        if (change === "cancel-newer") await block("cancel_oauth");
+      }
+      const before = await host.ctx.kv.get("pending_oauth");
+      response.resolve(Response.json({ device_code: "old", device_auth_id: "old", user_code: "old" }));
+      const late = await old;
+      assert.deepEqual(await host.ctx.kv.get("pending_oauth"), before, action + " " + change);
+      assert.equal(late.toast.type, "error");
+    }
+  }
+});
+
+test("a key supersedes a pending session even if the old generation counter is missing", async () => {
+  let calls = 0;
+  const host = connectedHost({ workerToken: "default" }, {
+    initialKv: { pending_oauth: {
+      providerId: "xai", flow: "device_code", deviceCode: "previous", generation: 12,
+      verificationUri: "https://example.test",
+    } },
+    httpFetch: async () => { calls++; return Response.json({ access_token: "old" }); },
+  });
+  await saveKey(host, "current");
+  await admin(host.route({ type: "block_action", action_id: "poll_oauth_device" }), host.ctx);
+  const auth = JSON.parse(await host.ctx.settings.get("connection")).subscriptionAuth;
+  assert.equal(auth.generation, 13);
+  assert.equal(auth.apiKey, "current");
+  assert.equal(calls, 0);
+});
+
+test("a failed attempt reservation stops before the provider is contacted", async () => {
+  let calls = 0;
+  const host = connectedHost({}, { httpFetch: async () => { calls++; return Response.json({}); } });
+  host.ctx.kv.compareAndSet = async () => ({ applied: false });
+  const page = await admin(host.route({ type: "block_action", action_id: "start_oauth_xai" }), host.ctx);
+  assert.equal(page.toast.type, "error");
+  assert.equal(calls, 0);
+  assert.equal(await host.ctx.kv.get("pending_oauth"), null);
+});
+
 test("a pending sign-in cannot follow a changed Worker token or a replacement URL", async () => {
   const initial = {
     workerUrl: "https://one.example.test", workerToken: "first",
