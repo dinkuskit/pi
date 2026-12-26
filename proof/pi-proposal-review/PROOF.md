@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `362756dd704b8b5e7b56b0201254169a4f6e3ffe`
+Head: `7d675213d9de9b80aeba1e49f46c6d1529e3182f`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -11,8 +11,8 @@ copies and a change to the meaning of Meta sign-in fields.
 
 ## What passed
 
-- `bin/verify-pi quick` ran type checking, the registry build and 66 passing
-  tests with Node 24.22.1. The backend bundle was 49,558 bytes.
+- `bin/verify-pi quick` ran type checking, the registry build and 70 passing
+  tests with Node 24.22.1. The backend bundle was 50,673 bytes.
 - [Admin tests](../../tests/admin.test.mjs) exercised the compiled plugin
   against versioned store fixtures. Two competing reviews saved one
   decision. Rejecting every write did not show success. Losing a response
@@ -98,6 +98,16 @@ regression suite checks exceptions, HTTP 408 and 504, empty streams and
 partial streams. Each left one unconfirmed request after reload with
 no second dispatch. Complete replies and an explicit HTTP 401 refusal
 kept their respective completed and failed states.
+
+Worker copies request redirect refusal. A simulated refusal left the
+local save intact. Overlapping prompt tests checked both reply orders.
+The first browser received its answer and the second task kept its state.
+
+Live inference needs useful rejection messages so an operator knows
+whether to sign in again, check billing or choose a model. Tests verify
+those categories on the page and after reload, including the last Codex
+rejection, without saving raw provider text. A billing refusal, cleared
+task or disconnected store stopped further model attempts.
 
 ## Repeat the upgrade
 
