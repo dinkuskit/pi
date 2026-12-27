@@ -298,7 +298,6 @@ export async function withStore(turn, run) {
         createdAt: new Date(),
       });
       assert.equal(reply.success, true, reply.error?.message);
-      if (reply.data.error) throw new Error(reply.data.error);
       return reply.data;
     };
     await run({ db, suggest, disconnect: () => configure(null), pluginId, checksum });

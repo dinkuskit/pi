@@ -68,6 +68,9 @@ of them on the server. Resolve current permissions on every operation.
    The adapter reads the exact HomeOpener and sends only its headline and
    a fresh request ID to the authenticated `POST suggest/headline` route.
    Pi uses that editor's current provider. It cannot save or publish.
+   Return the route response intact to the adapter. Show its safe error
+   message for a failed or unconfirmed request. If delivery is unconfirmed,
+   check with the provider before retrying. Never retry automatically.
 2. Keep the returned Proposal reference, then call `link(ref)`. Retry a
    failed link with that reference. Calling `propose` again generates a
    new suggestion and may consume more quota.

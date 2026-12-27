@@ -17,20 +17,24 @@ or real merchant onboarding was tested.
 
 ## Results
 
-- The plugin and companion suites passed 72 and 34 tests respectively.
-  The Registry backend measured 44,822 bytes against a 131,072-byte limit.
-- The first live run observed `openai-codex/gpt-6.3-astra` and one completed
-  reply, “Make yourself at home and find what you need”. The human review
+- The plugin and companion suites passed 75 and 34 tests respectively.
+  The Registry backend measured 45,047 bytes against a 131,072-byte limit.
+- The live run after the provider error repair observed `openai-codex/gpt-6.3-astra` and one completed
+  reply, “Come on in and find what you need for everyday life”. The human review
   created no draft. After the test disconnected Pi, the same suggestion
   was available for comparison and preview without retyping.
 - Saving wrote only the keyed headline. Repeating a failed project link
   opened the original saved revision on the laptop without a second save.
-  Both contexts resolved `01MATVFNXNWK1BQFVSB19R70JN`. The page title
+  Both contexts resolved `01MATW7RSB5S7MADP0KB693RBR`. The page title
   and published revision stayed unchanged.
 - The tests also checked revoked permissions, stale selections, concurrent
   reviews, a blocked save with native co-editing, removal of the card and
   project link, and an independent manual draft. The first draft remained
   readable as history.
+- Regression tests covered sign-in, billing, model access, rate limits,
+  truncated text and disconnected providers. A lost reply preserved the
+  duplicate-delivery warning. No failed request created a proposal or
+  triggered an automatic retry. Only fixed, safe guidance reached the host.
 
 ## Reproduce
 

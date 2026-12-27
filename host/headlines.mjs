@@ -2,6 +2,13 @@
 // The host supplies site-scoped versioned storage, the authenticated actor,
 // project/entry permissions and the installed plugin's authenticated POST.
 // No content writer, publisher, provider credential or board is needed here.
+import guidance from "./turn-messages.json" with { type: "json" };
+
+const failures = new Set([...Object.values(guidance.failures), guidance.outputLimit, guidance.chooseProvider, guidance.incomplete]);
+function unconfirmed() {
+  return Object.assign(new Error(guidance.unconfirmed), { status: "unconfirmed" });
+}
+
 const key = "store-home-opener";
 const id = (value) => typeof value === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
 function check(ok, message = "Proposal unavailable") {
@@ -77,11 +84,22 @@ export function headlineProposals({ storeId, actorId, storage, authorize, open, 
         // The response belongs to this invocation. Never consult a shared chat
         // turn, board position, or the bounded list of recent decisions.
         await current("request", target, proposalRef);
-        const result = await suggest({ requestId: proposalRef.id, before });
+        check(typeof suggest === "function", "Connect Pi to request a headline");
+        let result;
+        try {
+          result = await suggest({ requestId: proposalRef.id, before });
+        } catch {
+          // The route may have run even if its reply never reached the host.
+          throw unconfirmed();
+        }
+        await current("request", target, proposalRef);
+        if (result?.requestId !== proposalRef.id || result.actor !== actorId) throw unconfirmed();
+        if (result.status === "failed" && failures.has(result.error)) {
+          throw Object.assign(new Error(result.error), { status: "failed" });
+        }
+        if (result.status !== undefined || result.error !== undefined) throw unconfirmed();
         check(
-          result?.requestId === proposalRef.id &&
-            result.actor === actorId &&
-            typeof result.model === "string" &&
+          typeof result.model === "string" &&
             result.model.length > 0 &&
             result.model.length <= 256,
         );
@@ -94,7 +112,6 @@ export function headlineProposals({ storeId, actorId, storage, authorize, open, 
             !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(headline) &&
             headline !== before,
         );
-        await current("request", target, proposalRef);
         const value = {
           status: "ready",
           proposalRef,

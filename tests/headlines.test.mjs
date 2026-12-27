@@ -175,3 +175,55 @@ test("historical proposals stay readable without authorizing another preview", a
   await assert.rejects(pi.alternative(ref));
   await assert.rejects(pi.review(pending, "approved"));
 });
+
+test("headline failures preserve safe Pi guidance without saving or retrying", async () => {
+  for (const [reason, guidance, status = "failed"] of [
+    ["billing", /billing and usage limits/],
+    ["auth", /sign-in/],
+    ["renew", /prompt was not sent/],
+    ["timeout", /time ran out/],
+    ["access", /access to the selected model/],
+    ["limit", /rate limit/],
+    ["constructor", /may have received/, "unconfirmed"],
+    ["unknown", /may have received/, "unconfirmed"],
+  ]) {
+    const { state, rows, make } = fixture();
+    state.result = { status: "failed", reason, reply: "private detail", error: "private detail" };
+    await assert.rejects(make().request(target), (error) => {
+      assert.equal(error.status, status);
+      assert.match(error.message, guidance);
+      assert.doesNotMatch(error.message, /private detail/);
+      return true;
+    });
+    assert.equal(rows.size, 0);
+    assert.equal(state.calls, 1);
+  }
+});
+
+test("lost or untrusted responses warn about duplicate delivery without exposing diagnostics", async () => {
+  const { make, rows, state } = fixture();
+  for (const suggest of [
+    async () => { throw new Error("private detail"); },
+    async ({ requestId }) => ({ requestId, actor: "u1", status: "failed", error: "private detail" }),
+    async () => ({ requestId: "wrong", actor: "u1", status: "failed", error: "Check your sign-in under Providers." }),
+  ]) {
+    await assert.rejects(make({ suggest }).request(target), {
+      status: "unconfirmed",
+      message: "The provider may have received this prompt. Check before retrying to avoid sending it twice.",
+    });
+  }
+  state.during = () => { throw new Error("private detail"); };
+  await assert.rejects(make().request(target), { status: "unconfirmed", message: /may have received/ });
+  assert.equal(state.calls, 1);
+  assert.equal(rows.size, 0);
+});
+
+test("an incomplete answer and a missing connection are confirmed failures", async () => {
+  const { make, rows, state, host } = fixture();
+  state.result = { status: "interrupted", reply: "private partial output" };
+  await assert.rejects(make().request(target), { status: "failed", message: "No complete alternative available" });
+  host.stored.clear();
+  await assert.rejects(make().request(target), { status: "failed", message: /Choose a provider/ });
+  assert.equal(state.calls, 1);
+  assert.equal(rows.size, 0);
+});
