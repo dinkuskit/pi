@@ -369,6 +369,20 @@ test("an administrator can share API billing but cannot share a subscription", a
   }
 });
 
+test("a shared OpenAI connection requires a store API key and remains removable", async t=>{
+  const {call}=worker(t,()=>assert.fail("Unexpected request"));
+  const store={scope:"store",manageStore:true};
+  const start={...store,action:"start",providerId:"openai",revision:"initial"};
+  for (const secret of ["synthetic-personal-login","sk-"," sk-fixture","sk-fixture\nvalue"]) {
+    assert.equal((await call({...start,secret})).ok,false);
+    assert.equal((await call({action:"list",...store})).active,undefined);
+  }
+  const saved=await call({...start,secret:"sk-synthetic-fixture"});
+  assert.equal(saved.active?.authType,"api_key");
+  assert.equal((await call({action:"list",actor:"second",scope:"store"})).active?.id,saved.active.id);
+  assert.equal((await call({...store,action:"logout",revision:saved.revision})).active,undefined);
+});
+
 test("a revoked native subscription stops before model dispatch with sign-in guidance", async t => {
   let attempts=0;
   let sent=0;
@@ -543,6 +557,10 @@ test("two EmDash users keep separate choices and must opt into shared API billin
   assert.ok(!(await load(editor)).includes("anthropic/"+model));
   assert.equal(form(await click(editor,"pi_store_list"),"pi-api-provider"),undefined);
   const shared=await click(owner,"pi_store_list");
+  const openai=form(await submit(owner,form(shared,"pi-api-provider"),{providerId:"openai"}),"pi-api-key");
+  const refused=await submit(owner,openai,{secret:"synthetic-personal-login"},true);
+  assert.match(JSON.stringify(refused[1]),/store-owned OpenAI API key/);
+  assert.doesNotMatch(JSON.stringify(refused),/synthetic-personal-login/);
   const storeKey=form(await submit(owner,form(shared,"pi-api-provider"),{providerId:"openrouter"}),"pi-api-key");
   await submit(editor,storeKey,value,true);
   const sample=id=>({proposalId:id, model:"test", collection:"pages",entryId:"about",summary:"change "+id,

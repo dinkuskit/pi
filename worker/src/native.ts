@@ -1,4 +1,4 @@
-import { isClaudeSubscription, type ProviderView, type Scope } from "./provider";
+import { isClaudeSubscription, isStoreKey, type ProviderView, type Scope } from "./provider";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { registerLazyOAuthFlows } from "@earendil-works/pi-ai/lazy-oauth";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
@@ -38,6 +38,9 @@ function personalKey(id: string) {
 
 const invalid = { ok: false } as const;
 type Grant = { id: string; providerId: string; credential: Credential };
+function shareable({ providerId, credential }: Grant): boolean {
+  return credential.type === "api_key" && !personalKey(providerId) && isStoreKey(providerId, credential.key);
+}
 type RecordState = { revision: string; grant?: Grant };
 type Attempt = {
   actor: string; controller: AbortController; id: string; deadline: number;
@@ -224,7 +227,7 @@ export class NativePi {
         account: p.auth.oauth.name, subscription: p.auth.oauth.isSubscription === true,
       } : {}),
     }));
-    const restricted = scope === "store" && grant && personalKey(grant.providerId);
+    const restricted = scope === "store" && grant && !shareable(grant);
     const catalog = grant && !restricted ? await available(models, grant.providerId) : undefined;
     const active = grant && {
       id: grant.id, label: models.getProvider(grant.providerId)?.name ?? grant.providerId, providerId: grant.providerId,
@@ -266,7 +269,9 @@ export class NativePi {
       }
       if (typeof input.prompt !== "string" || !input.prompt.trim() || input.prompt.length > 500 ||
           typeof input.system !== "string") return invalid;
-      if (this.keyLimit(grant.providerId)) return { ...receipt, status: "failed", reason: "access" };
+      if ((scope === "store" && !shareable(grant)) || this.keyLimit(grant.providerId)) {
+        return { ...receipt, status: "failed", reason: "access" };
+      }
       const models = runtime(this.store(key, grant.id));
       const model = (await available(models, grant.providerId))?.find(m => m.id === input.model);
       if (!model || this.state(key).grant?.id !== grant.id) {
@@ -324,6 +329,7 @@ export class NativePi {
       this.ctx.storage.kv.put(key, { revision: crypto.randomUUID(), grant });
     } else if (pending) return invalid;
     else if (action === "start" && !grant && typeof providerId === "string") {
+      if (scope === "store" && !isStoreKey(providerId, input.secret)) return invalid;
       if (input.secret !== undefined && (typeof input.secret !== "string" || isClaudeSubscription(input.secret))) return invalid;
       if (providerId === "github-copilot" && input.secret === undefined && input.allowModelChanges !== true) {
         return invalid;

@@ -1,6 +1,6 @@
 import type { Block } from "@emdash-cms/blocks/server";
 import type { PluginContext } from "emdash/plugin";
-import type { ProviderView, Scope } from "../worker/src/provider.js";
+import { isStoreKey, type ProviderView, type Scope } from "../worker/src/provider.js";
 import type { PiDurableConnection } from "./admin.js";
 
 export type Selection = Omit<NonNullable<ProviderView["active"]>, "models"> & { scope: Scope };
@@ -132,6 +132,7 @@ export function providerBlocks(connection: PiDurableConnection, isAdmin: boolean
     const selected = keys.find(p => p.id === providerId);
     if (!selected) throw new Error("Provider unavailable");
     blocks.push({ type: "header", text: selected.name });
+    if (view.invalidField === "storeKey") blocks.push(hint("Enter a store-owned OpenAI API key. ChatGPT sign-in is personal."));
     if (view.invalidField === "accountId") blocks.push(hint("Enter a Cloudflare account ID with 32 hexadecimal characters."));
     if (view.invalidField === "gatewayId") blocks.push(hint("Gateway ID must contain 1–64 letters, numbers, hyphens or underscores."));
     if (selected.keyLimit) {
@@ -193,6 +194,7 @@ export async function providerAction(
   const [binding, revision, target] = typeof version === "string" ? version.split(".", 3) : [];
   if (action !== "pi_list" && (!revision || binding !== connection.workerBinding)) throw new Error("Changed");
   let body: Record<string, unknown>;
+  let invalidStoreKey = false;
   const copilot = !form && action === "pi_start_github-copilot";
   const chooseKey = form && action.startsWith("pi_provider.");
   const meta = !form && action === "pi_start_meta";
@@ -214,7 +216,9 @@ export async function providerAction(
     const [owner, providerId] = JSON.parse(decodeURIComponent(target));
     if (owner !== actor || !event.values.secret.trim() || typeof providerId !== "string") throw new Error("Select a provider");
     const { accountId, gatewayId } = event.values;
-    body = { action: "start", providerId, secret: event.values.secret, revision, accountId, gatewayId };
+    invalidStoreKey = store && !isStoreKey(providerId, event.values.secret);
+    body = invalidStoreKey ? { action: "list", providerId }
+      : { action: "start", providerId, secret: event.values.secret, revision, accountId, gatewayId };
   } else if (!form && (action === "pi_logout" || action === "pi_cancel")) {
     body = { action: action.slice(3), revision };
   } else if ((!form && action === "pi_list") || (form && action.startsWith("pi_model."))) {
@@ -231,6 +235,7 @@ export async function providerAction(
     if (!view.active || view.revision !== revision || index * PAGE_SIZE >= view.active.models.length) throw new Error("Catalog changed");
     view.modelPage = index;
   }
+  if (invalidStoreKey) view.invalidField = "storeKey";
   if (chooseKey || view.invalidField) {
     const providerId = chooseKey ? event.values.providerId : body.providerId;
     if (view.active || view.pending || view.revision !== revision || typeof providerId !== "string" ||

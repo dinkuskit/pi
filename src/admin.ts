@@ -1256,7 +1256,8 @@ export async function piDurableAdmin(
       });
       if (result.status === "aborted") return failure("Settings changed. Check the current provider before continuing.");
       if (view.invalidField) return workspacePage(result.connection, collections, proposals, activeTurn, isAdmin, undefined,
-        { type: "error", message: view.invalidField === "accountId" ? "Check the Cloudflare account ID." : "Check the gateway ID." }, view, 1);
+        { type: "error", message: view.invalidField === "storeKey" ? "Check the store API key." :
+          view.invalidField === "accountId" ? "Check the Cloudflare account ID." : "Check the gateway ID." }, view, 1);
       const message = selection ? "Pi model selected." :
         event.action_id === "pi_store_logout" ? "Store API key removed." : event.action_id === "pi_logout" ? "Signed out." : "The previous model was cleared.";
       return workspacePage(result.connection, collections, proposals, activeTurn, isAdmin, undefined,

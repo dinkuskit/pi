@@ -21,7 +21,7 @@ export type ProviderView = {
   };
   pending?: { busy: boolean; url?: string; code?: string; promptId?: string; providerId?: string };
   failed?: "sign_in" | "local_callback";
-  invalidField?: "accountId" | "gatewayId";
+  invalidField?: "accountId" | "gatewayId" | "storeKey";
   modelPage?: number;
   confirmCopilot?: boolean;
   confirmMeta?: boolean;
@@ -33,4 +33,11 @@ export type ProviderView = {
 // Pi's API key login stores arbitrary text before the client inspects it.
 export function isClaudeSubscription(value: unknown): boolean {
   return typeof value === "string" && value.includes("sk-ant-oat");
+}
+
+// Pi's OpenAI Responses client treats non-API keys as personal ChatGPT
+// sign-ins. Enforce its distinction anywhere a shared key could be used.
+export function isStoreKey(provider: string, value: unknown): boolean {
+  return !isClaudeSubscription(value) &&
+    (provider !== "openai" || (typeof value === "string" && /^sk-\S+$/u.test(value)));
 }
