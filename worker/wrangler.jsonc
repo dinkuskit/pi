@@ -2,6 +2,12 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "dinkus-pi-worker",
   "main": "src/index.ts",
+  "build": { "command": "node src/prepare-pi.mjs" },
+  "alias": {
+    "@earendil-works/pi-ai/models": "./.wrangler/pi-ai/models.js",
+    "@earendil-works/pi-ai/lazy-oauth": "./.wrangler/pi-ai/lazy-oauth.js",
+    "@earendil-works/pi-ai/providers/all": "./.wrangler/pi-ai/providers/all.js"
+  },
   "compatibility_date": "2026-10-01",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": true,

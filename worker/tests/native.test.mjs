@@ -106,6 +106,46 @@ test("native xAI login, scoped status, restart and logout use only synthetic tra
   assert.deepEqual(phases, ["device","approved"]);
 });
 
+test("Codex handles UTF-8 Base64url claims in both device login and the model request", async t => {
+  // These labels put both URL-only characters into the encoded JSON.
+  const payload = Buffer.from(JSON.stringify({
+    label:"😿😾🤿", "https://api.openai.com/auth":{chatgpt_account_id:"sample-identity"},
+  })).toString("base64url");
+  assert.ok(payload.includes("-") && payload.includes("_"));
+  const requests = [];
+  const {call} = worker(t, async req => {
+    const path = new URL(req.url).pathname;
+    if (path.endsWith("/deviceauth/usercode")) return Response.json({...fixture, device_auth_id:"private-device"});
+    if (path.endsWith("/deviceauth/token")) return Response.json({authorization_code:"sample",code_verifier:"sample"});
+    if (path.endsWith("/oauth/token")) return Response.json({
+      access_token:"fixture." + payload + ".fixture",refresh_token:"private-device",expires_in:3600,
+    });
+    assert.ok(path.endsWith("/codex/responses"));
+    assert.ok(req.headers.get("chatgpt-account-id") === "sample-identity");
+    requests.push(path);
+    const item = {type:"message",role:"assistant",id:"msg_example",content:[]};
+    const events = [
+      {type:"response.created",response:{id:"example",model:"fixture"}},
+      {type:"response.output_item.added",item},
+      {type:"response.content_part.added",part:{type:"output_text",text:""}},
+      {type:"response.output_text.delta",delta:"Example reply"},
+      {type:"response.output_item.done",item:{...item,content:[{type:"output_text",text:"Example reply"}]}},
+      {type:"response.completed",response:{id:"example",model:"fixture",status:"completed"}},
+    ];
+    return new Response(events.map(e => "data: " + JSON.stringify(e) + "\n\n").join(""),
+      {headers:{"content-type":"text/event-stream"}});
+  });
+  const providerId = "openai-codex";
+  await call({action:"start",providerId,revision:"initial"});
+  const {active} = await finish(call);
+  assert.equal(active?.providerId,providerId);
+  const model = active.models[0];
+  const answer = await call({action:"turn",id:active.id,providerId,model,prompt:"Example",system:"Test"});
+  assert.equal(requests.length,1);
+  assert.equal(answer.status,"completed");
+  assert.equal(answer.reply,"Example reply");
+});
+
 const deviceMethods = [
   ["github-copilot", "/login/device/code"],
   ["meta", "/oidc/device/authorization/"],
@@ -200,7 +240,8 @@ test("only enabled Pi methods may start and a key never crosses grants", async t
   assert.equal(sends, 0);
 });
 
-for (const interrupt of [false, true]) test(interrupt ?
+for (const interrupt of [false, true, "timeout"]) test(interrupt === "timeout" ?
+  "the shared deadline preserves text received before a model stalls" : interrupt ?
   "a provider interruption retains partial output without reporting completion" :
   "one selected model receives a synthetic text turn through Pi", async t => {
   const sends = [];
@@ -216,13 +257,27 @@ for (const interrupt of [false, true]) test(interrupt ?
       {type:"message_delta", delta:{stop_reason:"end_turn"},usage:{output_tokens:2}},
       {type:"message_stop"},
     ];
+    if (interrupt === "timeout") {
+      const frame = events.slice(0,3).map(e => "event: " + e.type + "\ndata: " + JSON.stringify(e) + "\n\n").join("");
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(frame));
+          setTimeout(() => { try { controller.close(); } catch {} }, 4000).unref();
+        },
+      });
+      return new Response(stream, {headers:{"content-type":"text/event-stream"}});
+    }
     if (interrupt) events.splice(3, 3, {type:"error",error:{type:"api_error",message:"sample-identity"}});
     return new Response(events.map(value => "event: " + value.type + "\ndata: " + JSON.stringify(value) + "\n\n").join(""),
       {headers: {"content-type":"text/event-stream"}});
   });
   const start = await call({action:"start",providerId:"anthropic",revision:"initial",secret:"sample-api-key"});
   const model = start.active.models[0];
-  const response = await call({action:"turn", id:start.active.id, providerId:"anthropic", model, prompt:"Example", system:"Test"});
+  const before = Date.now();
+  const response = await call({action:"turn", id:start.active.id, providerId:"anthropic", model, prompt:"Example", system:"Test",
+    ...(interrupt === "timeout" ? {deadlineAt:before + 750} : {}),
+  });
+  if (interrupt === "timeout") assert.ok(Date.now() - before < 3500);
   assert.deepEqual(sends,[model]);
   assert.equal(response.status,interrupt ? "interrupted" : "completed");
   assert.equal(response.reply,"Draft saved");
@@ -471,6 +526,26 @@ test("personal and store keys have independent grants, ownership and revocation"
   assert.equal((await call({...turn,scope:"store",id:store.active.id})).reason,"auth");
   assert.equal((await call({action:"list"})).active.id,personal.active.id);
   assert.equal(sent,0);
+});
+
+test("an expired turn skips dispatch even if a catalog refresh consumes the remaining time", async t => {
+  const requests = [];
+  const {call} = worker(t, async req => {
+    const path = new URL(req.url).pathname;
+    requests.push(path);
+    if (path !== "/v1/config") return Response.json({}, {status:403});
+    if (requests.length > 1) await new Promise(resolve => setTimeout(resolve, 600));
+    return Response.json({baseUrl:"https://example.test", models:[
+      {id:"allowed-chat", name:"Approved", input:["text"], cost:{}, contextWindow:8192, maxTokens:2048, reasoning:false},
+    ]});
+  });
+  const providerId = "radius";
+  const page = await call({action:"start", providerId, revision:"initial", secret:"sample-api-key"});
+  const turn = {action:"turn", id:page.active.id, providerId, model:"allowed-chat", prompt:"Example", system:"Test"};
+  assert.equal((await call({...turn, deadlineAt:Date.now()-1})).reason,"timeout");
+  assert.deepEqual(requests,["/v1/config"]);
+  assert.equal((await call({...turn, deadlineAt:Date.now()+300})).reason,"timeout");
+  assert.deepEqual(requests,["/v1/config","/v1/config"]);
 });
 
 test("Pi refreshes only the selected dynamic catalog and rechecks it before dispatch", async t => {

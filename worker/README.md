@@ -11,6 +11,19 @@ After a Pi upgrade, run the bundled tests to check the new catalog and
 any changes to Pi’s interactive prompts. See the
 [provider guide](../README.md#how-the-provider-list-works).
 
+Wrangler runs [prepare-pi.mjs](src/prepare-pi.mjs) to stage the pinned
+package under .wrangler and use it for the three runtime imports. Until
+[Pi #12912](https://github.com/earendil-works/pi/issues/12912) is fixed,
+the build corrects the two Codex payload decoders in that copy. A Pi version
+change stops the build for review. Once Pi handles Base64url on both paths,
+remove the build command, aliases and script together. Keep the bundled
+login and model request test.
+
+EmDash starts a 25-second deadline at route entry. Provider discovery and
+generation share the remaining time, leaving a margin in the default
+30-second route for saving replies. Expiry before sending is safe to retry.
+If a stream stops after sending, check for a partial reply before retrying.
+
 The plugin derives the editor ID and administrator role from the EmDash
 route. Keep the Worker bearer private. It authorizes these assertions for
 the whole store. Anyone who controls the Worker or the bearer is trusted.

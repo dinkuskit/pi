@@ -1194,6 +1194,7 @@ test("one request uses the selected Pi model, keeps its reported model, and fits
     const body = JSON.parse(init.body);
     assert.equal(body.model,"fixture");
     assert.equal(body.action,"turn");
+    assert.ok(body.deadlineAt > Date.now() && body.deadlineAt <= Date.now() + 25_000);
     return Response.json({ok:true,scope:"personal",binding,id:"current",model:"fixture",responseModel:"fixture-resolved",status:"completed",reply:"Answer"});
   }});
   const calls = meterPrompt(host);
@@ -1217,7 +1218,7 @@ test("mismatched turn receipts cannot confirm or display an answer", async () =>
 test("safe guidance and truncated text survive reload without raw errors or replay", async () => {
   for (const [status, reason, reply, expected] of [
     ["failed","renew","",/prompt was not sent/],["failed","auth","",/sign-in/],["failed","billing","",/billing/],["failed","access","",/access/],
-    ["failed","limit","",/rate limit/],["truncated",undefined,"",/shorter response/],
+    ["failed","timeout","",/prompt was not sent/],["failed","limit","",/rate limit/],["truncated",undefined,"",/shorter response/],
     ["truncated",undefined,"A partial reply",/A partial reply/],
   ]) {
     let calls=0;

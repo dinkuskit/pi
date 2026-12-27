@@ -123,10 +123,9 @@ UI and Worker with Pi and exercise both device and copy-code sign-in.
   supports classification, when Azure needs a Worker resource name,
   or when Pi’s Bedrock adapter cannot enforce the Worker’s request
   checks. These providers remain visible in the catalog.
-- Pi 1.11.0 can reject some otherwise valid Codex account responses
-  when their encoded payload uses URL-specific characters. Device-code
-  tests here cover starting and cancelling sign-in. They do not establish
-  that every account can complete it.
+- Codex uses Pi’s device sign-in. The [Worker build](worker/README.md)
+  corrects how Pi 1.11.0 reads Base64url account data during sign-in
+  and when sending a prompt. Both paths have offline tests.
 - The separate OpenAI and OpenRouter browser flows need local callbacks.
   The terminal registers Google AI Ultra with an additional OAuth client.
   If Pi cannot start a local listener, the panel explains how to use

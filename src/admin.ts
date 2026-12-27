@@ -301,7 +301,7 @@ const UNCONFIRMED: TurnResult = {
 
 async function executeModelTurn(
   ctx: PluginContext, connection: PiDurableConnection, actor: string, prompt: string,
-  collections: Array<{ slug: string; label: string }>,
+  collections: Array<{ slug: string; label: string }>, deadlineAt: number,
 ): Promise<TurnResult> {
   const provider = connection.provider;
   if (!provider) return { status: "running", reply: "Saved locally. Connect a provider to send a prompt." };
@@ -309,12 +309,13 @@ async function executeModelTurn(
   const system = `You are Pi Assistant in EmDash. Answer in text. Collections: ${collections.map(c => c.slug).join(", ")}. Enabled panels: ${connection.enabledCollections.join(", ")}. Authority: ${connection.authorityMode}.`;
   try {
     const result = await callPi(ctx, connection, actor, {
-      action: "turn", prompt, system, providerId: provider.providerId, id: provider.id, model,
+      action: "turn", prompt, system, deadlineAt, providerId: provider.providerId, id: provider.id, model,
     }, provider.scope);
     if (result.id !== provider.id || result.model !== model) return UNCONFIRMED;
     if (result.status === "failed") {
       const reason = result.reason;
       const reply = reason === "renew" ? "Pi could not renew your sign-in. The prompt was not sent. Sign out and reconnect under Providers." :
+        reason === "timeout" ? "The prompt was not sent because time ran out. Try again." :
         reason === "auth" ? "Check your sign-in under Providers." :
         reason === "billing" ? "Check your provider’s billing and usage limits." :
         reason === "access" ? "Check your access to the selected model." :
@@ -1042,6 +1043,9 @@ export async function piDurableAdmin(
   route: SandboxedRouteContext,
   ctx: PluginContext,
 ): Promise<BlockResponse> {
+  // EmDash budgets 30s for the whole route. Give reservation and
+  // generation 25s, leaving time for the return trip and saving the reply.
+  const deadlineAt = Date.now() + 25_000;
   const role = route.user?.role ?? 0;
   if (role < EDITOR) {
     return {
@@ -1409,7 +1413,7 @@ export async function piDurableAdmin(
       ).catch(() => "unavailable");
       return taskError(reason);
     }
-    const result = await executeModelTurn(ctx, current, route.user?.id ?? "", prompt, collections);
+    const result = await executeModelTurn(ctx, current, route.user?.id ?? "", prompt, collections, deadlineAt);
     const updated: ActiveTurn = {
       ...turn,
       status: result.status,

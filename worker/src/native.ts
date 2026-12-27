@@ -17,11 +17,13 @@ function runtime(credentials: CredentialStore) {
 
 // Dynamic catalogs (e.g. Radius) can be narrower than the bundled snapshot.
 // Recheck before dispatch, using only the grant for the selected provider.
-async function available(models: ReturnType<typeof runtime>, providerId: string) {
+async function available(models: ReturnType<typeof runtime>, providerId: string, turn?: AbortSignal) {
   const provider = models.getProvider(providerId);
   if (!provider) return;
   if (provider.refreshModels) {
-    const result = await models.refresh({ providers: [providerId], signal: AbortSignal.timeout(3500) });
+    const limit = AbortSignal.timeout(3500);
+    const signal = turn ? AbortSignal.any([turn, limit]) : limit;
+    const result = await models.refresh({ providers: [providerId], signal });
     if (result.aborted || result.errors.size) return;
   }
   return models.getAvailable(providerId);
@@ -272,8 +274,18 @@ export class NativePi {
       if ((scope === "store" && !shareable(grant)) || this.keyLimit(grant.providerId)) {
         return { ...receipt, status: "failed", reason: "access" };
       }
+      // Older callers omit the deadline. Never extend a turn past 25s,
+      // even if the caller has a fast clock. Catalog and generation share it.
+      const now = Date.now();
+      if (input.deadlineAt !== undefined && !Number.isSafeInteger(input.deadlineAt)) return invalid;
+      const deadline = typeof input.deadlineAt === "number" ? Math.min(input.deadlineAt, now + 25_000) : now + 25_000;
+      const timeout = { ...receipt, status: "failed", reason: "timeout" };
+      if (deadline <= now) return timeout;
+      const signal = AbortSignal.timeout(deadline - now);
+      const expired = () => signal.aborted || Date.now() >= deadline;
       const models = runtime(this.store(key, grant.id));
-      const model = (await available(models, grant.providerId))?.find(m => m.id === input.model);
+      const model = (await available(models, grant.providerId, signal))?.find(m => m.id === input.model);
+      if (expired()) return timeout;
       if (!model || this.state(key).grant?.id !== grant.id) {
         return { ...receipt, status: "failed", reason: "access" };
       }
@@ -282,9 +294,12 @@ export class NativePi {
       const result = await models.completeSimple(model, {
         systemPrompt: input.system, messages: [{ role: "user", content: input.prompt, timestamp: Date.now() }],
       }, {
-        maxRetries: 0, signal: AbortSignal.timeout(25_000),
+        // Use Pi's HTTP stream so the final grant and deadline checks
+        // also run for models that would otherwise open a WebSocket.
+        maxRetries: 0, signal, transport: "sse",
         fetch: async (url, init) => {
           if (this.state(key).grant?.id !== grant.id) throw new Error("Provider changed");
+          if (expired()) throw new Error("Turn expired");
           sent = true;
           const response = await fetch(url, { ...init, redirect: "manual" });
           rejection = response.status === 401 ? "auth" : response.status === 402 ? "billing" :
@@ -296,6 +311,7 @@ export class NativePi {
       if (result.stopReason !== "stop" && result.stopReason !== "length") {
         // Pi wraps authentication setup failures in a terminal message.
         // Never include the error, an account identifier or a URL in a receipt.
+        if (!sent && expired()) return timeout;
         if (!sent && result.errorMessage?.startsWith(`OAuth refresh failed for ${grant.providerId}`)) {
           return { ...receipt, status: "failed", reason: "renew" };
         }
