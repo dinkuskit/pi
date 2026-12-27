@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `2ccf94328a387018a5434bb3080c178cb2062557`
+Head: `ce9a90496b4195e14637d39a8ac74a32aaf84bce`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -11,10 +11,10 @@ request implementations.
 
 ## Checks on this revision
 
-- `bin/verify-pi quick` ran type checking, the registry build and 68 passing
-  tests on Node 24.22.1. The EmDash backend was 43,479 bytes.
+- `bin/verify-pi quick` ran type checking, the registry build and 69 passing
+  tests on Node 24.22.1. The EmDash backend was 43,658 bytes.
 - After installing the Worker dependencies, `bin/verify-pi full` also ran
-  32 [bundled Worker tests](../../worker/tests/native.test.mjs) in Miniflare.
+  34 [bundled Worker tests](../../worker/tests/native.test.mjs) in Miniflare.
   The Worker was built locally using Wrangler's dry run. All provider
   traffic went to synthetic fixtures.
 - The compiled EmDash page opened the native xAI device flow, recovered
@@ -71,9 +71,11 @@ captures use a browser viewport. No physical device was involved.
 | share | 390 px | 31,038 | `8b1a4a8e31bad6a15ed64e190047e851960dfa3a579e98f13bbc874f800f7452` |
 | store | 390 px | 24,844 | `ec3ef51d1b75365b060bf9783d08d4b020cceac4aebdfb4cae5b5233b549518e` |
 | store-key | 390 px | 30,704 | `68c85b5f8e546d77e28424cd29b717b3e89da5d1e8d50b0cba4d8e9bc5c0dcc2` |
+| store-xai | 390 px | 29,282 | `14353517ba74c1b5c2771b6a33a504f6e17a53136b2d2949f05014245efa276a` |
+| store-xai | 790 px | 32,327 | `5cea86cdd38ef9a5c7c8ca98b5db5283e19efb240d48da05476d9b2a604aeb62` |
 | worker-update | 390 px | 21,433 | `eab9ac3c3636a6f987f906c1885b9f57f96368d74b435ab0db5866b112cf7a86` |
 
-[Screenshots retained from 94ba06f for the same provider forms](https://github.com/dinkuskit/dinkus-pr-assets/releases/tag/pi-pr-3-94ba06f5ed35)
+[Shared xAI form on this revision](https://github.com/dinkuskit/dinkus-pr-assets/releases/tag/pi-pr-3-ce9a90496b41) · [Earlier provider forms at 94ba06f](https://github.com/dinkuskit/dinkus-pr-assets/releases/tag/pi-pr-3-94ba06f5ed35)
 
 Updating the Worker bearer preserved access to the stored grant
 and invalidated the old form. A rejected replacement left settings intact.
@@ -130,7 +132,7 @@ the installed Worker dependencies. A separate dry run copied just
 `worker/src`, the two package files and `wrangler.jsonc` to a fresh
 directory. After `npm ci --offline --ignore-scripts --no-audit --no-fund`,
 `node_modules/.bin/wrangler deploy --dry-run --outdir dist` succeeded
-(627.00 KiB compressed). No Worker was deployed.
+(627.13 KiB compressed). No Worker was deployed.
 
 Reopening the saved copy of a 200,000-character answer after a task
 change kept the interruption or output-limit warning on both pages.
@@ -197,6 +199,20 @@ now observes one request. An independent form can dispatch the same
 text. Replaying the original after that replacement still fails.
 The eleven provider screenshots from the preceding revision rendered
 again with the same hashes. The store-key screen exercises the new guard.
+
+## Editor-specific billing and interrupted replies
+
+Three fixtures failed before this revision. The store key test accepted a
+synthetic value outside the xAI console key format. The form now explains
+that a store key is required and keeps the input empty on rejection. Both
+the EmDash form and Worker check the value. This format check applies
+only to the shared connection and cannot establish ownership.
+
+Two editors with identical shared selections now receive distinct Send
+forms. A form from the previous editor stops before task reservation or
+dispatch. A Radius fixture that ends the stream after two text deltas
+now returns the visible draft as interrupted. Its internal reasoning
+stays out of the receipt and the Worker sends only one model request.
 
 ## Codex payloads and the request deadline
 

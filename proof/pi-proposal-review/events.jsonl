@@ -28,3 +28,4 @@
 {"event": "native-account-prompts", "source": "75a7e140daa0c5a0f263a866fbe6a9d9723cb8bb", "tests": 68, "worker_tests": 28, "account_methods": 9, "worker_restart": "passed", "tlc_distinct_states": 3228}
 {"event": "openai-store-key", "source": "94ba06f5ed35f91d3c976a367141331b542efb2a", "tests": 68, "worker_tests": 29, "account_methods": 9, "worker_restart": "passed", "tlc_distinct_states": 3228}
 {"event": "codex-base64url-and-shared-deadline", "source": "2ccf94328a387018a5434bb3080c178cb2062557", "tests": 68, "worker_tests": 32, "worker_restart": "passed", "tlc_distinct_states": 3228, "provider_traffic": "simulated"}
+{"event": "partial-stream-and-editor-billing", "source": "ce9a90496b4195e14637d39a8ac74a32aaf84bce", "tests": 69, "worker_tests": 34, "worker_restart": "passed", "tlc_distinct_states": 3228, "provider_traffic": "simulated"}
