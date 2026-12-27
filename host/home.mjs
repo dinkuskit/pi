@@ -1,0 +1,55 @@
+import { headlineProposals } from "./headlines.mjs";
+
+// Site-side adapter. A project link never grants access to a proposal.
+// The caller binds a project, actor, store and read-only Design port from
+// the authenticated request. Never accept these ports from a browser.
+export function homeHeadlines({ projectId, projects, reader, ...options }) {
+  const pi = headlineProposals({
+    ...options,
+    open: (ref) => reader.open(ref),
+    authorize: async (action, design, ref) => {
+      if ((await options.authorize(action, design, ref)) !== true) return false;
+      if (action !== "read") await projects.open(projectId, design);
+      return true;
+    },
+  });
+
+  async function linked(ref) {
+    const proposal = await projects.open(projectId, ref);
+    const item = await pi.get(proposal);
+    await projects.open(projectId, item.target.design);
+    return proposal;
+  }
+
+  return {
+    async propose(design, base) {
+      const selected = await projects.open(projectId, design);
+      const view = await reader.open(selected);
+      if (view.historical || view.base !== base) throw new Error("Reopen the current Design");
+      return pi.request({
+        design: selected,
+        base,
+        before: view.headline,
+        blockKey: "store-home-opener",
+        field: "headline",
+      });
+    },
+
+    async link(ref) {
+      const item = await pi.get(ref);
+      await projects.open(projectId, item.target.design);
+      await projects.add(projectId, ref);
+    },
+
+    async review(ref, verdict) {
+      return pi.review(await linked(ref), verdict);
+    },
+
+    async option(ref, label) {
+      const { proposalRef, headline, target } = await pi.alternative(await linked(ref));
+      return { id: proposalRef.id, label, by: "Pi", headline, target };
+    },
+  };
+}
+
+export { headlineProposals };
