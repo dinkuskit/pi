@@ -1,4 +1,4 @@
-import { headlineProposals } from "./headlines.mjs";
+import { headlineProposals, heroTarget } from "./headlines.mjs";
 
 // Site-side adapter. A project link never grants access to a proposal.
 // The caller binds a project, actor, store and read-only Design port from
@@ -30,7 +30,7 @@ export function homeHeadlines({ projectId, projects, reader, ...options }) {
         design: selected,
         base,
         before: view.headline,
-        blockKey: "store-home-opener",
+        ...heroTarget(view),
         field: "headline",
       });
     },

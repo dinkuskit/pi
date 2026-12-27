@@ -227,3 +227,59 @@ test("an incomplete answer and a missing connection are confirmed failures", asy
   assert.equal(state.calls, 1);
   assert.equal(rows.size, 0);
 });
+
+const hero = { blockKey: "hero-2", blockType: "store_hero", blockVersion: 1 };
+
+test("selection binds a proposal to the same native block even when both headings match", async () => {
+  const { state, make, rows } = fixture();
+  Object.assign(state.view, hero);
+  for (const bad of [
+    { blockKey: "hero-3" }, { blockKey: "" }, { blockType: "home_opener" },
+    { blockType: undefined }, { blockVersion: 2 }, { blockVersion: undefined },
+    { field: "image" }, { field: "title" },
+  ]) {
+    await assert.rejects(make().request({ ...target, ...hero, ...bad }));
+  }
+  for (const invalid of [
+    { blockType: "other" }, { blockVersion: 2 }, { blockVersion: "1" }, { blockKey: "bad/key" },
+  ]) {
+    Object.assign(state.view, hero, invalid);
+    await assert.rejects(make().request({ ...target, ...hero, ...invalid }));
+  }
+  assert.equal(state.calls, 0);
+  Object.assign(state.view, hero);
+  state.during = () => { state.view.blockKey = "hero-3"; };
+  await assert.rejects(make().request({ ...target, ...hero }));
+  assert.equal(rows.size, 0);
+  state.during = undefined;
+  for (const blockType of ["store_hero", "home_opener"]) {
+    const fields = { ...hero, blockType };
+    Object.assign(state.view, fields);
+    const request = { ...target, ...fields };
+    const ref = await make().request(request);
+    const stored = await make().get(ref);
+    assert.deepEqual(stored.target, request);
+    state.view.blockKey = "hero-3";
+    await assert.rejects(make().review(ref, "approved"));
+    Object.assign(state.view, fields);
+    await make().review(ref, "approved");
+    assert.equal((await make().alternative(ref)).headline, stored.headline);
+    state.view.blockType = blockType === "home_opener" ? "store_hero" : "home_opener";
+    await assert.rejects(make().alternative(ref));
+    await assert.rejects(make().get(ref));
+  }
+});
+
+test("legacy proposals reopen only on the original version-one HomeOpener", async () => {
+  const { state, make } = fixture();
+  const ref = await make().request(target);
+  Object.assign(state.view, { blockKey: target.blockKey, blockType: "home_opener", blockVersion: 1 });
+  assert.deepEqual((await make().get(ref)).target, target);
+  await make().review(ref, "approved");
+  assert.equal((await make().alternative(ref)).headline, "A fresh start");
+  for (const edit of [{ blockType: "store_hero" }, { blockType: "home_opener", blockVersion: 2 },
+    { blockVersion: 1, blockKey: "different" }]) {
+    Object.assign(state.view, edit);
+    await assert.rejects(make().get(ref));
+  }
+});
