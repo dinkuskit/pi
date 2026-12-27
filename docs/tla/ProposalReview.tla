@@ -5,7 +5,7 @@
  *
  * Two devices (`d1`, `d2`) try opposite decisions ("approved" vs "rejected")
  * on the same pending proposal ("p1") via versioned compare-and-set (CAS) on
- * one shared KV ledger (`pending_proposals`). Concurrent queue updates can
+ * one shared KV ledger (`proposal_ledger`). Concurrent queue updates can
  * bump the ledger revision or evict older decisions from the bounded decision
  * history (`MaxDecisions`).
  *
@@ -58,7 +58,7 @@ Outcomes ==
     "uncertain" }
 
 VARIABLES
-  \* Versioned KV store (`pending_proposals` key)
+  \* Versioned KV store (`proposal_ledger` key)
   kvPending,         \* Subset of Proposals currently pending
   kvDecisions,       \* Newest-first sequence of decisions, capped at MaxDecisions
   kvRev,             \* Monotonic CAS revision counter

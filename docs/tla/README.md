@@ -6,8 +6,9 @@ The first decision must survive, and a device must never report success for
 a write that did not take effect.
 
 [ProposalReview.tla](ProposalReview.tla) models the design in [#3](https://github.com/dinkuskit/pi/pull/3)
-at `b663aa6`. The earlier plugin at `071306e` removed pending entries without
-saving a review. The model describes the proposed versioned ledger.
+in the `proposal_ledger` key. The earlier plugin at `071306e` removed pending
+entries without saving a review. The [admin tests](../../tests/admin.test.mjs)
+cover imports from its separate `pending_proposals` list and rollback submissions.
 It checks the protocol independently of the TypeScript implementation.
 
 Each device reads a revision and prepares a new pending list and recent

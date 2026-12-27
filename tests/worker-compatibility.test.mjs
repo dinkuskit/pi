@@ -29,7 +29,7 @@ test("reopening the original object preserves turns and provider status", async 
   `);
   const snapshot = () => [
     db.prepare("SELECT * FROM turns WHERE turn_id = 'old'").get(),
-    db.prepare("SELECT * FROM subscription_auth").all(),
+    db.prepare("SELECT provider_id, auth_type, credential_json, updated_at FROM subscription_auth").all(),
   ];
   const before = snapshot();
   const sql = {
@@ -61,4 +61,16 @@ test("reopening the original object preserves turns and provider status", async 
   assert.equal((await next.json()).turnId, "new");
   assert.equal(db.prepare("SELECT prompt FROM turns WHERE turn_id = 'new'").get().prompt, "continue");
   assert.deepEqual(snapshot(), before);
+  assert.equal(db.prepare("SELECT written_at FROM subscription_auth").get().written_at, 0);
+
+  const update = writtenAt => worker.fetch(new Request("https://example.test/auth/store", {
+    method: "POST",
+    headers: { authorization: "Bearer example" },
+    body: JSON.stringify({ providerId: "sample", credential: { example: writtenAt }, writtenAt }),
+  }), { ...env, PI_WORKER_TOKEN: "example" });
+  assert.equal((await update(10)).status, 200);
+  for (const version of [9, 10, undefined]) assert.equal((await update(version)).status, 409);
+  const latest = db.prepare("SELECT written_at, credential_json FROM subscription_auth").get();
+  assert.equal(latest.written_at, 10);
+  assert.deepEqual(JSON.parse(latest.credential_json), { example: 10 });
 });

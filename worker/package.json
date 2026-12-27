@@ -6,10 +6,12 @@
   "description": "1-Click Cloudflare Worker + Durable Object companion for @dinkuskit/pi",
   "scripts": {
     "dev": "wrangler dev",
+    "test": "node --test tests/*.test.mjs",
     "deploy": "wrangler deploy"
   },
   "dependencies": {
-    "@earendil-works/pi-durable": "^1.5.0",
+    "@earendil-works/pi-ai": "1.11.0",
+    "@earendil-works/pi-durable": "1.11.0",
     "@mariozechner/pi-agent-core": "^0.73.1"
   },
   "devDependencies": {

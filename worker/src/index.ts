@@ -8,12 +8,27 @@
 export interface Env {
   PI_AGENT: DurableObjectNamespace;
   PI_WORKER_TOKEN?: string;
+  AZURE_OPENAI_RESOURCE_NAME?: string;
+}
+
+async function readJsonBody(request: Request): Promise<Record<string, unknown> | null> {
+  try {
+    const parsed = (await request.json()) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
 }
 
 export class EmDashPiDurableAgent {
+  private native?: import("./native").NativePi;
   private readonly ctx: DurableObjectState;
 
-  constructor(ctx: DurableObjectState, _env: Env) {
+  private readonly azureConfigured: boolean;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    this.azureConfigured = !!env?.AZURE_OPENAI_RESOURCE_NAME?.trim();
     this.ctx = ctx;
     this.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS turns (
@@ -28,13 +43,38 @@ export class EmDashPiDurableAgent {
         provider_id TEXT PRIMARY KEY,
         auth_type TEXT NOT NULL,
         credential_json TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        written_at INTEGER NOT NULL DEFAULT 0
       );
     `);
+    const columns = this.ctx.storage.sql.exec(`PRAGMA table_info(subscription_auth)`).toArray();
+    const hasWrittenAt = columns.some(column => {
+      if (!column || typeof column !== "object") return false;
+      return (column as { name?: unknown }).name === "written_at";
+    });
+    if (!hasWrittenAt) {
+      this.ctx.storage.sql.exec(
+        `ALTER TABLE subscription_auth ADD COLUMN written_at INTEGER NOT NULL DEFAULT 0`,
+      );
+    }
   }
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === "/pi") {
+      if (request.method !== "POST") return new Response(null, { status: 405 });
+      const body = await readJsonBody(request);
+      if (!body) return new Response(null, { status: 400 });
+      try {
+        const { NativePi } = await import("./native");
+        this.native ??= new NativePi(this.ctx, this.azureConfigured);
+        const result = await this.native.handle(body);
+        return Response.json(result, { headers: { "cache-control": "no-store" } });
+      } catch {
+        // SDK errors can contain private provider payloads.
+        return Response.json({ ok: false }, { status: 503 });
+      }
+    }
     if (request.method === "GET" && url.pathname === "/auth/status") {
       const rows = this.ctx.storage.sql
         .exec(`SELECT provider_id, auth_type, updated_at FROM subscription_auth ORDER BY updated_at DESC`)
@@ -46,32 +86,53 @@ export class EmDashPiDurableAgent {
       });
     }
     if (request.method === "POST" && url.pathname === "/auth/store") {
-      const body = (await request.json()) as {
-        providerId?: string;
-        authType?: string;
-        credential?: unknown;
-      };
-      const providerId = body.providerId ?? "openai-codex";
-      const authType = body.authType ?? "oauth";
+      const body = await readJsonBody(request);
+      if (!body) return Response.json({ ok: false, error: "INVALID_BODY" }, { status: 400 });
+      const providerId = body.providerId === undefined ? "openai-codex" : body.providerId;
+      if (typeof providerId !== "string" || !providerId.trim() || providerId.trim() !== providerId) {
+        return Response.json({ ok: false, error: "INVALID_PROVIDER" }, { status: 400 });
+      }
+      const authType =
+        typeof body.authType === "string" && body.authType.length > 0 ? body.authType : "oauth";
+      // Legacy clients omit the version. They may update legacy rows only.
+      const writtenAt = body.writtenAt === undefined ? 0 : body.writtenAt;
+      // Allow ordinary clock skew, but never let a far-future copy lock a row.
+      if (typeof writtenAt !== "number" || !Number.isSafeInteger(writtenAt) ||
+          writtenAt < 0 || writtenAt > Date.now() + 60_000) {
+        return Response.json({ ok: false, error: "INVALID_VERSION" }, { status: 400 });
+      }
+      const existing = this.ctx.storage.sql
+        .exec(`SELECT written_at FROM subscription_auth WHERE provider_id = ?`, providerId)
+        .toArray();
+      const storedRow = existing[0];
+      const storedWrittenAt =
+        storedRow && typeof storedRow === "object"
+          ? (storedRow as { written_at?: unknown }).written_at
+          : undefined;
+      if (typeof storedWrittenAt === "number" && storedWrittenAt > 0 && writtenAt <= storedWrittenAt) {
+        return Response.json({ ok: false, error: "STALE_CREDENTIAL" }, { status: 409 });
+      }
       this.ctx.storage.sql.exec(
-        `INSERT OR REPLACE INTO subscription_auth (provider_id, auth_type, credential_json, updated_at) VALUES (?, ?, ?, ?)`,
+        `INSERT OR REPLACE INTO subscription_auth (provider_id, auth_type, credential_json, updated_at, written_at) VALUES (?, ?, ?, ?, ?)`,
         providerId,
         authType,
         JSON.stringify(body.credential ?? {}),
         new Date().toISOString(),
+        writtenAt,
       );
       return Response.json({ ok: true, providerId, authType });
     }
     if (request.method === "POST" && url.pathname === "/turn") {
-      const body = (await request.json()) as {
-        turnId?: string;
-        model?: string;
-        prompt?: string;
-        whenBusy?: "steer";
-      };
-      const turnId = body.turnId ?? `turn_${Date.now()}`;
-      const model = body.model ?? "openai-codex/gpt-6.1-sol:high";
-      const prompt = body.prompt ?? "";
+      const body = await readJsonBody(request);
+      if (!body) return Response.json({ ok: false, error: "INVALID_BODY" }, { status: 400 });
+      const turnId =
+        typeof body.turnId === "string" && body.turnId.length > 0 ? body.turnId : `turn_${Date.now()}`;
+      const model =
+        typeof body.model === "string" && body.model.length > 0
+          ? body.model
+          : "openai-codex/gpt-6.1-sol:high";
+      const prompt = typeof body.prompt === "string" ? body.prompt : "";
+      const whenBusy = typeof body.whenBusy === "string" ? body.whenBusy : "steer";
       this.ctx.storage.sql.exec(
         `INSERT OR REPLACE INTO turns (turn_id, model, prompt, status, created_at) VALUES (?, ?, ?, 'running', ?)`,
         turnId,
@@ -83,7 +144,7 @@ export class EmDashPiDurableAgent {
         ok: true,
         turnId,
         model,
-        whenBusy: body.whenBusy ?? "steer",
+        whenBusy,
         status: "running",
       });
     }
@@ -94,7 +155,11 @@ export class EmDashPiDurableAgent {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const auth = request.headers.get("authorization");
-    if (env.PI_WORKER_TOKEN && auth !== `Bearer ${env.PI_WORKER_TOKEN}`) {
+    const storing = request.method === "POST" && new URL(request.url).pathname === "/auth/store";
+    const native = new URL(request.url).pathname === "/pi";
+    if ((native && (!env.PI_WORKER_TOKEN?.trim() || env.PI_WORKER_TOKEN === "default")) ||
+        (storing && !env.PI_WORKER_TOKEN) ||
+        (env.PI_WORKER_TOKEN && auth !== `Bearer ${env.PI_WORKER_TOKEN}`)) {
       return Response.json({ ok: false, error: "UNAUTHORIZED" }, { status: 401 });
     }
     const id = env.PI_AGENT.idFromName("default");

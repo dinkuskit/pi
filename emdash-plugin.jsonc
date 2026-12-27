@@ -3,7 +3,12 @@
   "slug": "dinkus-pi",
   "publisher": "did:plc:ekk4pjmkh3k3ql2kfoex3qt4",
   "name": "DinkusKit Pi",
-  "description": "Bolt a serverless Pi Durable agent (Cloudflare Worker + Durable Object) next to any EmDash site with BYO subscriptions.",
+  "description": "Connect an EmDash site to a serverless Pi Durable agent with your own model subscriptions.",
+  "release": {
+    "requires": {
+      "env:emdash": "1.8.0"
+    }
+  },
   "license": "MIT",
   "author": {
     "name": "DinkusKit",
