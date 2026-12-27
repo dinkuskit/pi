@@ -660,15 +660,15 @@ async function detachedReply(
 
 // Pin the Send button to the non-secret destination shown in this tab.
 // Older unbound buttons may only save a local task with no provider.
-function promptAction(connection: PiDurableConnection): string {
+function promptAction(connection: PiDurableConnection, editor: string): string {
   const { provider, workerBinding, model } = connection;
   if (!provider) return "ask_agent";
-  const destination = JSON.stringify([workerBinding, provider.scope, provider.id, provider.providerId, model]);
+  const destination = JSON.stringify([editor, workerBinding, provider.scope, provider.id, provider.providerId, model]);
   return "ask_agent_" + base64urlEncode(new TextEncoder().encode(destination));
 }
 
-function sendForm(connection: PiDurableConnection) {
-  const destination = promptAction(connection);
+function sendForm(connection: PiDurableConnection, editor: string) {
+  const destination = promptAction(connection, editor);
   return connection.provider ? destination + "." + Date.now() + "." + randomId() : destination;
 }
 
@@ -687,7 +687,8 @@ async function claimSend(ctx: PluginContext, actor: string, at: number, id: stri
   return saved === "stored";
 }
 
-export function workspacePage(
+function renderWorkspace(
+  editor: string,
   connection: PiDurableConnection,
   collections: Array<{ slug: string; label: string }>,
   proposals: ProposalQueue,
@@ -765,7 +766,7 @@ export function workspacePage(
           placeholder: "Can you see my product collection? Draft a headline...",
         },
       ],
-      submit: { label: connection.provider?.scope === "store" ? "Send using store billing" : "Send to Pi", action_id: sendForm(connection) },
+      submit: { label: connection.provider?.scope === "store" ? "Send using store billing" : "Send to Pi", action_id: sendForm(connection, editor) },
     },
   ];
 
@@ -1060,6 +1061,10 @@ export async function piDurableAdmin(
     };
   }
 
+  const editor = route.user?.id ?? "";
+  // Bind all render paths to the editor whose model and billing choice
+  // produced this page, including the responses to other form actions.
+  const workspacePage = renderWorkspace.bind(null, editor);
   const isAdmin = role >= ADMIN;
   const collections = await discoverSiteCollections(ctx);
   const event = parseInteraction(route.input);
@@ -1363,8 +1368,8 @@ export async function piDurableAdmin(
 
   if (asking) {
     const [destination, issued, requestId, extra] = event.action_id.split(".");
-    if (extra !== undefined || destination !== promptAction(connection)) {
-      return taskError("The provider or model changed. Reload before sending. The prompt was not sent.");
+    if (extra !== undefined || destination !== promptAction(connection, editor)) {
+      return taskError("The editor, provider or model changed. Reload before sending. The prompt was not sent.");
     }
     const prompt = cleanText(event.values.prompt, 500);
     if (!prompt) return taskError("Enter a prompt for your Pi assistant.");
@@ -1378,7 +1383,7 @@ export async function piDurableAdmin(
     const seen = await ctx.kv.getVersioned<ActiveTurn>("active_turn");
     const settings = await ctx.settings.getVersioned<string>("connection");
     const current = parseStoredConnection(settings?.value, route.user?.id);
-    if (!settings || !current || promptAction(current) !== destination ||
+    if (!settings || !current || promptAction(current, editor) !== destination ||
         current.workerBinding !== connection.workerBinding || current.model !== connection.model) {
       return taskError("The model or connection changed. Reload before sending the prompt.");
     }

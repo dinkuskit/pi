@@ -1433,6 +1433,20 @@ test("a failed personal overflow copy warns while the full task reply is still a
   assert.ok(validateBlockResponse(reply).valid);
 });
 
+test("store-funded Send forms require the rendering editor even with the same model", async () => {
+  const provider = {...testSubscription,scope:"store"};
+  const host = connectedHost({provider},{httpFetch:async () => assert.fail("Stale form reached the Worker")});
+  const stored = await host.ctx.settings.getVersioned("connection");
+  const connection = JSON.parse(stored.value);
+  connection.choices.push({...connection.choices[0],actor:"u2"});
+  await host.ctx.settings.compareAndSet("connection",stored.revision,JSON.stringify(connection));
+  const form = await promptButton(host);
+  const second = {...host,route:input => ({...host.route(input),user:{...host.route(input).user,id:"u2"}})};
+  const result = await submit(second,form,{prompt:"Example"});
+  assert.equal(result.toast?.type,"error");
+  assert.equal(await host.ctx.kv.get("active_turn"),null);
+});
+
 test("a store-funded Send form can dispatch at most once, including after the task is replaced",async()=>{
   let sends=0;
   const gate=Promise.withResolvers();

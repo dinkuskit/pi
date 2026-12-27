@@ -424,15 +424,16 @@ test("an administrator can share API billing but cannot share a subscription", a
   }
 });
 
-test("a shared OpenAI connection requires a store API key and remains removable", async t=>{
+for (const [providerId, prefix] of [["openai","sk-"],["xai","xai-"]]) test(
+  "a shared " + providerId + " connection requires a store API key and remains removable", async t=>{
   const {call}=worker(t,()=>assert.fail("Unexpected request"));
   const store={scope:"store",manageStore:true};
-  const start={...store,action:"start",providerId:"openai",revision:"initial"};
-  for (const secret of ["synthetic-personal-login","sk-"," sk-fixture","sk-fixture\nvalue"]) {
+  const start={...store,action:"start",providerId,revision:"initial"};
+  for (const secret of ["synthetic-personal-login",prefix," "+prefix+"fixture",prefix+"fixture\nvalue"]) {
     assert.equal((await call({...start,secret})).ok,false);
     assert.equal((await call({action:"list",...store})).active,undefined);
   }
-  const saved=await call({...start,secret:"sk-synthetic-fixture"});
+  const saved=await call({...start,secret:prefix+"synthetic-fixture"});
   assert.equal(saved.active?.authType,"api_key");
   assert.equal((await call({action:"list",actor:"second",scope:"store"})).active?.id,saved.active.id);
   assert.equal((await call({...store,action:"logout",revision:saved.revision})).active,undefined);
@@ -526,6 +527,33 @@ test("personal and store keys have independent grants, ownership and revocation"
   assert.equal((await call({...turn,scope:"store",id:store.active.id})).reason,"auth");
   assert.equal((await call({action:"list"})).active.id,personal.active.id);
   assert.equal(sent,0);
+});
+
+test("a Radius stream ending without a terminal event preserves only received text", async t => {
+  let sends = 0;
+  const {call} = worker(t, req => {
+    if (new URL(req.url).pathname === "/v1/config") return Response.json({baseUrl:"https://example.test",models:[
+      {id:"allowed-chat",name:"Approved",input:["text"],cost:{},contextWindow:8192,maxTokens:2048,reasoning:false},
+    ]});
+    sends++;
+    const events = [
+      {type:"start"},
+      {type:"thinking_start",contentIndex:0},
+      {type:"thinking_delta",contentIndex:0,delta:"sample-identity"},
+      {type:"thinking_end",contentIndex:0,content:"sample-identity"},
+      {type:"text_start",contentIndex:1},
+      {type:"text_delta",contentIndex:1,delta:"First "},
+      {type:"text_delta",contentIndex:1,delta:"draft"},
+    ];
+    return new Response(events.map(e => "data: "+JSON.stringify(e)+"\n\n").join(""),
+      {headers:{"content-type":"text/event-stream"}});
+  });
+  const providerId = "radius";
+  const page = await call({action:"start", providerId, revision:"initial", secret:"sample-api-key"});
+  const reply = await call({action:"turn",id:page.active.id,providerId,model:"allowed-chat",prompt:"Example",system:"Test"});
+  assert.equal(sends,1);
+  assert.equal(reply.status,"interrupted");
+  assert.equal(reply.reply,"First draft");
 });
 
 test("an expired turn skips dispatch even if a catalog refresh consumes the remaining time", async t => {
@@ -636,6 +664,10 @@ test("two EmDash users keep separate choices and must opt into shared API billin
   const refused=await submit(owner,openai,{secret:"synthetic-personal-login"},true);
   assert.match(JSON.stringify(refused[1]),/store-owned OpenAI API key/);
   assert.doesNotMatch(JSON.stringify(refused),/synthetic-personal-login/);
+  const xai=form(await submit(owner,form(shared,"pi-api-provider"),{providerId:"xai"}),"pi-api-key");
+  const invalid=await submit(owner,xai,{secret:"synthetic-personal-login"},true);
+  assert.match(JSON.stringify(invalid[1]),/store-owned xAI API key/);
+  assert.doesNotMatch(JSON.stringify(invalid),/synthetic-personal-login/);
   const storeKey=form(await submit(owner,form(shared,"pi-api-provider"),{providerId:"openrouter"}),"pi-api-key");
   await submit(editor,storeKey,value,true);
   const sample=id=>({proposalId:id, model:"test", collection:"pages",entryId:"about",summary:"change "+id,

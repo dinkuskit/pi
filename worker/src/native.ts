@@ -2,7 +2,7 @@ import { isClaudeSubscription, isStoreKey, type ProviderView, type Scope } from 
 import { createModels } from "@earendil-works/pi-ai/models";
 import { registerLazyOAuthFlows } from "@earendil-works/pi-ai/lazy-oauth";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
-import type { AuthType, Credential, CredentialStore } from "@earendil-works/pi-ai";
+import type { AssistantMessage, AuthType, Credential, CredentialStore } from "@earendil-works/pi-ai";
 
 // Pi loads its OAuth implementations lazily. Register literal imports so
 // Wrangler includes them, without putting Pi in the EmDash sandbox bundle.
@@ -291,7 +291,7 @@ export class NativePi {
       }
       let sent = false;
       let rejection: string | undefined;
-      const result = await models.completeSimple(model, {
+      const stream = models.streamSimple(model, {
         systemPrompt: input.system, messages: [{ role: "user", content: input.prompt, timestamp: Date.now() }],
       }, {
         // Use Pi's HTTP stream so the final grant and deadline checks
@@ -307,7 +307,17 @@ export class NativePi {
           return response;
         },
       });
-      const reply = result.content.flatMap(b => b.type === "text" ? [b.text] : []).join("").trim();
+      // Pi can return an empty terminal error after delivering text (e.g.
+      // Radius on early EOF). Keep a reference to Pi's live content and
+      // extract only visible text, once. Never replay the model request.
+      let partial: AssistantMessage["content"] = [];
+      for await (const event of stream) {
+        if (event.type === "text_delta" || event.type === "text_end") partial = event.partial.content;
+      }
+      const result = await stream.result();
+      const text = (content: AssistantMessage["content"]) =>
+        content.flatMap(b => b.type === "text" ? [b.text] : []).join("").trim();
+      const reply = text(result.content);
       if (result.stopReason !== "stop" && result.stopReason !== "length") {
         // Pi wraps authentication setup failures in a terminal message.
         // Never include the error, an account identifier or a URL in a receipt.
@@ -316,8 +326,9 @@ export class NativePi {
           return { ...receipt, status: "failed", reason: "renew" };
         }
         if (rejection) return { ...receipt, status: "failed", reason: rejection };
-        if (reply && (result.stopReason === "aborted" || result.stopReason === "error")) {
-          return { ...receipt, status: "interrupted", reply, responseModel: result.responseModel };
+        if (result.stopReason === "aborted" || result.stopReason === "error") {
+          const received = reply || text(partial);
+          if (received) return { ...receipt, status: "interrupted", reply: received, responseModel: result.responseModel };
         }
         return invalid;
       }

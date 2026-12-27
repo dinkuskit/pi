@@ -132,7 +132,9 @@ export function providerBlocks(connection: PiDurableConnection, isAdmin: boolean
     const selected = keys.find(p => p.id === providerId);
     if (!selected) throw new Error("Provider unavailable");
     blocks.push({ type: "header", text: selected.name });
-    if (view.invalidField === "storeKey") blocks.push(hint("Enter a store-owned OpenAI API key. ChatGPT sign-in is personal."));
+    if (view.invalidField === "storeKey") blocks.push(hint(providerId === "xai"
+      ? "Enter a store-owned xAI API key from the console. Grok sign-in is personal."
+      : "Enter a store-owned OpenAI API key. ChatGPT sign-in is personal."));
     if (view.invalidField === "accountId") blocks.push(hint("Enter a Cloudflare account ID with 32 hexadecimal characters."));
     if (view.invalidField === "gatewayId") blocks.push(hint("Gateway ID must contain 1–64 letters, numbers, hyphens or underscores."));
     if (selected.keyLimit) {

@@ -85,8 +85,9 @@ an older build with separate settings and storage.
 and share one store-owned API key with all editors and administrators.
 Use a key the provider allows the whole store to use. Pi also supports
 [plans with API keys](https://docs.earendil.com/pi/latest/subscriptions).
-Known plan and seat methods stay personal. Shared OpenAI connections
-require the API key format recognized by Pi. A key's owner and billing
+Known plan and seat methods stay personal. Shared OpenAI and
+[xAI](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/02-authentication.md)
+connections require the provider’s API key format. A key's owner and billing
 terms cannot be inferred from the key field alone. Each person
 must select a store model and confirm **Use store billing**. A failed
 personal request stops. Pi never switches billing sources or retries on

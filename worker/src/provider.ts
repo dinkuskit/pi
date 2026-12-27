@@ -35,9 +35,12 @@ export function isClaudeSubscription(value: unknown): boolean {
   return typeof value === "string" && value.includes("sk-ant-oat");
 }
 
-// Pi's OpenAI Responses client treats non-API keys as personal ChatGPT
-// sign-ins. Enforce its distinction anywhere a shared key could be used.
+// A subscription and a console key can use the same inference client.
+// Apply key format checks only to the shared billing option. The store
+// administrator must still verify ownership and sharing rights.
 export function isStoreKey(provider: string, value: unknown): boolean {
-  return !isClaudeSubscription(value) &&
-    (provider !== "openai" || (typeof value === "string" && /^sk-\S+$/u.test(value)));
+  if (typeof value !== "string" || isClaudeSubscription(value)) return false;
+  if (provider === "openai") return /^sk-\S+$/u.test(value);
+  if (provider === "xai") return /^xai-\S+$/u.test(value);
+  return true;
 }
