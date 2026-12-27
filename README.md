@@ -56,6 +56,38 @@ Saving settings there can discard the binding and disconnect every user
 from their stored grants. Keep the new build for the existing site. Test
 an older build with separate settings and storage.
 
+### A headline proposal for Canvas
+
+The optional server-side entry point `@dinkuskit/pi/host` connects a selected
+Workspace Design to Canvas. The merchant host supplies the authenticated
+actor, a project, a read-only Design reader, a site-scoped versioned store,
+an authorization callback and a call to the installed Pi plugin. Bind all
+of them on the server. Resolve current permissions on every operation.
+
+1. Call `homeHeadlines(...).propose(design, base)` on an explicit request.
+   The adapter reads the exact HomeOpener and sends only its headline and
+   a fresh request ID to the authenticated `POST suggest/headline` route.
+   Pi uses that editor's current provider. It cannot save or publish.
+   Return the route response intact to the adapter. Show its safe error
+   message for a failed or unconfirmed request. If delivery is unconfirmed,
+   check with the provider before retrying. Never retry automatically.
+2. Keep the returned Proposal reference, then call `link(ref)`. Retry a
+   failed link with that reference. Calling `propose` again generates a
+   new suggestion and may consume more quota.
+3. Render the proposal as text. Use `review(ref, "approved")` or
+   `review(ref, "rejected")` for the human decision. The proposal and
+   review live together in merchant storage, independent of chat, board
+   placements, provider connectivity and the recent admin queue.
+4. On Preview, resolve the selected ID to `option(ref, label)` under
+   current permissions. Canvas checks the option again before an explicit
+   human draft save. Workspace can attach the exact saved Design using
+   Canvas's review receipt. EmDash owns publication.
+
+This targets `layout` → `store-home-opener` → `headline` on a version-one
+`home_opener`. It never edits the page title. The manual editor needs no
+model. See the [runnable host and browser example](tests/journey/journey.mjs)
+and [local verification](proof/home-headline/PROOF.md).
+
 ### Connect a provider
 
 1. An administrator configures `PI_WORKER_TOKEN` on a dedicated
@@ -195,4 +227,4 @@ npm run verify:full
 
 ## Status
 
-Unpublished scaffold (`0.0.0`, `private: true`). The Worker supports native Pi provider sign-in and one text response per prompt. A persistent agent session, approved draft edits and Roam integration are still planned. MIT.
+Unpublished scaffold (`0.0.0`, `private: true`). The Worker supports native Pi provider sign-in and one text response per prompt. The optional HomeOpener path supports a human draft save. Persistent agent sessions and Roam integration are still planned. MIT.

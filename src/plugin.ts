@@ -1,5 +1,5 @@
 import type { SandboxedPlugin } from "emdash/plugin";
-import { piDurableAdmin, piDurableEditorPanel } from "./admin.js";
+import { piDurableAdmin, piDurableEditorPanel, suggestHeadline } from "./admin.js";
 
 /**
  * DinkusKit Pi Registry plugin for any EmDash CMS site: bolts a
@@ -9,6 +9,12 @@ import { piDurableAdmin, piDurableEditorPanel } from "./admin.js";
  */
 const plugin: SandboxedPlugin = {
   routes: {
+    "suggest/headline": {
+      public: false,
+      permission: "content:edit_any",
+      methods: ["POST"],
+      handler: suggestHeadline,
+    },
     admin: {
       public: false,
       permission: "content:edit_any",

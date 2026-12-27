@@ -1,0 +1,18 @@
+{
+  "name": "pi-headline-fixture",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@astrojs/compiler-rs": "0.6.0",
+    "@atcute/cbor": "2.3.9",
+    "@atcute/cid": "2.5.0",
+    "@emdash-cms/registry-lexicons": "0.7.1",
+    "@emdash-cms/registry-verification": "0.4.1",
+    "@emdash-cms/sandbox-workerd": "0.9.11",
+    "@playwright/test": "1.61.1",
+    "astro": "7.5.3",
+    "emdash": "1.8.0",
+    "kysely": "0.29.5",
+    "workerd": "1.20261217.1"
+  }
+}

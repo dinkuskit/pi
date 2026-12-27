@@ -1,0 +1,14 @@
+{
+  "failures": {
+    "renew": "Pi could not renew your sign-in. The prompt was not sent. Sign out and reconnect under Providers.",
+    "timeout": "The prompt was not sent because time ran out. Try again.",
+    "auth": "Check your sign-in under Providers.",
+    "billing": "Check your provider’s billing and usage limits.",
+    "access": "Check your access to the selected model.",
+    "limit": "Provider rate limit reached. Wait before retrying."
+  },
+  "outputLimit": "Pi reached its output limit. Ask for a shorter response.",
+  "unconfirmed": "The provider may have received this prompt. Check before retrying to avoid sending it twice.",
+  "chooseProvider": "Choose a provider for this editor first",
+  "incomplete": "No complete alternative available"
+}
