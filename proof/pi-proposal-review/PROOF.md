@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `94ba06f5ed35f91d3c976a367141331b542efb2a`
+Head: `2ccf94328a387018a5434bb3080c178cb2062557`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -12,16 +12,16 @@ request implementations.
 ## Checks on this revision
 
 - `bin/verify-pi quick` ran type checking, the registry build and 68 passing
-  tests on Node 24.22.1. The EmDash backend was 43,371 bytes.
+  tests on Node 24.22.1. The EmDash backend was 43,479 bytes.
 - After installing the Worker dependencies, `bin/verify-pi full` also ran
-  29 [bundled Worker tests](../../worker/tests/native.test.mjs) in Miniflare.
+  32 [bundled Worker tests](../../worker/tests/native.test.mjs) in Miniflare.
   The Worker was built locally using Wrangler's dry run. All provider
   traffic went to synthetic fixtures.
 - The compiled EmDash page opened the native xAI device flow, recovered
   the prompt after reload, selected an xAI model, signed out and saved
   an API key with Pi. The approval exchange, storage across object restarts,
   denial and logout tests never returned a stored credential to the page.
-  Copilot also completed sign-in. The other device flows reached
+  Copilot and Codex also completed sign-in. The other device flows reached
   the device prompt and cancelled.
   The catalog check compares every built-in provider, account name,
   subscription flag and key method with Pi. The UI check compares
@@ -73,7 +73,7 @@ captures use a browser viewport. No physical device was involved.
 | store-key | 390 px | 30,704 | `68c85b5f8e546d77e28424cd29b717b3e89da5d1e8d50b0cba4d8e9bc5c0dcc2` |
 | worker-update | 390 px | 21,433 | `eab9ac3c3636a6f987f906c1885b9f57f96368d74b435ab0db5866b112cf7a86` |
 
-[Screenshots for this source revision](https://github.com/dinkuskit/dinkus-pr-assets/releases/tag/pi-pr-3-94ba06f5ed35)
+[Screenshots retained from 94ba06f for the same provider forms](https://github.com/dinkuskit/dinkus-pr-assets/releases/tag/pi-pr-3-94ba06f5ed35)
 
 Updating the Worker bearer preserved access to the stored grant
 and invalidated the old form. A rejected replacement left settings intact.
@@ -130,7 +130,7 @@ the installed Worker dependencies. A separate dry run copied just
 `worker/src`, the two package files and `wrangler.jsonc` to a fresh
 directory. After `npm ci --offline --ignore-scripts --no-audit --no-fund`,
 `node_modules/.bin/wrangler deploy --dry-run --outdir dist` succeeded
-(626.60 KiB compressed). No Worker was deployed.
+(627.00 KiB compressed). No Worker was deployed.
 
 Reopening the saved copy of a 200,000-character answer after a task
 change kept the interruption or output-limit warning on both pages.
@@ -198,11 +198,29 @@ text. Replaying the original after that replacement still fails.
 The eleven provider screenshots from the preceding revision rendered
 again with the same hashes. The store-key screen exercises the new guard.
 
-The pinned Pi package and the published 1.12.0 package both use
-`atob` in the Codex device and response paths. In Miniflare a two-byte
-sample decoded with standard Base64 and failed with the URL-specific
-alphabet. This check used arbitrary bytes and did not exercise a real
-sign-in. The Worker keeps Pi’s own login and documents that limitation.
+## Codex payloads and the request deadline
+
+Both the pinned release and 1.12.0 call `atob` on unmodified Codex payloads
+during sign-in and model dispatch. The new Worker fixture failed at device
+sign-in on the previous revision. The [build step](../../worker/src/prepare-pi.mjs)
+stages Pi 1.11.0 and fixes just these two decoders. It leaves the installed
+package intact and stops on a version or decoder change. See
+[upstream #12912](https://github.com/earendil-works/pi/issues/12912).
+With a synthetic UTF-8 payload containing both URL-specific characters,
+the test now completes Pi device sign-in and observes the expected
+account on one model request, followed by a streamed reply. Pi's HTTP
+stream passes through the Worker’s last grant and deadline checks.
+
+The previous Worker also ignored an expired deadline. A 25-second
+allocation now starts at admin route entry and covers catalog refresh
+and generation. This keeps a five-second margin under the default
+EmDash budget for returning and saving the answer. The Worker test
+observes zero catalog requests after expiry, one when the delay consumes
+the remaining time, and zero model requests in both cases. A stalled
+stream returns the partial text as interrupted. The admin tests check
+that only a confirmed pre-dispatch timeout reports the prompt as unsent.
+The local tests use simulated responses. They establish neither live
+provider access nor a production latency guarantee.
 
 ## Invalid provider settings and multi-block replies
 
