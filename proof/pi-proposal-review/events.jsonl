@@ -25,3 +25,4 @@
 {"event": "reverified", "source": "081d80eca4269350580dc2553896f017631a62e6", "tests": 67, "worker_restart": "passed", "tlc_distinct_states": 3228}
 {"event": "reverified", "source": "936bee5f2a2e497ac7baf8a593f1a365254eb1ce", "tests": 68, "worker_restart": "passed", "tlc_distinct_states": 3228}
 {"event": "reverified", "source": "f78ad02c91a438fdf61b5f0a7e7b69543cda3ad5", "tests": 68, "worker_restart": "passed", "tlc_distinct_states": 3228}
+{"event": "native-account-prompts", "source": "75a7e140daa0c5a0f263a866fbe6a9d9723cb8bb", "tests": 68, "worker_tests": 28, "account_methods": 9, "worker_restart": "passed", "tlc_distinct_states": 3228}

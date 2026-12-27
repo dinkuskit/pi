@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `f78ad02c91a438fdf61b5f0a7e7b69543cda3ad5`
+Head: `75a7e140daa0c5a0f263a866fbe6a9d9723cb8bb`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -12,9 +12,9 @@ request implementations.
 ## Checks on this revision
 
 - `bin/verify-pi quick` ran type checking, the registry build and 68 passing
-  tests on Node 24.22.1. The EmDash backend was 41,353 bytes.
+  tests on Node 24.22.1. The EmDash backend was 43,030 bytes.
 - After installing the Worker dependencies, `bin/verify-pi full` also ran
-  25 [bundled Worker tests](../../worker/tests/native.test.mjs) in Miniflare.
+  28 [bundled Worker tests](../../worker/tests/native.test.mjs) in Miniflare.
   The Worker was built locally using Wrangler's dry run. All provider
   traffic went to synthetic fixtures.
 - The compiled EmDash page opened the native xAI device flow, recovered
@@ -25,7 +25,8 @@ request implementations.
   the device prompt and cancelled.
   The catalog check compares every built-in provider, account name,
   subscription flag and key method with Pi. The UI check compares
-  the enabled buttons with the tested device methods.
+  all nine personal account buttons with Pi’s built-in OAuth methods.
+  It also verifies that a new account option appears without a UI edit.
 - The xAI fixture exercised simultaneous refresh requests and sign-out
   during refresh. Two turns shared a refresh. A late result after sign-out
   could neither send a prompt nor restore a login. A synthetic Anthropic
@@ -52,21 +53,28 @@ request implementations.
 EmDash 1.8.0 BlockRenderer rendered the compiled Providers panel with its
 admin stylesheet in an isolated Chromium browser. Both viewport widths
 fit without horizontal overflow. Selecting xAI emitted `pi_start_xai`.
-All captures use synthetic data, with empty credential inputs. The mobile
+The copy-code fixture used EmDash’s external link resolver and a synthetic
+sign-in page. The masked input submitted the fixture to the expected
+action. All captures use synthetic data, with empty credential inputs. The mobile
 captures use a browser viewport. No physical device was involved.
 
 | Screen | CSS width | Bytes | SHA-256 |
 | --- | ---: | ---: | --- |
 | consent | 390 px | 24,944 | `866f8e2a91ca55042a2cd33aa4ecba44fa6ace9ce78e5efeff3011ba2659d86f` |
+| copy-code | 390 px | 41,556 | `c0109bbfc057b55b7c8378457c8c68e08de4a2cccdb41a2c0e186123fad146d2` |
+| copy-code | 790 px | 44,246 | `f9e0c811c906b95da6e060884eeff06c2a60402be120a43c214d0d1be8d609e5` |
 | gateway | 390 px | 39,645 | `14d792f930bcda5d1888e5aa03b0f2b88ddeebe442dfa6edb3d91ed3391f060a` |
+| meta | 390 px | 18,634 | `8dd75f76439660492c643fb249b5d93e43141266255578000f7ed8abcc0160d3` |
 | models | 390 px | 34,304 | `1adc583f4f7d89aa71e36cd7d7743a5ea039400fa5faed77646011dcd48b4acb` |
-| providers | 390 px | 84,211 | `3efe924015eb4a4f5e91b62dd23d41b9b0f1a746022997fe51da4e6e800c9b2e` |
-| providers | 790 px | 89,319 | `ad11ef520823b52864e0fc8217a98bb9111ca9200a2580964139046eac86d3c5` |
+| providers | 390 px | 65,386 | `04746d63c014633840aab734f8a20358e09b0d2eef49329c5ea208b9b6d9fc19` |
+| providers | 790 px | 72,656 | `3f1d226d52c6646e43aabe1cc38ae33a8479013b3d83d683b1758ac8571c7f9a` |
 | share | 390 px | 31,038 | `8b1a4a8e31bad6a15ed64e190047e851960dfa3a579e98f13bbc874f800f7452` |
 | store | 390 px | 24,844 | `ec3ef51d1b75365b060bf9783d08d4b020cceac4aebdfb4cae5b5233b549518e` |
 | worker-update | 390 px | 21,433 | `eab9ac3c3636a6f987f906c1885b9f57f96368d74b435ab0db5866b112cf7a86` |
 
-arer preserved access to the stored grant
+[Screenshots for this source revision](https://github.com/dinkuskit/dinkus-pr-assets/releases/tag/pi-pr-3-75a7e140daa0)
+
+Updating the Worker bearer preserved access to the stored grant
 and invalidated the old form. A rejected replacement left settings intact.
 After a failed task save, the submitting user could reopen the overflow
 copy and keep it when clearing the stalled task. An interrupted model
@@ -88,9 +96,14 @@ to enable all 28 eligible models after the user confirmed. The
 picker offered those 28 and the one already enabled. The disabled model
 and an unrecognized ID were absent.
 
-The Anthropic option disclosed separate API billing. Both Anthropic and
-Meta had clearly labeled API access alongside the explanation for their
-unavailable account methods. A failed personal refresh stopped before
+The compiled Anthropic account button opened Pi’s copy-code flow.
+A synthetic reply completed sign-in and exposed the same models as the
+library. Sign-out removed the grant. Empty and oversized answers kept
+the form open. Wrong-user, wrong-prompt, cancelled and repeated answers
+could not trigger an exchange. Two simultaneous submissions caused one
+synthetic request. The Meta flow required confirmation before starting
+a device login. The separate OpenAI and OpenRouter flows returned a
+local callback explanation without starting a remote sign-in. A failed personal refresh stopped before
 sending a prompt, even with a shared API key available.
 
 ## Account boundaries
@@ -116,7 +129,7 @@ the installed Worker dependencies. A separate dry run copied just
 `worker/src`, the two package files and `wrangler.jsonc` to a fresh
 directory. After `npm ci --offline --ignore-scripts --no-audit --no-fund`,
 `node_modules/.bin/wrangler deploy --dry-run --outdir dist` succeeded
-(626.05 KiB compressed). No Worker was deployed.
+(626.49 KiB compressed). No Worker was deployed.
 
 Reopening the saved copy of a 200,000-character answer after a task
 change kept the interruption or output-limit warning on both pages.
@@ -137,7 +150,7 @@ a classifier with no chat models, an unconfigured Azure resource
 and the incompatible Bedrock transport.
 The Radius fixture returned one allowed model, then refused the next
 catalog request. No prompt was dispatched. The device tests covered
-Copilot, Kimi Code, OpenAI Codex, Radius and xAI. These tests verify
+Copilot, Kimi Code, Meta, OpenAI Codex, Radius and xAI. These tests verify
 Pi's interfaces with simulated responses, not subscription entitlement.
 
 ## Large catalogs and Worker routing
