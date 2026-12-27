@@ -5,8 +5,9 @@
 We used EmDash 1.8.0 with disposable SQLite and its actual local Registry
 verification, install and workerd route handlers. Registry records and plugin
 settings were synthetic. The test loaded Workspace and Canvas as trusted host
-modules. Only Pi ran inside the Registry sandbox. Two Chromium contexts
-represented a 390-pixel phone and a 1366-pixel laptop.
+modules. Only Pi ran inside the Registry sandbox. Isolated Chromium contexts
+represented a 390-pixel phone and a 1366-pixel laptop. A fresh phone
+context loaded only Canvas for the final manual edit.
 
 The live test routed one synthetic headline through the installed plugin
 to Pi CLI 1.11.0 with tools, extensions, MCP and session saving disabled.
@@ -19,14 +20,16 @@ or real merchant onboarding was tested.
 
 - The plugin and companion suites passed 75 and 34 tests respectively.
   The Registry backend measured 45,047 bytes against a 131,072-byte limit.
-- The live run after the provider error repair observed `openai-codex/gpt-6.3-astra` and one completed
-  reply, “Come on in and find what you need for everyday life”. The human review
-  created no draft. After the test disconnected Pi, the same suggestion
-  was available for comparison and preview without retyping.
+- The phone selected the actual Canvas headline. The model call count
+  stayed at zero until the explicit request. One live Pi reply came from
+  `openai-codex/gpt-6.3-astra` and read “Make yourself at home with everyday essentials”.
+  Approving it created no draft. After disconnecting Pi, the same stored
+  suggestion was available for comparison and preview without retyping.
 - Saving wrote only the keyed headline. Repeating a failed project link
   opened the original saved revision on the laptop without a second save.
-  Both contexts resolved `01MATW7RSB5S7MADP0KB693RBR`. The page title
-  and published revision stayed unchanged.
+  Both contexts resolved `01MATWYWVVPFBW7F3VQZY64D1M`. The page title
+  and published revision stayed unchanged. The project picker showed the
+  saved Design revision after retry.
 - The tests also checked revoked permissions, stale selections, concurrent
   reviews, a blocked save with native co-editing, removal of the card and
   project link, and an independent manual draft. The first draft remained
@@ -39,8 +42,8 @@ or real merchant onboarding was tested.
 ## Reproduce
 
 Use Node 24.22 and local checkouts of
-[Workspace](https://github.com/dinkuskit/workspace/commit/fa91ae7576f8440df69efbfafea41aacdeacf05f),
-[Canvas](https://github.com/dinkuskit/canvas/commit/0d219358145ae514e33019f244107c109d3517b7)
+[Workspace](https://github.com/dinkuskit/workspace/commit/6d9c7101e837d09b628039243da9f2e2f410a998),
+[Canvas](https://github.com/dinkuskit/canvas/commit/f0b809a717b57e78d7d46f046a675b32245edcea)
 and the [starter](https://github.com/dinkuskit/template-store/commit/afa24fa6604f7e98beb13bff6bd58246b9a2f301)
 at those revisions. Install the dependencies for each application with a
 lockfile. Run from the Pi root with those directories alongside it.

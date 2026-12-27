@@ -44,11 +44,14 @@ const styles = [
   await source(canvasRoot, "board/view.css"),
   await source(workspaceRoot, "projects.css"),
 ].join("\n");
-const client = [
-  await source(canvasRoot, "editor.js"),
-  await source(canvasRoot, "board/view.js"),
-  await source(workspaceRoot, "projects.js"),
-].join("\n");
+// Keep each browser module's private helpers scoped to its own file.
+const clientModule = async (root, path, names) => {
+  const contents = Buffer.from(await source(root, path)).toString("base64");
+  return `import { ${names} } from "data:text/javascript;base64,${contents}";\n`;
+};
+const editModule = await clientModule(canvasRoot, "editor.js", "mountEditor");
+const boardModule = await clientModule(canvasRoot, "board/view.js", "mountBoard");
+const projectsModule = await clientModule(workspaceRoot, "projects.js", "mountProjects, mountSavedDesign");
 const html = (body) =>
   '<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1"><style>' +
   styles +
@@ -154,6 +157,7 @@ await withStore(turn, async ({ db, suggest, disconnect, pluginId, checksum }) =>
   let ref, choice;
   const browser = await chromium.launch();
   try {
+    const browserErrors = [];
     async function device(width, height) {
       const context = await browser.newContext({
         viewport: { width, height },
@@ -163,19 +167,33 @@ await withStore(turn, async ({ db, suggest, disconnect, pluginId, checksum }) =>
       });
       const page = await context.newPage();
       await page.route("**/*", (r) => r.abort());
+      page.on("pageerror", (error) => browserErrors.push(error.name));
       page.setDefaultTimeout(8500);
       return page;
     }
+    const rpc = async (page, api, names, prefix = "call_") => {
+      const bindings = [];
+      for (const name of names) {
+        await page.exposeFunction(prefix + name, (...args) => api[name](...args));
+        bindings.push(name + ":window." + prefix + name);
+      }
+      return "{" + bindings.join(",") + "}";
+    };
     const phone = await device(390, 844);
     const laptop = await device(1366, 900);
     const snap = (page, key) => page.screenshot({ path: out + "/" + key + ".png", fullPage: true });
     await phone.setContent(
       html(
-        "<section data-frame><small>Home refresh · Headline</small>" +
+        "<section data-frame><small>Home refresh · Headline</small><main data-canvas>" +
           (await render(block)) +
-          '</section><section id="ask"><button>Ask Pi for an alternative</button></section><section id="review" hidden><b>Pi proposal</b><p></p><button>Approve proposal</button></section>',
+          '</main></section><section id="ask" hidden><button type="button">Ask Pi for an alternative</button></section><section id="review" hidden><b>Pi proposal</b><p></p><button>Approve proposal</button></section>',
       ),
     );
+    // The editor owns manual changes. Pi receives only the selected, saved headline.
+    const manualMethods = ["open", "review", "save", "outcome"];
+    const firstPort = await rpc(phone, port(), manualMethods, "home_");
+    const selected = await projects.open(projectId, design);
+    assert.equal((await reader.open(selected)).base, initial.base);
     await phone.exposeFunction("ask", async () => {
       ref = await host().propose(design, initial.base);
       await host().link(ref);
@@ -183,18 +201,43 @@ await withStore(turn, async ({ db, suggest, disconnect, pluginId, checksum }) =>
     });
     await phone.exposeFunction("approve", () => host().review(ref, "approved"));
     await phone.addScriptTag({
-      content: `
-      const askButton=document.querySelector("#ask button"),panel=document.querySelector("#review");
+      type: "module",
+      content: editModule + `
+      const root=document.querySelector("[data-canvas]");
+      await mountEditor(root,${firstPort},${JSON.stringify(selected)});
+      const form=root.querySelector(".canvas-panel form");
+      const ask=document.querySelector("#ask"),panel=document.querySelector("#review");
+      const askButton=ask.querySelector("button");
+      const input=form.querySelector("input");
+      const saved=root.querySelector(".canvas-headline").textContent;
+      input.oninput=()=>{askButton.disabled=input.value!==saved};
+      root.querySelector(".canvas-headline").addEventListener("click",()=>{askButton.disabled=input.value!==saved});
+      form.append(ask);
+      ask.hidden=false;
+      form.after(panel);
       askButton.onclick=async()=>{
         askButton.disabled=true;
+        input.disabled=true;
+        root.querySelector(".canvas-headline").disabled=true;
+        for(const button of form.querySelectorAll("button"))button.disabled=true;
         panel.querySelector("p").textContent=await window.ask();
-        askButton.hidden=true;panel.hidden=false;
+        form.hidden=true;panel.hidden=false;
       };
       panel.querySelector("button").onclick=async event=>{
         await window.approve();event.target.textContent="Reviewed";
       };`,
     });
-    await phone.getByText("Ask Pi for an alternative").tap();
+    const headline = phone.getByRole("button", { name: block.headline, exact: true });
+    const ask = phone.getByRole("button", { name: "Ask Pi for an alternative" });
+    await headline.waitFor();
+    assert.equal(await ask.isVisible(), false);
+    await headline.tap();
+    await ask.waitFor();
+    assert.equal(await phone.getByRole("textbox", { name: "Headline" }).inputValue(), block.headline);
+    assert.equal(calls, 0);
+    await unchanged();
+    await snap(phone, "selection");
+    await ask.tap();
     await phone.getByText("Approve proposal").waitFor({ timeout: 32000 });
     await unchanged();
     await assert.rejects(host().option(ref, "Option B"));
@@ -259,20 +302,12 @@ await withStore(turn, async ({ db, suggest, disconnect, pluginId, checksum }) =>
     const projectRoot = "<section data-workspace></section>";
     await phone.setContent(html('<div id="board"></div>' + preview + projectRoot));
     await phone.exposeFunction("syncBoard", syncBoard);
-    const rpc = async (page, api, names) => {
-      const bindings = [];
-      for (const name of names) {
-        await page.exposeFunction("call_" + name, (...args) => api[name](...args));
-        bindings.push(name + ":window.call_" + name);
-      }
-      return "{" + bindings.join(",") + "}";
-    };
     const contentPort = await rpc(phone, editor, ["open", "review", "reviewOption", "save", "outcome"]);
     const projectPort = await rpc(phone, projects, ["list", "attachSaved", "create", "remove"]);
     await phone.addScriptTag({
       type: "module",
       content:
-        client +
+        editModule + boardModule + projectsModule +
         `
       const board=document.querySelector("#board"), frame=document.querySelector("[data-frame]");
       const projects=document.querySelector("[data-workspace]");
@@ -310,7 +345,7 @@ await withStore(turn, async ({ db, suggest, disconnect, pluginId, checksum }) =>
     linkFailure = true;
     await phone.getByRole("button", { name: "Add to project", exact: true }).tap();
     await phone.getByRole("button", { name: "Retry link" }).tap();
-    await phone.getByText("Added to Home refresh").waitFor();
+    await phone.getByRole("button", { name: "Design · " + savedRevision.slice(-8), exact: true }).waitFor();
     assert.equal((await live()).draftRevisionId, savedRevision);
     await snap(phone, "linked");
     const seen = await projects.open(projectId, saved);
@@ -335,7 +370,7 @@ await withStore(turn, async ({ db, suggest, disconnect, pluginId, checksum }) =>
       await laptop.addScriptTag({
         type: "module",
         content:
-          client +
+          editModule + projectsModule +
           `
         const project=document.querySelector("[data-workspace]");
         project.addEventListener("resource-open",async event=>{
@@ -359,14 +394,31 @@ await withStore(turn, async ({ db, suggest, disconnect, pluginId, checksum }) =>
     assert.deepEqual(await proposals().get(ref), reviewed);
     await assert.rejects(projects.open(projectId, ref));
     // The standalone editor still works with no model, board, project or MCP.
+    const standalone = await device(390, 844);
     const manual = port();
-    const newer = await manual.save(await manual.review((await manual.open()).base, "A later human headline"));
+    const manualPort = await rpc(standalone, manual, manualMethods);
+    await standalone.setContent(html("<main data-canvas>" + (await render({ ...block, headline: choice.headline })) + "</main>"));
+    await standalone.addScriptTag({
+      type: "module",
+      content: editModule +
+        `await mountEditor(document.querySelector("[data-canvas]"),${manualPort});`,
+    });
+    await standalone.getByRole("button", { name: choice.headline, exact: true }).tap();
+    await standalone.getByRole("textbox", { name: "Headline" }).fill("A later human headline");
+    await standalone.getByRole("button", { name: "Preview", exact: true }).tap();
+    await standalone.getByRole("button", { name: "Save draft" }).tap();
+    await standalone.getByText("Draft saved · Your live page is unchanged").waitFor();
+    const current = await manual.open();
+    assert.equal(current.headline, "A later human headline");
+    await snap(standalone, "manual");
+    const newer = current.resource;
     assert.notEqual(newer.revision, savedRevision);
     await reopen(true);
     assert.equal((await live()).liveRevisionId, original.liveRevisionId);
     assert.equal((await live()).draftRevisionId, newer.revision);
     assert.deepEqual(await data(saved), expected);
     assert.equal(calls, 1);
+    assert.deepEqual(browserErrors, []);
     const proof = {
       mode: mode ? "live" : "fixture",
       pluginId,
