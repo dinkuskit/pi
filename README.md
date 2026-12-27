@@ -74,7 +74,9 @@ an older build with separate settings and storage.
    can see the shared task, including its prompt and reply.
 3. For a device login, approve the code on the provider’s page and return
    to **Check sign-in**. You can reopen your personal connection after a
-   reload or cancel a pending login. An interruption may require a new code.
+   reload or cancel a pending login. For a copy-code login, open the
+   provider’s sign-in page and enter its one-time code in the private
+   **Finish sign-in** form. An interruption may require a new code.
 4. Choose a chat model and select **Use this model**. You can sign out or
    change models under **Personal connection**. Saving a key alone does
    not verify model access. Each provider controls availability and billing.
@@ -104,10 +106,12 @@ Updating that dependency updates the catalog on the next build. A local
 Pi upgrade or a terminal extension has no effect on the deployed Worker.
 A new prompt or callback type may need Worker support. The
 [compatibility tests](worker/tests/native.test.mjs) compare the compiled
-UI and Worker with Pi and exercise the device flows.
+UI and Worker with Pi and exercise both device and copy-code sign-in.
 
-- In Pi 1.11.0 the Worker can start GitHub Copilot (github.com), Kimi
-  Code, OpenAI Codex, Radius and xAI device sign-ins. Copilot asks for
+- Every account method in Pi’s built-in catalog gets a personal sign-in
+  button. When Pi offers several methods the Worker picks a remote one.
+  Pi 1.11.0 supports device sign-in for GitHub Copilot (github.com), Kimi
+  Code, Meta, OpenAI Codex, Radius and xAI. Copilot asks for
   confirmation because Pi may enable eligible models on the account.
   Signing out does not reverse that change.
 - The picker shows the full chat catalog Pi returns for the selected
@@ -124,12 +128,15 @@ UI and Worker with Pi and exercise the device flows.
   that every account can complete it.
 - The separate OpenAI and OpenRouter browser flows need local callbacks.
   The terminal registers Google AI Ultra with an additional OAuth client.
-  **Other Pi sign-in methods** explains unavailable built-in account options.
-- **Anthropic** supports API keys here with separate billing. Pi’s terminal
-  offers a [Claude account option](https://github.com/earendil-works/pi/pull/10194).
+  If Pi cannot start a local listener, the panel explains how to use
+  OpenAI Codex device sign-in or an OpenRouter API key.
+- **Anthropic** offers [copy-code sign-in in Pi](https://github.com/earendil-works/pi/pull/10194).
   [Anthropic’s developer rules](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use)
-  restrict third-party apps from storing and using those plan credentials.
-  **Meta** uses its pay-as-you-go Model API. [Muse Code subscriptions](https://dev.meta.ai/help/subscriptions/what-is-a-muse-code-subscription)
+  restrict third-party apps from offering Claude plan login or using plan
+  credentials. Check authorization before enabling this integration.
+  Anthropic API keys are billed separately.
+- **Meta** requests approval before Pi enables Model API access. Usage may
+  incur separate charges. [Muse Code subscriptions](https://dev.meta.ai/help/subscriptions/what-is-a-muse-code-subscription)
   cover its CLI.
 
 ### Prompt and reply state

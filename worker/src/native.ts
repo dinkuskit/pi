@@ -27,15 +27,6 @@ async function available(models: ReturnType<typeof runtime>, providerId: string)
   return models.getAvailable(providerId);
 }
 
-// Pi describes account methods but doesn't declare their redirect requirements.
-// Keep the full inventory visible and explain which methods need another runtime.
-function accountLimit(id: string) {
-  switch (id) {
-    case "anthropic": return "API usage is billed separately from Claude Pro or Max. This Worker cannot use Claude plan credentials.";
-    case "meta": return "Muse Code covers the CLI. The Meta Model API is pay-as-you-go.";
-    case "openai": case "openrouter": return "Requires a browser callback that this Worker cannot receive.";
-  }
-}
 // Pi 1.11 marks subscription OAuth methods, but its ApiKeyAuth type does
 // not distinguish a seat/plan key from a metered API key. This restriction
 // applies only to sharing, never to the personal Pi catalog.
@@ -50,9 +41,19 @@ type Grant = { id: string; providerId: string; credential: Credential };
 type RecordState = { revision: string; grant?: Grant };
 type Attempt = {
   actor: string; controller: AbortController; id: string; deadline: number;
-  display?: { code: string; url: string };
+  display?: { code: string; url: string } | { promptId: string; providerId: string; url: string };
+  answer?: (value: string) => void;
+  done?: Promise<void>;
 };
 type Input = Record<string, unknown>;
+
+// Both starting and answering a prompt can involve a slow provider.
+// The editor can check again while Pi finishes the same attempt.
+async function waitForStep(step: Promise<void>) {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try { await Promise.race([step, new Promise(resolve => { timeout = setTimeout(resolve, 1800); })]); }
+  finally { clearTimeout(timeout); }
+}
 
 export class NativePi {
   private readonly ctx: DurableObjectState;
@@ -127,7 +128,7 @@ export class NativePi {
     const models = runtime(this.store(key, grant?.id, attempt));
     const method: AuthType = secret === undefined ? "oauth" : "api_key";
     const auth = models.getProvider(provider)?.auth;
-    if (method === "oauth" ? accountLimit(provider) || !auth?.oauth?.login
+    if (method === "oauth" ? !auth?.oauth?.login
       : this.keyLimit(provider) || !auth?.apiKey?.login || !secret?.trim() || secret.length > 4096) throw new Error("Unsupported");
 
     const details: string[] = [];
@@ -145,40 +146,71 @@ export class NativePi {
     const timer = setTimeout(() => attempt.controller.abort(), 300_000);
     let ready!: () => void;
     const first = new Promise<void>(resolve => { ready = resolve; });
+    let browserUrl: string | undefined;
+    let prompted = false;
     const login = models.login(provider, method, {
       signal: attempt.controller.signal,
       prompt: async prompt => {
         if (prompt.type === "secret" && secret !== undefined) return secret;
         if (prompt.type === "select") {
-          const method = secret === undefined ? ["device_code", "device-code"] : ["api-key", "bearer-token"];
+          const method = secret === undefined ? ["device_code", "device-code", "copy_code"] : ["api-key", "bearer-token"];
           const choice = prompt.options.find(option => method.includes(option.id));
           if (choice) return choice.id;
+        }
+        if (prompt.type === "manual_code" && browserUrl && method === "oauth") {
+          // The SDK owns this interaction, its state, exchange and refresh. Keep
+          // only the live prompt on the attempt. Never persist a URL or answer.
+          const signal = prompt.signal
+            ? AbortSignal.any([attempt.controller.signal, prompt.signal]) : attempt.controller.signal;
+          signal.throwIfAborted();
+          attempt.display = { promptId: crypto.randomUUID(), providerId: provider, url: browserUrl };
+          browserUrl = undefined;
+          return new Promise<string>((resolve, reject) => {
+            const cancel = () => reject(new Error("Sign-in cancelled"));
+            signal.addEventListener("abort", cancel, { once: true });
+            attempt.answer = value => {
+              signal.removeEventListener("abort", cancel);
+              resolve(value);
+            };
+            ready();
+          }).finally(() => { attempt.answer = undefined; attempt.display = undefined; });
         }
         if (prompt.type === "text" && details.length) return details.shift()!;
         if (provider === "github-copilot" && prompt.type === "text") return ""; // github.com
         throw new Error("Interactive prompt requires a different client");
       },
       notify: event => {
-        if (event.type === "auth_url") throw new Error("Browser callback unavailable");
-        if (event.type !== "device_code") return;
-        const url = new URL(event.verificationUri);
-        if (url.protocol !== "https:" || url.username || url.password || !event.userCode) {
-          throw new Error("Invalid verification screen");
+        if (event.type !== "auth_url" && event.type !== "device_code") return;
+        const url = new URL(event.type === "auth_url" ? event.url : event.verificationUri);
+        if (url.protocol !== "https:" || url.username || url.password) throw new Error("Invalid sign-in URL");
+        if (event.type === "auth_url") {
+          // A Worker's virtual port cannot receive a browser's localhost return.
+          // Only offer a link paired with Pi's own remote manual prompt.
+          for (const name of ["redirect_uri", "callback_url"]) {
+            const uri = url.searchParams.get(name);
+            if (uri && new URL(uri).protocol !== "https:") throw new Error("Local return required");
+          }
+          prompted = true;
+          browserUrl = url.href;
+          return;
         }
+        if (!event.userCode) throw new Error("Missing device code");
+        prompted = true;
         attempt.display = { url: url.href, code: event.userCode };
         ready();
       },
-    }).catch(() => {
+    }).then(() => {}, () => {
       if (this.pending.get(key) === attempt) {
         this.pending.delete(key);
-        this.failed.set(key, { actor, reason: "sign_in" });
+        // Explain the failure of the two loopback-only flows in Pi 1.11.
+        // Always try Pi first, so an upstream remote method takes effect.
+        const local = !prompted && method === "oauth" && (provider === "openai" || provider === "openrouter");
+        this.failed.set(key, { actor, reason: local ? "local_callback" : "sign_in" });
       }
     }).finally(() => { clearTimeout(timer); ready(); });
+    attempt.done = login;
     this.ctx.waitUntil(login);
-    // A slow device endpoint should not hold the admin request for minutes.
-    let timeout: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([first, new Promise(resolve => { timeout = setTimeout(resolve, 1800); })]);
-    clearTimeout(timeout);
+    await waitForStep(first);
   }
 
   private async view(key: string, binding: string, actor: string, scope: Scope): Promise<ProviderView> {
@@ -190,7 +222,6 @@ export class NativePi {
         (!p.refreshModels && !p.getModels().length ? "Pi lists this provider without chat models." : undefined),
       ...(scope === "personal" && p.auth.oauth?.login ? {
         account: p.auth.oauth.name, subscription: p.auth.oauth.isSubscription === true,
-        unavailable: accountLimit(p.id),
       } : {}),
     }));
     const restricted = scope === "store" && grant && personalKey(grant.providerId);
@@ -274,7 +305,19 @@ export class NativePi {
     }
     if (action === "list") return this.view(key, binding, actor, scope);
     if (input.revision !== state.revision) return invalid;
-    if (action === "cancel") {
+    if (action === "answer") {
+      if (scope !== "personal" || !pending?.answer || !pending.done || pending.actor !== actor ||
+          pending.id !== input.revision || !pending.display || !("promptId" in pending.display) ||
+          input.promptId !== pending.display.promptId || pending.controller.signal.aborted ||
+          Date.now() >= pending.deadline || typeof input.code !== "string" ||
+          !input.code.trim() || input.code.length > 8192) return invalid;
+      // Consume before yielding so a double submit cannot answer twice.
+      const answer = pending.answer;
+      pending.answer = undefined;
+      pending.display = undefined;
+      answer(input.code.trim());
+      await waitForStep(pending.done);
+    } else if (action === "cancel") {
       if (!pending || pending.actor !== actor || pending.id !== input.revision) return invalid;
       this.pending.delete(key);
       pending.controller.abort();
@@ -285,6 +328,7 @@ export class NativePi {
       if (providerId === "github-copilot" && input.secret === undefined && input.allowModelChanges !== true) {
         return invalid;
       }
+      if (providerId === "meta" && input.secret === undefined && input.allowApiAccess !== true) return invalid;
       const invalidField = await this.start(key, actor, providerId, input, input.secret);
       if (invalidField) return { ...await this.view(key, binding, actor, scope), invalidField };
     } else if (action === "logout" && grant) {

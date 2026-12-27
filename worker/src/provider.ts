@@ -8,7 +8,7 @@ export type ProviderView = {
   revision: string;
   providers: Array<{
     id: string; name: string;
-    account?: string; subscription?: boolean; unavailable?: string;
+    account?: string; subscription?: boolean;
     key: boolean; keyLabel?: string; keyLimit?: string;
   }>;
   active?: {
@@ -19,11 +19,13 @@ export type ProviderView = {
     models: string[];
     catalogFailed?: boolean;
   };
-  pending?: { busy: boolean; url?: string; code?: string };
-  failed?: "sign_in";
+  pending?: { busy: boolean; url?: string; code?: string; promptId?: string; providerId?: string };
+  failed?: "sign_in" | "local_callback";
   invalidField?: "accountId" | "gatewayId";
   modelPage?: number;
   confirmCopilot?: boolean;
+  confirmMeta?: boolean;
+  invalidCode?: boolean;
   keyForm?: { providerId: string; actor: string };
 };
 

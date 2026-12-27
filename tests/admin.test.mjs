@@ -1355,22 +1355,27 @@ test("a Copilot button requires explicit policy consent before requesting a devi
   assert.equal(calls[1].allowModelChanges,true);
 });
 
-test("Meta shows separate billing and offers only a Model API key", async () => {
-  const providers = [{id:"meta",name:"Meta",key:true,account:"Meta Muse",unavailable:"Meta API is pay-as-you-go."}];
-  const host = connectedHost({}, {httpFetch:async () => Response.json({...mockView,providers})});
-  const result = await piAction(host,"pi_list");
-  assert.equal(validateBlockResponse(result).valid,true);
-  assert.match(JSON.stringify(result),/pay-as-you-go/i);
-  assert.doesNotMatch(JSON.stringify(result),/pi_start_meta/);
+test("Meta discloses API activation before entering the Pi device flow",async()=>{
+  const providers=[{id:"meta",name:"Meta",key:true,account:"Meta (Muse subscription)"}];
+  const calls=[];
+  const host=connectedHost({}, {httpFetch:async(_,init)=>{
+    calls.push(JSON.parse(init.body));
+    return Response.json({...mockView,providers});
+  }});
+  const page=await piAction(host,"pi_start_meta",binding+".one");
+  assert.ok(validateBlockResponse(page).valid);
+  assert.match(JSON.stringify(page),/pay-as-you-go/);
+  assert.deepEqual(calls.map(c=>c.action),["list"]);
+  await piAction(host,"pi_allow_meta",binding+".one");
+  assert.equal(calls[1].allowApiAccess,true);
 });
 
-test("the Anthropic API option discloses separate billing without a Claude subscription button", async () => {
-  const providers = [{id:"anthropic", name:"Anthropic", key:true,account:"Claude",unavailable:"API usage is billed separately from Claude Pro or Max."}];
-  const host = connectedHost({}, {httpFetch:async () => Response.json({...mockView, providers})});
-  const page = await piAction(host, "pi_list");
-  assert.equal(validateBlockResponse(page).valid,true);
-  assert.match(JSON.stringify(page),/billed separately from Claude Pro or Max/);
-  assert.doesNotMatch(JSON.stringify(page),/pi_start_anthropic/);
+test("Pi account buttons follow the library even for a newly added provider",async()=>{
+  const providers=["anthropic","future"].map(id=>({id,name:id,key:true,account:id+" personal"}));
+  const host=connectedHost({}, {httpFetch:async()=>Response.json({...mockView,providers})});
+  const page=await piAction(host,"pi_list");
+  assert.ok(validateBlockResponse(page).valid);
+  for (const p of providers) assert.ok(JSON.stringify(page).includes("pi_start_"+p.id));
 });
 
 test("a subscription credential cannot be submitted as an API key", async () => {

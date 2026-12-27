@@ -54,7 +54,25 @@ export function providerBlocks(connection: PiDurableConnection, isAdmin: boolean
   if (pending) {
     if (pending.busy) return [hint("Sign-in in progress."), refresh];
     const redirect = pending.url && new URL(pending.url);
-    const step: Block = redirect && redirect.protocol === "https:" && pending.code ? {
+    const safe = redirect && redirect.protocol === "https:" && !redirect.username && !redirect.password;
+    if (!store && safe && pending.promptId) {
+      const account = providers.find(p => p.id === pending.providerId)?.account;
+      if (!account) throw new Error("Unknown sign-in");
+      const steps: Block[] = [{ type: "header", text: account }];
+      if (pending.providerId === "anthropic") steps.push(hint(
+        "Anthropic restricts Claude plan use in third-party apps. Continue only with authorization. API usage is billed separately from Claude Pro or Max."));
+      if (view.invalidCode) steps.push(hint("Enter the one-time code from the provider’s page."));
+      return [...steps, {
+        type: "empty", size: "sm", title: "Sign in with your provider",
+        description: "Open the sign-in page, then return here with the one-time code it shows.",
+        actions: [{ type: "link", label: "Open sign-in page", target: { kind: "external", url: redirect.href } }],
+      }, {
+        type: "form", block_id: "pi-manual-" + pending.promptId,
+        fields: [{ type: "secret_input", action_id: "code", label: "One-time code", has_value: false }],
+        submit: { label: "Finish sign-in", action_id: "pi_answer." + version + "." + pending.promptId },
+      }, button("Cancel sign-in", "pi_cancel", version)];
+    }
+    const step: Block = safe && pending.code ? {
       type: "empty", size: "sm", title: "Approve with your provider",
       description: "Use this code on the provider’s page. Return here and check sign-in after approving.",
       command_line: pending.code,
@@ -62,6 +80,12 @@ export function providerBlocks(connection: PiDurableConnection, isAdmin: boolean
     } : hint("Waiting for Pi to start sign-in.");
     return [step, refresh, button("Cancel sign-in", prefix + "cancel", version)];
   }
+  if (view.confirmMeta) return [
+    { type: "header", text: "Meta" },
+    hint("Pi enables Meta Model API access when you sign in. API use can incur pay-as-you-go charges outside a Muse Code subscription."),
+    button("Enable API access and sign in", "pi_allow_meta", version),
+    button("Back to providers", "pi_list"),
+  ];
   if (view.confirmCopilot) return [
     { type: "header", text: "GitHub Copilot" },
     hint("Pi may enable additional models on your GitHub Copilot account when you approve the device code. This can change account settings before you choose your model. Signing out here does not undo those changes."),
@@ -69,7 +93,9 @@ export function providerBlocks(connection: PiDurableConnection, isAdmin: boolean
     button("Back to providers", "pi_list"),
   ];
   const blocks: Block[] = [{ type: "header", text: store ? "Store API access" : "Personal connection" }];
-  if (view.failed) blocks.push(hint("Pi could not finish sign-in. Check the provider and try again."));
+  if (view.failed === "local_callback") blocks.push(hint(
+    "This Pi sign-in needs a local browser callback. For ChatGPT, choose the Codex device option. OpenRouter also accepts an API key."));
+  else if (view.failed) blocks.push(hint("Pi could not finish sign-in. Check the provider and try again."));
   if (active) {
     blocks.push({ type: "header", text: active.label });
     if (active.catalogFailed) blocks.push(hint("Pi could not refresh this account’s model list. Reopen providers to try again."));
@@ -130,7 +156,10 @@ export function providerBlocks(connection: PiDurableConnection, isAdmin: boolean
   }
   if (!store) {
     for (const provider of providers) {
-      if (provider.account && !provider.unavailable) blocks.push(button(provider.account, "pi_start_" + provider.id, version));
+      if (!provider.account) continue;
+      // Pi has two very similar ChatGPT labels. Keep the upstream name visible.
+      const label = provider.id === "openai-codex" ? provider.account + " · Codex device" : provider.account;
+      blocks.push(button(label, "pi_start_" + provider.id, version));
     }
   }
   if (keys.length) blocks.push({
@@ -142,11 +171,6 @@ export function providerBlocks(connection: PiDurableConnection, isAdmin: boolean
     ],
     submit: { label: "Continue with API key", action_id: prefix + "provider." + version },
   });
-  const unavailable = providers.filter(p => p.account && p.unavailable);
-  if (!store && unavailable.length) {
-    blocks.push({ type: "header", text: "Other Pi sign-in methods" });
-    for (const provider of unavailable) blocks.push(hint(provider.account + " · " + provider.unavailable));
-  }
   return [...blocks, switchScope];
 }
 
@@ -171,8 +195,16 @@ export async function providerAction(
   let body: Record<string, unknown>;
   const copilot = !form && action === "pi_start_github-copilot";
   const chooseKey = form && action.startsWith("pi_provider.");
-  if (copilot || chooseKey || page) {
+  const meta = !form && action === "pi_start_meta";
+  const answer = form && action.startsWith("pi_answer.") && target;
+  const invalidCode = answer && (typeof event.values.code !== "string" ||
+    !event.values.code.trim() || event.values.code.length > 8192);
+  if (copilot || meta || chooseKey || page || invalidCode) {
     body = { action: "list" };
+  } else if (!form && action === "pi_allow_meta") {
+    body = { action: "start", providerId: "meta", revision, allowApiAccess: true };
+  } else if (answer) {
+    body = { action: "answer", revision, promptId: target, code: event.values.code };
   } else if (!form && action === "pi_allow_copilot") {
     body = { action: "start", providerId: "github-copilot", revision, allowModelChanges: true };
   } else if (!form && action.startsWith("pi_start_")) {
@@ -190,6 +222,10 @@ export async function providerAction(
   } else throw new Error("Invalid action");
   const view = await callPi(ctx, connection, actor, body, scope, isAdmin) as ProviderView;
   if ((store && view.active && view.active.authType !== "api_key") || !Array.isArray(view.providers) || !view.revision) throw new Error("Incomplete response");
+  if (invalidCode) {
+    if (view.revision !== revision || view.pending?.promptId !== target) throw new Error("Expired prompt");
+    view.invalidCode = true;
+  }
   if (page) {
     const index = Number(page[1]);
     if (!view.active || view.revision !== revision || index * PAGE_SIZE >= view.active.models.length) throw new Error("Catalog changed");
@@ -201,8 +237,11 @@ export async function providerAction(
         !view.providers.some(p => p.id === providerId && p.key)) throw new Error("Select a provider");
     view.keyForm = { actor, providerId };
   }
-  if (copilot && !view.active && !view.pending && view.revision === revision &&
-      view.providers.some(p => p.id === "github-copilot" && p.account && !p.unavailable)) view.confirmCopilot = true;
+  if ((copilot || meta) && !view.active && !view.pending && view.revision === revision &&
+      view.providers.some(p => p.id === (meta ? "meta" : "github-copilot") && p.account)) {
+    if (meta) view.confirmMeta = true;
+    else view.confirmCopilot = true;
+  }
   if (action === "pi_logout" && view.active) throw new Error("Sign-out not confirmed");
   if (connection.provider?.scope === scope && (action === "pi_logout" || (action === "pi_list" && connection.provider.id !== view.active?.id))) {
     return { view, selection: null };

@@ -27,8 +27,10 @@ connection and model to use. The shared workspace still displays prompts
 and replies. Older site-wide grants remain separate and require a new
 sign-in. The plugin stores selections, not provider credentials.
 
-Device approvals wait up to five minutes in memory. Only the initiating
-user sees the prompt. Expiry, cancellation or restart may require starting
+Device and copy-code approvals wait up to five minutes in memory. Only the
+initiating editor sees the prompt. Pi handles the exchange. Each answer
+must match the pending attempt and prompt and can be used only once.
+Expiry, cancellation or restart may require starting
 again. A late refresh cannot replace a newer grant or undo sign-out.
 Signing out removes the local grant. Manage provider-side revocation at
 the provider.

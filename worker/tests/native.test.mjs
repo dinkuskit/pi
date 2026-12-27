@@ -108,6 +108,7 @@ test("native xAI login, scoped status, restart and logout use only synthetic tra
 
 const deviceMethods = [
   ["github-copilot", "/login/device/code"],
+  ["meta", "/oidc/device/authorization/"],
   ["kimi-coding", "/api/oauth/device_authorization"],
   ["openai-codex", "/api/accounts/deviceauth/usercode"],
   ["xai", "/oauth2/device/code"],
@@ -122,7 +123,7 @@ for (const [providerId, path] of deviceMethods) test(`Pi starts native ${provide
     return Response.json({ ...fixture, device_auth_id: "private-device",
       verification_uri_complete: "https://example.test/approve" });
   });
-  const start = { action: "start", revision: "initial", providerId, allowModelChanges: providerId === "github-copilot" };
+  const start = { action: "start", revision: "initial", providerId, allowModelChanges: providerId === "github-copilot", allowApiAccess: providerId === "meta" };
   const page = await call(start);
   assert.equal(page.pending?.code, "sample");
   assert.equal(seen[0], path);
@@ -137,6 +138,41 @@ for (const [providerId, path] of deviceMethods) test(`Pi starts native ${provide
   assert.equal((await call({action:"list"})).active, undefined);
 });
 
+test("Pi copy code stays with its owner, expires on cancel and accepts one answer", async t=>{
+  let sends=0;
+  const {call}=worker(t,()=>{ sends++;return Response.json({message:"private-device"},{status:403}); });
+  const start={action:"start",providerId:"anthropic",revision:"initial"};
+  const first=await call(start);
+  assert.ok(first.pending?.promptId);
+  const answer={action:"answer",revision:first.revision,promptId:first.pending.promptId,code:"fixture-code"};
+  assert.equal((await call({action:"list",actor:"other"})).pending,undefined);
+  for (const change of [{actor:"other"},{scope:"store",manageStore:true},{promptId:"stale"},{code:" "},{code:"x".repeat(8193)}]) {
+    assert.equal((await call({...answer,...change})).ok,false);
+  }
+  assert.equal((await call({action:"list"})).pending.promptId, answer.promptId);
+  const cancelled=await call({action:"cancel",revision:first.revision});
+  assert.equal((await call(answer)).ok,false);
+  const next=await call({...start,revision:cancelled.revision});
+  assert.notEqual(next.pending.promptId,answer.promptId);
+  assert.equal((await call({...answer,revision:next.revision})).ok,false);
+  assert.equal(sends,0);
+  const valid={...answer,revision:next.revision,promptId:next.pending.promptId};
+  const results=await Promise.all([call(valid),call(valid)]);
+  assert.equal(results.filter(r=>r.ok).length,1);
+  assert.equal((await finish(call)).failed,"sign_in");
+  assert.equal(sends,1);
+});
+
+test("local listener choices explain the runtime requirement without starting a browser flow", async t=>{
+  const {call}=worker(t,()=>assert.fail("Unexpected provider request"));
+  for (const id of ["openai","openrouter"]) {
+    const page=await call({action:"start",providerId:id,actor:id,revision:"initial"});
+    assert.equal(page.failed,"local_callback",id);
+    assert.equal(page.pending,undefined);
+    assert.equal(page.active,undefined);
+  }
+});
+
 test("denial leaves no active grant and exposes no provider error payload", async t => {
   const {call} = worker(t, req => req.url.endsWith("/device/code") ? Response.json(fixture) :
     Response.json({ error:"access_denied", error_description:"sample-identity" }, {status:400}));
@@ -149,7 +185,7 @@ test("denial leaves no active grant and exposes no provider error payload", asyn
 test("only enabled Pi methods may start and a key never crosses grants", async t => {
   let sends = 0;
   const {call} = worker(t, () => { sends++; return Response.json({},{status:403}); });
-  for (const providerId of ["openai","anthropic","meta","google","unknown"]) {
+  for (const providerId of ["meta","google","unknown"]) {
     const result = await call({action:"start", providerId, revision:"initial"});
     assert.equal(result.ok, false);
   }
@@ -225,9 +261,12 @@ test("compiled EmDash buttons drive Pi sign-in and sign-out through the real Wor
     values:{workerUrl:"https://example.test",workerToken:"sample"}});
   const list = await click(setup, "pi_list");
   assert.deepEqual(list.flatMap(b => b.elements ?? []).map(b=>b.action_id).filter(s=>s.startsWith("pi_start_")).sort(),
-    deviceMethods.map(([id])=>"pi_start_"+id).sort());
+    builtinProviders().filter(p=>p.auth.oauth?.login).map(p=>"pi_start_"+p.id).sort());
   assert.match(JSON.stringify(list), /Claude Pro/);
   assert.match(JSON.stringify(list), /Muse/);
+  assert.match(JSON.stringify(list), /Codex device/);
+  const meta = await click(list, "pi_start_meta");
+  assert.match(JSON.stringify(meta), /pay-as-you-go/);
   const pending = await click(list, "pi_start_xai");
   assert.equal(pending[0].command_line, "sample");
   const reloaded = await ui({type:"page_load"});
@@ -248,7 +287,24 @@ test("compiled EmDash buttons drive Pi sign-in and sign-out through the real Wor
   const saved = await ui({type:"form_submit", action_id:key.submit.action_id,
     values:{providerId:"anthropic",secret:"sample-api-key"}});
   assert.ok(saved.some(b=>b.block_id==="pi-model"));
-  await click(saved, "pi_logout");
+  const personal = await click(saved, "pi_logout");
+  const signIn = await click(personal, "pi_start_anthropic");
+  const manualForm = signIn.find(b => b.block_id?.startsWith("pi-manual-"));
+  assert.equal(manualForm?.fields[0].type, "secret_input");
+  assert.ok(signIn.some(b=>b.actions?.[0]?.target?.url?.startsWith("https://")));
+  assert.match(JSON.stringify(signIn), /billed separately/);
+  const answer = values => ui({type:"form_submit",action_id:manualForm.submit.action_id,values});
+  for (const values of [{},{code:" "},{code:"x".repeat(8193)}]) {
+    const again = await answer(values);
+    assert.ok(again.some(b=>b.block_id===manualForm.block_id));
+    assert.match(JSON.stringify(again),/Enter the one-time code/);
+  }
+  const connected = await answer({code:"fixture-code"});
+  const choices = connected.find(b=>b.block_id==="pi-model")?.fields[0].options.slice(1);
+  const provider = builtinProviders().find(p=>p.id==="anthropic");
+  assert.deepEqual(choices?.map(o=>o.value).sort(), provider.getModels().map(m=>m.id).sort());
+  assert.doesNotMatch(JSON.stringify(connected) + await ctx.settings.get("connection"), /fixture-code|code_challenge/);
+  await click(connected, "pi_logout");
 });
 
 for (const logout of [false, true]) test(logout ?
