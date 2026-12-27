@@ -1,6 +1,6 @@
 # Pi proposal review and upgrade checks
 
-Head: `75a7e140daa0c5a0f263a866fbe6a9d9723cb8bb`
+Head: `94ba06f5ed35f91d3c976a367141331b542efb2a`
 Base: `d3d8310407e22deee7257f450289c6dfb6eb2bb0`
 
 [PR #3](https://github.com/dinkuskit/pi/pull/3) carries forward the useful
@@ -12,9 +12,9 @@ request implementations.
 ## Checks on this revision
 
 - `bin/verify-pi quick` ran type checking, the registry build and 68 passing
-  tests on Node 24.22.1. The EmDash backend was 43,030 bytes.
+  tests on Node 24.22.1. The EmDash backend was 43,371 bytes.
 - After installing the Worker dependencies, `bin/verify-pi full` also ran
-  28 [bundled Worker tests](../../worker/tests/native.test.mjs) in Miniflare.
+  29 [bundled Worker tests](../../worker/tests/native.test.mjs) in Miniflare.
   The Worker was built locally using Wrangler's dry run. All provider
   traffic went to synthetic fixtures.
 - The compiled EmDash page opened the native xAI device flow, recovered
@@ -70,9 +70,10 @@ captures use a browser viewport. No physical device was involved.
 | providers | 790 px | 72,656 | `3f1d226d52c6646e43aabe1cc38ae33a8479013b3d83d683b1758ac8571c7f9a` |
 | share | 390 px | 31,038 | `8b1a4a8e31bad6a15ed64e190047e851960dfa3a579e98f13bbc874f800f7452` |
 | store | 390 px | 24,844 | `ec3ef51d1b75365b060bf9783d08d4b020cceac4aebdfb4cae5b5233b549518e` |
+| store-key | 390 px | 30,704 | `68c85b5f8e546d77e28424cd29b717b3e89da5d1e8d50b0cba4d8e9bc5c0dcc2` |
 | worker-update | 390 px | 21,433 | `eab9ac3c3636a6f987f906c1885b9f57f96368d74b435ab0db5866b112cf7a86` |
 
-[Screenshots for this source revision](https://github.com/dinkuskit/dinkus-pr-assets/releases/tag/pi-pr-3-75a7e140daa0)
+[Screenshots for this source revision](https://github.com/dinkuskit/dinkus-pr-assets/releases/tag/pi-pr-3-94ba06f5ed35)
 
 Updating the Worker bearer preserved access to the stored grant
 and invalidated the old form. A rejected replacement left settings intact.
@@ -129,7 +130,7 @@ the installed Worker dependencies. A separate dry run copied just
 `worker/src`, the two package files and `wrangler.jsonc` to a fresh
 directory. After `npm ci --offline --ignore-scripts --no-audit --no-fund`,
 `node_modules/.bin/wrangler deploy --dry-run --outdir dist` succeeded
-(626.49 KiB compressed). No Worker was deployed.
+(626.60 KiB compressed). No Worker was deployed.
 
 Reopening the saved copy of a 200,000-character answer after a task
 change kept the interruption or output-limit warning on both pages.
@@ -169,6 +170,13 @@ made. Local simulation cannot establish Cloudflare edge routing.
 
 ## Sharing and recovery
 
+The old shared OpenAI form accepted a synthetic non-key value which Pi
+would treat as a personal sign-in. The compiled form now keeps the key
+field empty and asks for a store-owned key. The Worker rejected all four
+invalid fixtures, accepted a synthetic API key, exposed the selection
+to another editor and removed the grant on sign-out. Format validation
+cannot prove who owns a key.
+
 A synthetic Qwen individual plan key previously appeared in the shared
 picker and the Worker accepted it for store billing. The regression test
 now checks 12 plan or seat methods against the picker and the Worker.
@@ -187,8 +195,8 @@ Submitting the same rendered form twice while the first request was
 pending previously reached the simulated provider twice. The regression
 now observes one request. An independent form can dispatch the same
 text. Replaying the original after that replacement still fails.
-The original seven provider screenshots rendered again with the same
-hashes as source `081d80eca4269350580dc2553896f017631a62e6`.
+The eleven provider screenshots from the preceding revision rendered
+again with the same hashes. The store-key screen exercises the new guard.
 
 The pinned Pi package and the published 1.12.0 package both use
 `atob` in the Codex device and response paths. In Miniflare a two-byte
