@@ -21,21 +21,24 @@ const source = (root, path) => readFile(file(root, "src/" + path), "utf8");
 const { canvas } = await import(file(canvasRoot, "src/index.js"));
 const { comparison } = await import(file(canvasRoot, "src/board/session.js"));
 const { workspace } = await import(file(workspaceRoot, "src/index.js"));
-const opener = "store-home-opener";
-const name = "HomeOpener.astro";
 const fixture = (path) => readFile(file(templateRoot, "starter/" + path), "utf8");
 const out = mode ? "runs/live" : "runs/offline";
 await mkdir(out, { recursive: true });
 const { version, collections, content, blockTypes } = JSON.parse(await fixture("seed/seed.json"));
 const home = content.pages.find((row) => row.slug === "home");
-const block = home.data.layout.find((b) => b._key === opener);
-assert.ok(block?.headline);
+const heroes = home.data.layout.filter((b) => b._type === "home_opener" || b._type === "store_hero");
+assert.equal(heroes.length, 1);
+const [block] = heroes;
+const opener = block._key;
+assert.ok(block.headline && opener);
+assert.equal(block._version, 1);
+const name = block._type === "store_hero" ? "StoreHero.astro" : "HomeOpener.astro";
 const { css, code } = await transform(await fixture("src/features/store-shell/blocks/" + name), {
   filename: name,
   internalURL: "astro/compiler-runtime",
   resolvePath: (path) => path,
 });
-await writeFile(out + "/opener.mjs", code.replace(/^import "HomeOpener\.astro\?astro&type=style.*$/gm, ""));
+await writeFile(out + "/opener.mjs", code.replace(/^import "(?:HomeOpener|StoreHero)\.astro\?astro&type=style.*$/gm, ""));
 const { default: Opener } = await import("./" + out + "/opener.mjs");
 const astro = await experimental_AstroContainer.create();
 const styles = [
@@ -64,8 +67,12 @@ const html = (body) =>
   body +
   "</html>";
 async function render(value) {
-  const body = await astro.renderToString(Opener, { props: { index: 0, value } });
-  return '<div data-canvas-block="store-home-opener">' + body + "</div>";
+  const body = await astro.renderToString(Opener, { props: { index: 0, value, blockKey: value._key } });
+  // Only the pinned original starter predates the native renderer markers.
+  if (block._type === "home_opener" && opener === "store-home-opener" && !body.includes("data-canvas-block")) {
+    return '<div data-canvas-block="store-home-opener">' + body + "</div>";
+  }
+  return body;
 }
 
 let calls = 0,
@@ -107,7 +114,7 @@ await withStore(turn, async ({ db, suggest, disconnect, pluginId, checksum }) =>
     offline = false;
   const member = () => (entryRights ? user : null);
   const port = (extra = {}) =>
-    canvas({ db, storeId, entryId: entry.id, actor: member, coEditing: false, ...extra });
+    canvas({ db, storeId, entryId: entry.id, blockKey: opener, actor: member, coEditing: false, ...extra });
   const reader = port(),
     initial = await reader.open(),
     design = initial.resource;
@@ -119,6 +126,9 @@ await withStore(turn, async ({ db, suggest, disconnect, pluginId, checksum }) =>
     assert.equal((await live()).draftRevisionId, original.draftRevisionId);
   };
   assert.equal(initial.headline, block.headline);
+  assert.equal(initial.blockType, block._type);
+  assert.equal(initial.blockVersion, block._version);
+  assert.equal(initial.blockKey, opener);
   assert.notEqual(baseData.title, block.headline);
   const piOptions = () => ({
     storeId,
@@ -247,6 +257,11 @@ await withStore(turn, async ({ db, suggest, disconnect, pluginId, checksum }) =>
     await unchanged();
     const reviewed = await proposals().get(ref);
     assert.equal(reviewed.review.decision, "approved");
+    assert.deepEqual(reviewed.target, {
+      design, base: initial.base, before: block.headline, field: "headline",
+      blockKey: opener, blockType: block._type, blockVersion: block._version,
+    });
+    assert.equal(reviewed.attribution.source, "Pi");
     await disconnect();
     offline = true;
     assert.deepEqual(await proposals().get(ref), reviewed);
@@ -261,7 +276,7 @@ await withStore(turn, async ({ db, suggest, disconnect, pluginId, checksum }) =>
       target: choice.target,
     };
     const options = [human, choice];
-    const pair = { resource: design, base: initial.base, options };
+    const pair = { resource: design, base: initial.base, block: opener, options };
     const sync = comparison({ db, pair });
     const previews = new Map();
     for (const option of options)
@@ -331,6 +346,9 @@ await withStore(turn, async ({ db, suggest, disconnect, pluginId, checksum }) =>
     const save = phone.getByRole("button", { name: "Save draft" });
     await save.waitFor();
     assert.equal(await phone.locator(".canvas-headline").textContent(), choice.headline);
+    assert.equal(await phone.locator(".canvas-headline").evaluate(
+      button => button.closest("[data-canvas-block]").dataset.canvasBlock,
+    ), opener);
     await unchanged();
     await snap(phone, "preview");
     await save.tap();
@@ -417,6 +435,7 @@ await withStore(turn, async ({ db, suggest, disconnect, pluginId, checksum }) =>
     assert.equal((await live()).liveRevisionId, original.liveRevisionId);
     assert.equal((await live()).draftRevisionId, newer.revision);
     assert.deepEqual(await data(saved), expected);
+    assert.deepEqual(await data(design), baseData);
     assert.equal(calls, 1);
     assert.deepEqual(browserErrors, []);
     const proof = {
@@ -426,6 +445,7 @@ await withStore(turn, async ({ db, suggest, disconnect, pluginId, checksum }) =>
       calls,
       receipt,
       target: reviewed.target,
+      attribution: reviewed.attribution,
       proposal: ref.id,
       review: reviewed.review,
       headline: choice.headline,

@@ -65,7 +65,7 @@ an authorization callback and a call to the installed Pi plugin. Bind all
 of them on the server. Resolve current permissions on every operation.
 
 1. Call `homeHeadlines(...).propose(design, base)` on an explicit request.
-   The adapter reads the exact HomeOpener and sends only its headline and
+   The adapter reads the selected block and sends only its headline and
    a fresh request ID to the authenticated `POST suggest/headline` route.
    Pi uses that editor's current provider. It cannot save or publish.
    Return the route response intact to the adapter. Show its safe error
@@ -83,10 +83,17 @@ of them on the server. Resolve current permissions on every operation.
    human draft save. Workspace can attach the exact saved Design using
    Canvas's review receipt. EmDash owns publication.
 
-This targets `layout` → `store-home-opener` → `headline` on a version-one
-`home_opener`. It never edits the page title. The manual editor needs no
-model. See the [runnable host and browser example](tests/journey/journey.mjs)
-and [local verification](proof/home-headline/PROOF.md).
+Bind the reader to the selected EmDash layout block by its saved `_key`.
+Its `blockKey`, `blockType` and `blockVersion` identify a version-one
+`store_hero` or `home_opener`. Only `headline` is eligible. Two blocks
+can have the same text, so never select one by its text or position.
+Changing the block or revision requires a fresh review. Older readers
+without block metadata are supported only for the original HomeOpener
+at `store-home-opener`. Never use that fallback for a StoreHero.
+
+The page title stays separate. The manual editor needs no model.
+See the [runnable host and browser example](tests/journey/journey.mjs)
+and [local verification](proof/storehero/PROOF.md).
 
 ### Connect a provider
 
@@ -227,4 +234,4 @@ npm run verify:full
 
 ## Status
 
-Unpublished scaffold (`0.0.0`, `private: true`). The Worker supports native Pi provider sign-in and one text response per prompt. The optional HomeOpener path supports a human draft save. Persistent agent sessions and Roam integration are still planned. MIT.
+Unpublished scaffold (`0.0.0`, `private: true`). The Worker supports native Pi provider sign-in and one text response per prompt. A merchant can preview a proposed hero headline in Canvas before explicitly saving a draft. Persistent agent sessions and Roam integration are still planned. MIT.

@@ -9,10 +9,21 @@ function unconfirmed() {
   return Object.assign(new Error(guidance.unconfirmed), { status: "unconfirmed" });
 }
 
-const key = "store-home-opener";
+const legacyKey = "store-home-opener";
 const id = (value) => typeof value === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
 function check(ok, message = "Proposal unavailable") {
   if (!ok) throw new Error(message);
+}
+
+// Older readers and saved proposals knew only the original HomeOpener.
+// Never infer a new block from a heading, position or partial metadata.
+export function heroTarget(view) {
+  const { blockKey, blockType, blockVersion } = view;
+  if (blockKey === undefined && blockType === undefined && blockVersion === undefined) {
+    return { blockKey: legacyKey };
+  }
+  check(id(blockKey) && (blockType === "home_opener" || blockType === "store_hero") && blockVersion === 1);
+  return { blockKey, blockType, blockVersion };
 }
 
 function selection(store, input) {
@@ -36,9 +47,14 @@ export function headlineProposals({ storeId, actorId, storage, authorize, open, 
 
   async function current(action, target, proposalRef, historical = false) {
     const design = selection(storeId, target.design);
-    check(target.blockKey === key && target.field === "headline");
+    check(target.field === "headline" && id(target.blockKey));
     check((await authorize(action, design, proposalRef)) === true, "Access denied");
     const view = await open(design);
+    const block = heroTarget(view);
+    const legacy = target.blockKey === legacyKey && target.blockType === undefined && target.blockVersion === undefined;
+    check(block.blockKey === target.blockKey && (legacy
+      ? block.blockType === undefined || block.blockType === "home_opener"
+      : block.blockType !== undefined && block.blockType === target.blockType && block.blockVersion === target.blockVersion));
     const found = selection(storeId, view.resource);
     check(found.id === design.id && found.revision === design.revision && view.headline === target.before);
     check(historical || (!view.historical && view.base === target.base), "Design changed");
@@ -65,7 +81,7 @@ export function headlineProposals({ storeId, actorId, storage, authorize, open, 
   return {
     async request(input) {
       const design = selection(storeId, input.design);
-      const { base, before, field, blockKey } = input;
+      const { base, before, field, blockKey, blockType, blockVersion } = input;
       check(
         typeof base === "string" &&
           base.length > 0 &&
@@ -74,6 +90,10 @@ export function headlineProposals({ storeId, actorId, storage, authorize, open, 
           before.length <= 160,
       );
       const target = { design, base, before, field, blockKey };
+      if (blockType !== undefined || blockVersion !== undefined) {
+        check(blockType !== undefined && blockVersion !== undefined);
+        Object.assign(target, { blockType, blockVersion });
+      }
       const proposalRef = ref(crypto.randomUUID());
       const rowKey = storageKey(proposalRef.id);
       await current("request", target, proposalRef);
