@@ -366,6 +366,7 @@ export class DurableReadManager {
   private opening?: Promise<Harness>;
   private active?: ActiveInvocation;
   private queue: Promise<unknown> = Promise.resolve();
+  private queueDepth = 0;
 
   constructor(ctx: DurableObjectState, env: DurableReadEnv, getNative: () => Promise<NativePi>) {
     this.ctx = ctx;
@@ -375,8 +376,17 @@ export class DurableReadManager {
     this.emptyModels = createModels();
   }
 
-  private enqueue<T>(operation: () => Promise<T>): Promise<T> {
-    const next = this.queue.then(operation, operation);
+  private enqueue<T>(operation: (waited: boolean) => Promise<T>): Promise<T> {
+    const waited = this.queueDepth > 0;
+    this.queueDepth += 1;
+    const run = async () => {
+      try {
+        return await operation(waited);
+      } finally {
+        this.queueDepth -= 1;
+      }
+    };
+    const next = this.queue.then(run, run);
     this.queue = next.then(
       () => {},
       () => {},
@@ -628,7 +638,7 @@ export class DurableReadManager {
               return {
                 tasks: [
                   hookTask(PostReadGateTask, {
-                    pauseAfterRead: doc.checkpoint === "after_read",
+                    pauseAfterRead: doc.checkpoint === "after_read" && doc.readsCompleted === 1,
                     expiresAt: doc.expiresAt,
                   }),
                 ],
@@ -771,6 +781,38 @@ export class DurableReadManager {
     return AbortSignal.timeout(MAX_DEADLINE_WINDOW_MS);
   }
 
+  // Check the persisted task, not a caller-supplied grant or a pre-queue authorization.
+  private async checkTaskAccess(
+    doc: ReadTaskState,
+    selectionToken: string,
+    phase: "status" | "resume" | "result",
+    signal = AbortSignal.timeout(MAX_DEADLINE_WINDOW_MS),
+  ): Promise<Models | Response> {
+    const authorize = (phase: AuthorizePhase) => this.site!.authorize(
+      { site: doc.site, actor: doc.actor, phase, selectionToken, target: doc.target },
+      signal,
+    );
+    if (!(await authorize(phase)) ||
+        (phase === "resume" && doc.status === "done" && !(await authorize("result")))) {
+      return jsonResponse({ ok: false, error: "FORBIDDEN" }, 403);
+    }
+    const native = await this.getNative();
+    const resolved = await native.resolveGrant({ binding: doc.binding, actor: doc.actor, ...doc.grant, signal });
+    if (!resolved.ok) {
+      return resolved.reason === "timeout"
+        ? jsonResponse({ ok: false, error: "TIMEOUT" }, 408)
+        : jsonResponse({ ok: false, error: "GRANT_REVOKED" }, 403);
+    }
+    if (phase !== "status" && (doc.status === "expired" || Date.now() >= doc.expiresAt)) {
+      return jsonResponse({ ok: false, error: "EXPIRED" }, 403);
+    }
+    // Older tasks may have accepted assistant text without a successful field read.
+    if (doc.status === "done" && (doc.readsCompleted !== 1 || !doc.finding || doc.errorCode)) {
+      return jsonResponse({ ok: false, error: "TASK_FAILED" }, 502);
+    }
+    return resolved.models;
+  }
+
   private async handleStatus(input: {
     binding: string;
     site: string;
@@ -781,14 +823,8 @@ export class DurableReadManager {
     const harness = await this.openHarness();
     const owned = await this.lookupOwnedTask(harness, input);
     if (!owned) return jsonResponse({ ok: false, error: "FORBIDDEN" }, 403);
-    const allowed = await this.site!.authorize({
-      site: input.site,
-      actor: input.actor,
-      phase: "status",
-      selectionToken: input.selectionToken,
-      target: owned.doc.target,
-    });
-    if (!allowed) return jsonResponse({ ok: false, error: "FORBIDDEN" }, 403);
+    const access = await this.checkTaskAccess(owned.doc, input.selectionToken, "status");
+    if (access instanceof Response) return access;
     const status =
       owned.doc.status === "awaiting_resume" && Date.now() >= owned.doc.expiresAt
         ? "expired"
@@ -813,14 +849,8 @@ export class DurableReadManager {
     const harness = await this.openHarness();
     const owned = await this.lookupOwnedTask(harness, input);
     if (!owned) return jsonResponse({ ok: false, error: "FORBIDDEN" }, 403);
-    const allowed = await this.site!.authorize({
-      site: input.site,
-      actor: input.actor,
-      phase: "result",
-      selectionToken: input.selectionToken,
-      target: owned.doc.target,
-    });
-    if (!allowed) return jsonResponse({ ok: false, error: "FORBIDDEN" }, 403);
+    const access = await this.checkTaskAccess(owned.doc, input.selectionToken, "result");
+    if (access instanceof Response) return access;
     if (owned.doc.status !== "done" || typeof owned.doc.finding !== "string") {
       return jsonResponse(
         {
@@ -889,7 +919,8 @@ export class DurableReadManager {
     );
     if (!authorized) return jsonResponse({ ok: false, error: "FORBIDDEN" }, 403);
 
-    return this.enqueue(async () => {
+    return this.enqueue(async waited => {
+      if (signal.aborted) return jsonResponse({ ok: false, error: "TIMEOUT" }, 408);
       const harness = await this.openHarness();
       const index = await harness.snapshot(ReadTaskIndexDoc, BACKGROUND_CONTEXT);
       const reqKey = requestKey(identity.binding, identity.site, identity.actor, requestId);
@@ -900,6 +931,12 @@ export class DurableReadManager {
         if (!targetsEqual(owned.doc.target, target)) {
           return jsonResponse({ ok: false, error: "TARGET_MISMATCH" }, 409);
         }
+        if (!grantsEqual(owned.doc.grant, grant)) {
+          return jsonResponse({ ok: false, error: "GRANT_MISMATCH" }, 403);
+        }
+        const phase = owned.doc.status === "done" ? "result" : "status";
+        const access = await this.checkTaskAccess(owned.doc, identity.selectionToken, phase, signal);
+        if (access instanceof Response) return access;
         const status =
           owned.doc.status === "awaiting_resume" && Date.now() >= owned.doc.expiresAt
             ? "expired"
@@ -914,6 +951,20 @@ export class DurableReadManager {
           expiresAt: owned.doc.expiresAt,
           ...(status === "done" && owned.doc.finding !== undefined ? { finding: owned.doc.finding } : {}),
         });
+      }
+
+      if (waited) {
+        const stillAuthorized = await this.site!.authorize(
+          {
+            site: identity.site,
+            actor: identity.actor,
+            phase: "start",
+            selectionToken: identity.selectionToken,
+            target,
+          },
+          signal,
+        );
+        if (!stillAuthorized) return jsonResponse({ ok: false, error: "FORBIDDEN" }, 403);
       }
 
       const native = await this.getNative();
@@ -1037,12 +1088,17 @@ export class DurableReadManager {
               if (state.status === "running") state.status = "awaiting_resume";
             }, BACKGROUND_CONTEXT);
             const doc = await harness.snapshot(ReadTaskDoc, conversation.id, BACKGROUND_CONTEXT);
+            if (!doc) return jsonResponse({ ok: false, error: "TASK_FAILED" }, 502);
+            const access = await this.checkTaskAccess(doc, identity.selectionToken, "status", signal);
+            if (access instanceof Response) return access;
+            const status =
+              doc.status === "awaiting_resume" && Date.now() >= doc.expiresAt ? "expired" : doc.status;
             return jsonResponse({
               ok: true,
               taskId,
               submissionId: submission.id,
-              status: "awaiting_resume",
-              readsCompleted: doc?.readsCompleted ?? 0,
+              status,
+              readsCompleted: doc.readsCompleted,
               expiresAt,
             });
           }
@@ -1072,22 +1128,17 @@ export class DurableReadManager {
     if (signal.aborted) return jsonResponse({ ok: false, error: "TIMEOUT" }, 408);
 
     return this.enqueue(async () => {
+      if (signal.aborted) return jsonResponse({ ok: false, error: "TIMEOUT" }, 408);
       const harness = await this.openHarness();
       const owned = await this.lookupOwnedTask(harness, identity);
       if (!owned) return jsonResponse({ ok: false, error: "FORBIDDEN" }, 403);
       const { doc } = owned;
 
-      const authorized = await this.site!.authorize(
-        {
-          site: identity.site,
-          actor: identity.actor,
-          phase: "resume",
-          selectionToken: identity.selectionToken,
-          target: doc.target,
-        },
-        signal,
-      );
-      if (!authorized) return jsonResponse({ ok: false, error: "FORBIDDEN" }, 403);
+      if (!grantsEqual(doc.grant, grant)) {
+        return jsonResponse({ ok: false, error: "GRANT_MISMATCH" }, 403);
+      }
+      const access = await this.checkTaskAccess(doc, identity.selectionToken, "resume", signal);
+      if (access instanceof Response) return access;
 
       if (doc.status === "done" && typeof doc.finding === "string") {
         return jsonResponse({
@@ -1101,29 +1152,9 @@ export class DurableReadManager {
         });
       }
 
-      if (Date.now() >= doc.expiresAt || doc.status === "expired") {
-        return jsonResponse({ ok: false, error: "EXPIRED" }, 403);
-      }
-      if (!grantsEqual(doc.grant, grant)) {
-        return jsonResponse({ ok: false, error: "GRANT_MISMATCH" }, 403);
-      }
-
-      const native = await this.getNative();
-      const resolvedGrant = await native.resolveGrant({
-        binding: identity.binding,
-        actor: identity.actor,
-        scope: grant.scope,
-        id: grant.id,
-        providerId: grant.providerId,
-        modelId: grant.modelId,
-        signal,
-      });
-      if (!resolvedGrant.ok) {
-        return jsonResponse(
-          { ok: false, error: resolvedGrant.reason === "timeout" ? "TIMEOUT" : "GRANT_REVOKED" },
-          resolvedGrant.reason === "timeout" ? 408 : 403,
-        );
-      }
+      if (doc.status === "denied") return jsonResponse({ ok: false, error: "FORBIDDEN" }, 403);
+      if (doc.status === "stale") return jsonResponse({ ok: false, error: "STALE_TARGET" }, 409);
+      if (doc.status === "failed") return jsonResponse({ ok: false, error: "TASK_FAILED" }, 502);
 
       const submission = await harness.submission(doc.submissionId, BACKGROUND_CONTEXT);
       if (!submission) return jsonResponse({ ok: false, error: "TASK_UNAVAILABLE" }, 404);
@@ -1137,7 +1168,7 @@ export class DurableReadManager {
         actor: identity.actor,
         target: doc.target,
         selectionToken: identity.selectionToken,
-        models: resolvedGrant.models,
+        models: access,
         signal,
       };
 
@@ -1204,13 +1235,13 @@ export class DurableReadManager {
       return jsonResponse({ ok: false, error: "FORBIDDEN" }, 403);
     }
 
-    if (settled.status !== "done" || settled.type !== "input") {
+    if (settled.status !== "done" || settled.type !== "input" || doc.readsCompleted !== 1) {
       await harness.commit(async tx => {
         const state = await tx.doc(ReadTaskDoc, conversationId);
         state.status = "failed";
         state.errorCode = settled.status === "unanswered" ? settled.reason : "TASK_FAILED";
       }, BACKGROUND_CONTEXT);
-      return jsonResponse({ ok: false, error: "TASK_FAILED", status: settled.status }, 502);
+      return jsonResponse({ ok: false, error: "TASK_FAILED", status: "failed" }, 502);
     }
 
     const conversation = await harness.conversation(conversationId, BACKGROUND_CONTEXT);
@@ -1233,23 +1264,15 @@ export class DurableReadManager {
     }
 
     // Recheck current rights BEFORE persisting or disclosing the final finding.
-    const allowed = await this.site!.authorize(
-      {
-        site: identity.site,
-        actor: identity.actor,
-        phase: "result",
-        selectionToken: identity.selectionToken,
-        target: doc.target,
-      },
-      signal,
-    );
-    if (!allowed) {
+    const access = await this.checkTaskAccess(doc, identity.selectionToken, "result", signal);
+    if (access instanceof Response) {
+      const expired = Date.now() >= doc.expiresAt;
       await conversation.commit(async tx => {
         const state = await tx.doc(ReadTaskDoc, conversationId);
-        state.status = "denied";
-        state.errorCode = "FORBIDDEN";
+        state.status = expired ? "expired" : "denied";
+        state.errorCode = expired ? "EXPIRED" : "FORBIDDEN";
       }, BACKGROUND_CONTEXT);
-      return jsonResponse({ ok: false, error: "FORBIDDEN" }, 403);
+      return access;
     }
 
     await conversation.commit(async tx => {

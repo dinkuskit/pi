@@ -598,6 +598,20 @@ test("restarts actual Worker after completed read and completes same submission 
   assert.equal(boot2.body.readsCompleted, 1);
   assert.equal(boot2.body.finding, MODEL_ANSWER);
 
+  // Authorized retries after restart reuse the completed read, not the old token or a different grant.
+  const repeatStart = { ...startPayload, selectionToken: "tok-boot2" };
+  for (const payload of [repeatStart, resumeBase]) {
+    const repeat = await instance.readTaskCall(payload);
+    assert.equal(repeat.status, 200);
+    assert.equal(repeat.body.taskId, boot1.body.taskId);
+    assert.equal(repeat.body.submissionId, boot1.body.submissionId);
+    assert.equal(repeat.body.readsCompleted, 1);
+    assert.equal(repeat.body.finding, MODEL_ANSWER);
+    const mismatch = await instance.readTaskCall({ ...payload, grant: { ...grantRef, id: "other-grant" } });
+    assert.equal(mismatch.status, 403);
+    assert.equal(mismatch.body.finding, undefined);
+  }
+
   // Across BOTH Worker boots: exactly 1 EmDash content_get read, 2 model calls, 0 unexpected outbound.
   assert.equal(site.state.reads, 1);
   assert.equal(modelRequests.length, 2);
@@ -646,7 +660,173 @@ test("restarts actual Worker after completed read and completes same submission 
     headers: { authorization: `Bearer ${WORKER_TOKEN}` },
   })).json();
   assert.equal(authStatus.ok, true);
+
+  assert.equal((await instance.piCall({ action: "logout", revision: grant.revision })).body.ok, true);
+  for (const payload of [repeatStart, resumeBase, resultPayload, { ...resultPayload, action: "status" }]) {
+    const denied = await instance.readTaskCall(payload);
+    assert.equal(denied.status, 403, payload.action);
+    assert.equal(denied.body.finding, undefined);
+  }
+  assert.equal(site.state.reads, 1);
+  assert.equal(modelRequests.length, 2);
 });
+
+test("queued duplicate start, parked status/resume, and new start cannot disclose or run after selection revocation", { timeout: 15000 }, async t => {
+  const data = mkdtempSync(join(tmpdir(), "pi-read-queue-"));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  const site = await createPlainEmDashSite();
+  t.after(() => site.finish());
+  let holdingQueue = Promise.withResolvers();
+  let startApprovedCount = 0;
+  let startApprovedTarget = 0;
+  let startApproved = Promise.withResolvers();
+  let release = Promise.withResolvers();
+  let delay = false;
+  async function authority(request) {
+    const response = await site.service(request);
+    if (delay && response.ok) {
+      const phase = site.state.authorizeCalls.at(-1);
+      if (phase === "resume") {
+        holdingQueue.resolve();
+        await release.promise;
+      }
+      if (phase === "start") {
+        startApprovedCount += 1;
+        if (startApprovedCount >= startApprovedTarget) startApproved.resolve();
+      }
+    }
+    return response;
+  }
+  let calls = 0;
+  const instance = bootWorker({ data, siteService: authority, outboundService: async request => {
+    const { model } = await request.json();
+    return ++calls % 2 === 1 ? anthropicToolUseResponse(model, "content_get", {}) : anthropicTextResponse(model, MODEL_ANSWER);
+  } });
+  t.after(() => instance.mf.dispose());
+  const { revision, ...grant } = await setupAnthropicGrant(instance.piCall);
+  const identity = { binding: BINDING, site: SITE_ID, actor: ACTOR, selectionToken: site.state.activeToken };
+  const start = { ...identity, action: "start", grant, requestId: "req-queue", prompt: "Check date.", target: site.baseTarget };
+  const completed = await instance.readTaskCall(start);
+  assert.equal(completed.body.finding, MODEL_ANSWER);
+  const resume = { ...identity, action: "resume", taskId: completed.body.taskId, grant };
+
+  // 1. Hold an already approved resume in the queue until duplicate done-start and new start pass preflight.
+  delay = true;
+  startApprovedCount = 0;
+  startApprovedTarget = 2;
+  const pending = instance.readTaskCall(resume);
+  await holdingQueue.promise;
+  const duplicate = instance.readTaskCall(start);
+  const queuedNew = instance.readTaskCall({ ...start, requestId: "req-queue-new" });
+  await startApproved.promise;
+  site.state.activeToken = "rotated-1";
+  release.resolve();
+  for (const denied of await Promise.all([duplicate, pending, queuedNew])) {
+    assert.equal(denied.status, 403);
+    assert.equal(denied.body.finding, undefined);
+  }
+  assert.equal(site.state.reads, 1);
+  assert.equal(calls, 2);
+
+  // 2. Also verify queued duplicate status-start and queued resume on a parked task fail closed after revocation.
+  delay = false;
+  const parkedIdentity = { ...identity, selectionToken: site.state.activeToken };
+  const parkedStart = {
+    ...parkedIdentity,
+    action: "start",
+    grant,
+    requestId: "req-queue-parked",
+    prompt: "Check date.",
+    target: site.baseTarget,
+    checkpoint: "after_read",
+  };
+  const parked = await instance.readTaskCall(parkedStart);
+  assert.equal(parked.status, 200);
+  assert.equal(parked.body.status, "awaiting_resume");
+  assert.equal(site.state.reads, 2);
+  assert.equal(calls, 3);
+
+  holdingQueue = Promise.withResolvers();
+  startApproved = Promise.withResolvers();
+  release = Promise.withResolvers();
+  startApprovedCount = 0;
+  startApprovedTarget = 1;
+  delay = true;
+  const holder = instance.readTaskCall({ ...parkedIdentity, action: "resume", taskId: completed.body.taskId, grant });
+  await holdingQueue.promise;
+  const queuedParkedStart = instance.readTaskCall(parkedStart);
+  const queuedParkedResume = instance.readTaskCall({
+    ...parkedIdentity,
+    action: "resume",
+    taskId: parked.body.taskId,
+    grant,
+  });
+  await startApproved.promise;
+  site.state.activeToken = "rotated-2";
+  release.resolve();
+  for (const denied of await Promise.all([holder, queuedParkedStart, queuedParkedResume])) {
+    assert.equal(denied.status, 403);
+    assert.equal(denied.body.finding, undefined);
+  }
+  assert.equal(site.state.reads, 2);
+  assert.equal(calls, 3);
+});
+
+for (const { refused, checkpoint } of [
+  { refused: false, checkpoint: "none" },
+  { refused: true, checkpoint: "none" },
+  { refused: true, checkpoint: "after_read" },
+]) {
+  test(`rejects model text ${refused ? "after refused content_get" : "without a tool call"} (${checkpoint}) on completion and retries`, async t => {
+    const data = mkdtempSync(join(tmpdir(), "pi-read-missing-"));
+    t.after(() => rmSync(data, { recursive: true, force: true }));
+    const site = await createPlainEmDashSite();
+    t.after(() => site.finish());
+    let calls = 0;
+    const instance = bootWorker({
+      data,
+      siteService: async request => {
+        if ((await request.clone().json()).phase === "before_tool") return Response.json({ ok: false }, { status: 403 });
+        return site.service(request);
+      },
+      outboundService: async request => {
+        const { model } = await request.json();
+        calls++;
+        if (refused && calls === 1) return anthropicToolUseResponse(model, "content_get", {});
+        return anthropicTextResponse(model, MODEL_ANSWER);
+      },
+    });
+    t.after(() => instance.mf.dispose());
+    const { revision, ...grant } = await setupAnthropicGrant(instance.piCall);
+    const identity = { binding: BINDING, site: SITE_ID, actor: ACTOR, selectionToken: site.state.activeToken };
+    const start = {
+      ...identity,
+      action: "start",
+      grant,
+      requestId: "req-no-read",
+      prompt: "Check date.",
+      target: site.baseTarget,
+      checkpoint,
+    };
+    const first = await instance.readTaskCall(start);
+    assert.equal(first.status, 502);
+    assert.equal(first.body.finding, undefined);
+    const duplicate = await instance.readTaskCall(start);
+    assert.equal(duplicate.status, 200);
+    assert.equal(duplicate.body.reused, true);
+    assert.equal(duplicate.body.status, "failed");
+    assert.equal(duplicate.body.readsCompleted, 0);
+    assert.equal(duplicate.body.finding, undefined);
+    for (const [action, expectedStatus] of [["status", 200], ["result", 409], ["resume", 502]]) {
+      const retry = await instance.readTaskCall({ ...identity, action, taskId: duplicate.body.taskId, grant });
+      assert.equal(retry.status, expectedStatus, action);
+      assert.notEqual(retry.body.status, "done");
+      assert.equal(retry.body.finding, undefined);
+    }
+    assert.equal(site.state.reads, 0);
+    assert.equal(calls, refused ? 2 : 1);
+  });
+}
 
 test("model cannot supply target arguments, call write/publish tools, or execute a second read", async t => {
   const data = mkdtempSync(join(tmpdir(), "pi-read-model-bounds-"));
