@@ -1777,6 +1777,14 @@ export async function piDurableEditorPanel(
     };
   }
 
+  if (!collection) {
+    return {
+      blocks: [
+        context("Open an entry in an enabled collection to collaborate with Pi Assistant."),
+      ],
+    };
+  }
+
   if (!connection.enabledCollections.includes(collection)) {
     return {
       blocks: [

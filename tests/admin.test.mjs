@@ -1584,7 +1584,8 @@ test("personal event site uses collection-neutral copy and does not assume pages
   // Editor panel without entry context fails closed without assuming "pages".
   const noEntry = await editorPanel(route({ type: "panel_load" }), ctx);
   assert.doesNotThrow(() => validateBlockResponse(noEntry));
-  assert.doesNotMatch(JSON.stringify(noEntry.blocks), /"pages"/);
+  assert.match(JSON.stringify(noEntry.blocks), /Open an entry in an enabled collection to collaborate with Pi Assistant\./);
+  assert.doesNotMatch(JSON.stringify(noEntry.blocks), /\bpages\b|disabled for the/i);
 
   // Editor panel works on an ordinary event entry and queues a review card.
   const eventPanel = await editorPanel(
