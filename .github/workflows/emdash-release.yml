@@ -116,7 +116,7 @@ jobs:
       - name: Bundle EmDash Registry artifact
         id: bundle
         env:
-          OUT_DIR: ${{ runner.temp }}/emdash-release
+          OUT_DIR: .emdash-release
           EXPECTED_SLUG: ${{ steps.meta.outputs.slug }}
         run: |
           set -euo pipefail
@@ -145,6 +145,7 @@ jobs:
           );
           const backend = fs.readFileSync(path.join(extracted, "backend.js"));
           assert.ok(backend.byteLength < 128 * 1024, `backend.js exceeds 128 KiB: ${backend.byteLength}`);
+          fs.rmSync(extracted, { recursive: true, force: true });
           const bytes = fs.readFileSync(artifact.tarballPath);
           const digest = createHash("sha256").update(bytes).digest();
           const alphabet = "abcdefghijklmnopqrstuvwxyz234567";
