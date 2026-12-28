@@ -1,4 +1,5 @@
 import { isClaudeSubscription, isStoreKey, type ProviderView, type Scope } from "./provider";
+import { appendDocsNotice, formatDocsSystemContext, lookupPublicDocs, parseKnownVersions } from "./docs-lookup";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { registerLazyOAuthFlows } from "@earendil-works/pi-ai/lazy-oauth";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
@@ -271,6 +272,11 @@ export class NativePi {
       }
       if (typeof input.prompt !== "string" || !input.prompt.trim() || input.prompt.length > 500 ||
           typeof input.system !== "string") return invalid;
+      if (input.docsLookup !== undefined && typeof input.docsLookup !== "boolean") return invalid;
+      if (input.docsVersions !== undefined &&
+          (typeof input.docsVersions !== "object" || input.docsVersions === null || Array.isArray(input.docsVersions))) {
+        return invalid;
+      }
       if ((scope === "store" && !shareable(grant)) || this.keyLimit(grant.providerId)) {
         return { ...receipt, status: "failed", reason: "access" };
       }
@@ -289,10 +295,25 @@ export class NativePi {
       if (!model || this.state(key).grant?.id !== grant.id) {
         return { ...receipt, status: "failed", reason: "access" };
       }
+      let systemPrompt = input.system;
+      let docsResult: Awaited<ReturnType<typeof lookupPublicDocs>> | undefined;
+      if (input.docsLookup === true) {
+        docsResult = await lookupPublicDocs(input.prompt, {
+          knownVersions: parseKnownVersions(input.docsVersions),
+          signal,
+          deadlineAt: deadline,
+        });
+        if (expired()) return timeout;
+        if (this.state(key).grant?.id !== grant.id) {
+          return { ...receipt, status: "failed", reason: "access" };
+        }
+        const docsContext = formatDocsSystemContext(docsResult);
+        if (docsContext) systemPrompt = `${systemPrompt}\n\n${docsContext}`;
+      }
       let sent = false;
       let rejection: string | undefined;
       const stream = models.streamSimple(model, {
-        systemPrompt: input.system, messages: [{ role: "user", content: input.prompt, timestamp: Date.now() }],
+        systemPrompt, messages: [{ role: "user", content: input.prompt, timestamp: Date.now() }],
       }, {
         // Use Pi's HTTP stream so the final grant and deadline checks
         // also run for models that would otherwise open a WebSocket.
@@ -328,12 +349,16 @@ export class NativePi {
         if (rejection) return { ...receipt, status: "failed", reason: rejection };
         if (result.stopReason === "aborted" || result.stopReason === "error") {
           const received = reply || text(partial);
-          if (received) return { ...receipt, status: "interrupted", reply: received, responseModel: result.responseModel };
+          if (received) {
+            return { ...receipt, status: "interrupted",
+              reply: appendDocsNotice(received, docsResult), responseModel: result.responseModel };
+          }
         }
         return invalid;
       }
       return { ...receipt, responseModel: result.responseModel,
-        status: result.stopReason === "length" ? "truncated" : "completed", reply };
+        status: result.stopReason === "length" ? "truncated" : "completed",
+        reply: reply ? appendDocsNotice(reply, docsResult) : reply };
     }
     if (action === "list") return this.view(key, binding, actor, scope);
     if (input.revision !== state.revision) return invalid;
