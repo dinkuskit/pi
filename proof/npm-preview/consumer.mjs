@@ -3,7 +3,7 @@ import descriptor from "@dinkuskit/pi";
 import sandbox from "@dinkuskit/pi/sandbox";
 import { homeHeadlines, headlineProposals } from "@dinkuskit/pi/host";
 
-const expectedVersion = process.env.EXPECTED_VERSION || "0.1.0";
+const expectedVersion = process.env.EXPECTED_VERSION || "0.1.1";
 assert.equal(descriptor.version, expectedVersion);
 assert.equal(descriptor.id, "dinkus-pi");
 assert.equal(descriptor.entrypoint, "@dinkuskit/pi/sandbox");
