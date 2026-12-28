@@ -458,11 +458,14 @@ test("cross-device reopen resolves stable ID links across stores without resubmi
   assert.deepEqual(parseProposalLink(url), { storeId: "shop", entryId: "home", proposalId: ref.id });
 
   // Reject malformed or over-broad URLs.
+  const withUserinfo = new URL(url);
+  withUserinfo.username = "alice";
+  withUserinfo.password = "example";
   for (const bad of [
     "http://shop.example/_emdash/admin/pi?store=shop&entry=home&proposal=" + ref.id,
-    "https://user:pass@shop.example/_emdash/admin/pi?store=shop&entry=home&proposal=" + ref.id,
+    withUserinfo.toString(),
     url + "#fragment",
-    url + "&token=secret",
+    url + "&extra=value",
     url + "&headline=Spoofed",
     url + "&decision=approved",
     url + "&store=other",
