@@ -762,7 +762,7 @@ function renderWorkspace(
           type: "text_input",
           action_id: "prompt",
           label: "Message Pi Assistant (press Enter or click Send)",
-          placeholder: "Can you see my product collection? Draft a headline...",
+          placeholder: "Summarize this page or suggest a clearer title...",
         },
       ],
       submit: { label: connection.provider?.scope === "store" ? "Send using store billing" : "Send to Pi", action_id: sendForm(connection, editor) },
@@ -1186,7 +1186,7 @@ export async function piDurableAdmin(
       return connection
         ? workspacePage(connection, collections, proposals, activeTurn, isAdmin, undefined, toast)
         : {
-            blocks: [header("DinkusKit Pi"), banner("error", "Proposal not found", "Check the link and store, then try again.")],
+            blocks: [header("DinkusKit Pi"), banner("error", "Proposal not found", "Check the link and site, then try again.")],
             toast,
           };
     }
@@ -1612,8 +1612,16 @@ export async function piDurableEditorPanel(
   const ui = (route as unknown as {
     ui?: { entry?: { collection?: string; id?: string; locale?: string; version?: number } };
   }).ui;
-  const collection = ui?.entry?.collection ?? "pages";
+  const collection = ui?.entry?.collection;
   const entryId = ui?.entry?.id ?? "current";
+
+  if (!collection) {
+    return {
+      blocks: [
+        context("Open an entry in an enabled collection to collaborate with Pi Assistant."),
+      ],
+    };
+  }
 
   if (!connection.enabledCollections.includes(collection)) {
     return {

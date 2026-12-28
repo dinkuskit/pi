@@ -1543,3 +1543,54 @@ test("reopen_proposal loads pending and decided proposals without a provider or 
   assert.match(JSON.stringify(unavailable.blocks), /Approval queue unavailable/);
   assert.ok(validateBlockResponse(unavailable).valid);
 });
+
+test("personal event site uses collection-neutral copy and does not assume pages or products", async () => {
+  const { ctx, route } = createHost({
+    role: 50,
+    collections: [{ slug: "events", label: "Events" }],
+    initialConnection: {
+      workerUrl: "https://pi-assistant.example.workers.dev",
+      model: "Select a Pi model",
+      workerToken: "example-token",
+      workerBinding: "event-binding",
+      authorityMode: "propose_with_approval",
+      enabledCollections: ["events"],
+    },
+  });
+
+  // Workspace prompt input must not assume a Commerce/product collection.
+  const page = await admin(route({ type: "page_load" }), ctx);
+  assert.doesNotThrow(() => validateBlockResponse(page));
+  assert.doesNotMatch(JSON.stringify(page.blocks), /product collection/i);
+
+  // Missing proposal error uses site-neutral wording.
+  const missing = await admin(
+    route({ type: "block_action", action_id: "reopen_proposal", value: "prop_missing" }),
+    ctx,
+  );
+  assert.doesNotThrow(() => validateBlockResponse(missing));
+  assert.equal(missing.toast?.type, "error");
+
+  // Unconnected missing proposal banner also uses site-neutral wording.
+  const bare = createHost({ role: 40, collections: [{ slug: "events", label: "Events" }] });
+  const bareMissing = await admin(
+    bare.route({ type: "block_action", action_id: "reopen_proposal", value: "prop_missing" }),
+    bare.ctx,
+  );
+  assert.doesNotThrow(() => validateBlockResponse(bareMissing));
+  assert.match(JSON.stringify(bareMissing.blocks), /Check the link and site/);
+  assert.doesNotMatch(JSON.stringify(bareMissing.blocks), /Check the link and store/);
+
+  // Editor panel without entry context fails closed without assuming "pages".
+  const noEntry = await editorPanel(route({ type: "panel_load" }), ctx);
+  assert.doesNotThrow(() => validateBlockResponse(noEntry));
+  assert.doesNotMatch(JSON.stringify(noEntry.blocks), /"pages"/);
+
+  // Editor panel works on an ordinary event entry and queues a review card.
+  const eventPanel = await editorPanel(
+    route({ type: "panel_load" }, { collection: "events", id: "summer-acoustic-night", locale: "en", version: 1 }),
+    ctx,
+  );
+  assert.doesNotThrow(() => validateBlockResponse(eventPanel));
+  assert.equal(eventPanel.blocks.some(b => b.type === "form" && b.block_id === "pi-entry-form"), true);
+});
