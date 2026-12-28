@@ -95,6 +95,11 @@ jobs:
           fs.appendFileSync(process.env.GITHUB_OUTPUT, `version=${version}\nslug=${slug}\n`);
           NODE
 
+      - name: Typecheck, test, and verify stable Registry bundle cap
+        run: |
+          npm run typecheck
+          npm test
+
       - name: Stamp beta listing slug in checkout only
         if: inputs.release_mode == 'beta'
         env:
@@ -107,11 +112,6 @@ jobs:
           config.slug = process.env.SLUG;
           fs.writeFileSync("emdash-plugin.jsonc", JSON.stringify(config, null, 2) + "\n");
           NODE
-
-      - name: Typecheck, test, and verify Registry bundle cap
-        run: |
-          npm run typecheck
-          npm test
 
       - name: Bundle EmDash Registry artifact
         id: bundle
@@ -137,6 +137,12 @@ jobs:
           const extracted = path.join(outDir, "extracted");
           fs.mkdirSync(extracted, { recursive: true });
           execFileSync("tar", ["-xf", artifact.tarballPath, "-C", extracted]);
+          const manifest = JSON.parse(fs.readFileSync(path.join(extracted, "manifest.json"), "utf8"));
+          assert.equal(manifest.id, process.env.EXPECTED_SLUG, "bundle manifest.id mismatch");
+          assert.ok(
+            !manifest.routes.some((route) => route.public),
+            "bundle must not expose unauthenticated public routes",
+          );
           const backend = fs.readFileSync(path.join(extracted, "backend.js"));
           assert.ok(backend.byteLength < 128 * 1024, `backend.js exceeds 128 KiB: ${backend.byteLength}`);
           const bytes = fs.readFileSync(artifact.tarballPath);
@@ -175,16 +181,28 @@ jobs:
           node --input-type=module - <<'NODE'
           import fs from "node:fs";
           const did = process.env.PUBLISHER_DID;
-          const rkey = `${process.env.EXPECTED_SLUG}@${process.env.EXPECTED_VERSION}`;
+          const slug = process.env.EXPECTED_SLUG;
+          const version = process.env.EXPECTED_VERSION;
+          const rkey = `${slug}:${version}`;
           const url = new URL("https://bsky.social/xrpc/com.atproto.repo.getRecord");
           url.searchParams.set("repo", did);
           url.searchParams.set("collection", "com.emdashcms.experimental.package.release");
           url.searchParams.set("rkey", rkey);
           const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
           if (res.status === 200) {
+            const record = await res.json();
+            const expectedUri = `at://${did}/com.emdashcms.experimental.package.release/${rkey}`;
+            if (record?.uri !== expectedUri) {
+              throw new Error(`Unexpected PDS record URI: ${String(record?.uri)}`);
+            }
             fs.appendFileSync(process.env.GITHUB_OUTPUT, "already_published=true\n");
           } else if (res.status === 400 || res.status === 404) {
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, "already_published=false\n");
+            const body = await res.json().catch(() => null);
+            if (body?.error === "RecordNotFound") {
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, "already_published=false\n");
+            } else {
+              throw new Error(`Unexpected PDS lookup error (${res.status}): ${String(body?.error)}`);
+            }
           } else {
             throw new Error(`Unexpected PDS lookup status ${res.status}`);
           }
@@ -236,14 +254,20 @@ jobs:
           const did = process.env.PUBLISHER_DID;
           const slug = process.env.EXPECTED_SLUG;
           const version = process.env.EXPECTED_VERSION;
+          const rkey = `${slug}:${version}`;
           const already = process.env.ALREADY_PUBLISHED === "true";
           const url = new URL("https://bsky.social/xrpc/com.atproto.repo.getRecord");
           url.searchParams.set("repo", did);
           url.searchParams.set("collection", "com.emdashcms.experimental.package.release");
-          url.searchParams.set("rkey", `${slug}@${version}`);
+          url.searchParams.set("rkey", rkey);
           const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
           if (!res.ok) throw new Error(`PDS lookup failed: HTTP ${res.status}`);
-          const { value } = await res.json();
+          const record = await res.json();
+          const expectedUri = `at://${did}/com.emdashcms.experimental.package.release/${rkey}`;
+          if (record?.uri !== expectedUri) {
+            throw new Error(`Unexpected PDS record URI: ${String(record?.uri)}`);
+          }
+          const { value } = record;
           if (value?.package !== slug || value?.version !== version) {
             throw new Error(`PDS record mismatch: ${JSON.stringify(value?.package)}@${JSON.stringify(value?.version)}`);
           }

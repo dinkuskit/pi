@@ -12,7 +12,10 @@ function unconfirmed() {
 
 const legacyKey = "store-home-opener";
 const id = (value) => typeof value === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
-const PROPOSAL_LINK_PATH = "/_emdash/admin/pi";
+// Dedicated host-owned route (distinct from the sandboxed `/_emdash/admin/pi`
+// Block Kit page) where the merchant host authenticates the request and invokes
+// `homeHeadlines(...).reopen(request.url)` or `headlineProposals(...).reopen(request.url)`.
+const PROPOSAL_LINK_PATH = "/_emdash/pi/proposals";
 const PROPOSAL_LINK_KEYS = new Set(["store", "entry", "proposal"]);
 function check(ok, message = "Proposal unavailable") {
   if (!ok) throw new Error(message);

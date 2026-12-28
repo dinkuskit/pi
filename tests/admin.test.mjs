@@ -1507,19 +1507,17 @@ test("reopen_proposal loads pending and decided proposals without a provider or 
   assert.equal(missing.toast?.type, "error");
   assert.match(missing.toast?.message ?? "", /Proposal not found/);
 
-  // After a decision is recorded, reopen shows the decision without resubmitting.
-  await host.ctx.kv.set("proposal_ledger", {
-    version: 1,
-    pending: [],
-    decisions: [
-      {
-        proposal,
-        decision: "approved",
-        decidedAt: "2026-12-28T00:05:00.000Z",
-        reviewerId: "u1",
-      },
-    ],
-  });
+  // Clicking Approve works without a Worker configured ($0 store AI), and a
+  // competing Reject cannot overwrite the recorded decision.
+  const approved = await call("approve_proposal", proposal.proposalId);
+  assert.equal(approved.toast?.type, "success");
+  assert.match(approved.toast?.message ?? "", /Approval recorded/);
+  assert.ok(validateBlockResponse(approved).valid);
+
+  const rejected = await call("reject_proposal", proposal.proposalId);
+  assert.equal(rejected.toast?.type, "error");
+  assert.match(rejected.toast?.message ?? "", /already approved/i);
+
   const decided = await call("reopen_proposal", proposal.proposalId);
   assert.equal(decided.toast?.type, "info");
   assert.match(JSON.stringify(decided.blocks), /approved by u1/);

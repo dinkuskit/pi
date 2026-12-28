@@ -1233,20 +1233,6 @@ export async function piDurableAdmin(
       : { blocks: [header("DinkusKit Pi"), ...reopenedBlocks], toast };
   }
 
-  if (!connection) {
-    return setupPage(isAdmin, collections);
-  }
-
-  if (event.type === "block_action" && event.action_id === "disconnect" && isAdmin) {
-    const entry = await ctx.settings.getVersioned<string>("connection");
-    const current = parseStoredConnection(entry?.value, route.user?.id);
-    if (!entry || !current || event.value !== disconnectTarget(current) ||
-        !(await ctx.settings.compareAndDelete("connection", entry.revision)).applied) {
-      return { blocks: [banner("error", "Connection changed", "Reload before disconnecting the Worker.")] };
-    }
-    return setupPage(true, collections);
-  }
-
   if (
     event.type === "block_action" &&
     (event.action_id === "approve_proposal" || event.action_id === "reject_proposal")
@@ -1257,6 +1243,19 @@ export async function piDurableAdmin(
       event.action_id === "approve_proposal" ? "approved" : "rejected",
       route.user?.id,
     );
+    if (!connection) {
+      return {
+        blocks: [
+          header("DinkusKit Pi"),
+          banner(
+            reviewed.toast.type === "error" ? "error" : "default",
+            reviewed.toast.type === "error" ? "Review not recorded" : "Review recorded",
+            reviewed.toast.message,
+          ),
+        ],
+        toast: reviewed.toast,
+      };
+    }
     // A failed turn read must not hide the outcome of the decision.
     const turn = await loadActiveTurn(ctx).catch(() => null);
     return workspacePage(
@@ -1270,6 +1269,20 @@ export async function piDurableAdmin(
       undefined,
       APPROVAL_TAB,
     );
+  }
+
+  if (!connection) {
+    return setupPage(isAdmin, collections);
+  }
+
+  if (event.type === "block_action" && event.action_id === "disconnect" && isAdmin) {
+    const entry = await ctx.settings.getVersioned<string>("connection");
+    const current = parseStoredConnection(entry?.value, route.user?.id);
+    if (!entry || !current || event.value !== disconnectTarget(current) ||
+        !(await ctx.settings.compareAndDelete("connection", entry.revision)).applied) {
+      return { blocks: [banner("error", "Connection changed", "Reload before disconnecting the Worker.")] };
+    }
+    return setupPage(true, collections);
   }
 
   const proposals = await loadProposals(ctx);

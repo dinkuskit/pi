@@ -452,7 +452,7 @@ test("cross-device reopen resolves stable ID links across stores without resubmi
 
   // URL contains only store, entry, and proposal IDs—no credentials, text, or decisions.
   const parsed = new URL(url);
-  assert.equal(parsed.pathname, "/_emdash/admin/pi");
+  assert.equal(parsed.pathname, "/_emdash/pi/proposals");
   assert.deepEqual([...parsed.searchParams.keys()].sort(), ["entry", "proposal", "store"]);
   assert.doesNotMatch(url, /New arrival|Featured|approved|rejected|demo-only|token|decision|verdict/i);
   assert.deepEqual(parseProposalLink(url), { storeId: "shop", entryId: "home", proposalId: ref.id });
@@ -462,7 +462,7 @@ test("cross-device reopen resolves stable ID links across stores without resubmi
   withUserinfo.username = "alice";
   withUserinfo.password = "example";
   for (const bad of [
-    "http://shop.example/_emdash/admin/pi?store=shop&entry=home&proposal=" + ref.id,
+    "http://shop.example/_emdash/pi/proposals?store=shop&entry=home&proposal=" + ref.id,
     withUserinfo.toString(),
     url + "#fragment",
     url + "&extra=value",
@@ -470,7 +470,7 @@ test("cross-device reopen resolves stable ID links across stores without resubmi
     url + "&decision=approved",
     url + "&store=other",
     "https://shop.example/other?store=shop&entry=home&proposal=" + ref.id,
-    "https://shop.example/_emdash/admin/pi?store=shop&proposal=" + ref.id,
+    "https://shop.example/_emdash/pi/proposals?store=shop&proposal=" + ref.id,
   ]) {
     assert.throws(() => parseProposalLink(bad), /Invalid proposal link/);
   }
