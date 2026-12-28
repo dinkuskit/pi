@@ -247,6 +247,42 @@ export class NativePi {
     };
   }
 
+  /**
+   * Resolve a verified, currently active Pi provider grant and model catalog
+   * for durable task execution, reusing the same store/personal rules as `/pi`.
+   */
+  async resolveGrant(input: {
+    binding: string;
+    actor: string;
+    scope: Scope;
+    id: string;
+    providerId: string;
+    modelId: string;
+    signal?: AbortSignal;
+  }): Promise<
+    | { ok: true; models: ReturnType<typeof runtime> }
+    | { ok: false; reason: "auth" | "access" | "timeout" }
+  > {
+    const { binding, actor, scope, id, providerId, modelId, signal } = input;
+    if (scope === "store" && personalKey(providerId)) return { ok: false, reason: "access" };
+    const key = scope === "store" ? "pi:v2:" + binding + ":store" : "pi:v2:" + binding + ":user:" + actor;
+    const { grant } = this.state(key);
+    if (!grant || grant.id !== id || grant.providerId !== providerId) {
+      return { ok: false, reason: "auth" };
+    }
+    if ((scope === "store" && !shareable(grant)) || this.keyLimit(grant.providerId)) {
+      return { ok: false, reason: "access" };
+    }
+    if (signal?.aborted) return { ok: false, reason: "timeout" };
+    const models = runtime(this.store(key, grant.id));
+    const model = (await available(models, grant.providerId, signal))?.find(m => m.id === modelId);
+    if (signal?.aborted) return { ok: false, reason: "timeout" };
+    if (!model || this.state(key).grant?.id !== grant.id) {
+      return { ok: false, reason: "access" };
+    }
+    return { ok: true, models };
+  }
+
   async handle(input: Input) {
     const { action, binding, actor, providerId } = input;
     if (typeof binding !== "string" || !/^[a-zA-Z0-9_-]{16,64}$/.test(binding) ||

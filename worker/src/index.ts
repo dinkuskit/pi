@@ -9,6 +9,10 @@ export interface Env {
   PI_AGENT: DurableObjectNamespace;
   PI_WORKER_TOKEN?: string;
   AZURE_OPENAI_RESOURCE_NAME?: string;
+  PI_DURABLE_READ_TASK_ENABLED?: string;
+  EMDASH_SITE?: { fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> };
+  EMDASH_SITE_URL?: string;
+  EMDASH_SITE_TOKEN?: string;
 }
 
 async function readJsonBody(request: Request): Promise<Record<string, unknown> | null> {
@@ -23,13 +27,16 @@ async function readJsonBody(request: Request): Promise<Record<string, unknown> |
 
 export class EmDashPiDurableAgent {
   private native?: import("./native").NativePi;
+  private durableRead?: import("./durable-read").DurableReadManager;
   private readonly ctx: DurableObjectState;
+  private readonly env: Env;
 
   private readonly azureConfigured: boolean;
 
   constructor(ctx: DurableObjectState, env: Env) {
     this.azureConfigured = !!env?.AZURE_OPENAI_RESOURCE_NAME?.trim();
     this.ctx = ctx;
+    this.env = env ?? ({} as Env);
     this.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS turns (
         turn_id TEXT PRIMARY KEY,
@@ -59,6 +66,24 @@ export class EmDashPiDurableAgent {
     }
   }
 
+  private async getNative(): Promise<import("./native").NativePi> {
+    const { NativePi } = await import("./native");
+    this.native ??= new NativePi(this.ctx, this.azureConfigured);
+    return this.native;
+  }
+
+  private async getDurableRead(): Promise<import("./durable-read").DurableReadManager> {
+    const { DurableReadManager } = await import("./durable-read");
+    this.durableRead ??= new DurableReadManager(this.ctx, this.env, () => this.getNative());
+    return this.durableRead;
+  }
+
+  async alarm(): Promise<void> {
+    if (this.env.PI_DURABLE_READ_TASK_ENABLED !== "true") return;
+    const manager = await this.getDurableRead();
+    await manager.alarm();
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/pi") {
@@ -66,13 +91,24 @@ export class EmDashPiDurableAgent {
       const body = await readJsonBody(request);
       if (!body) return new Response(null, { status: 400 });
       try {
-        const { NativePi } = await import("./native");
-        this.native ??= new NativePi(this.ctx, this.azureConfigured);
-        const result = await this.native.handle(body);
+        const native = await this.getNative();
+        const result = await native.handle(body);
         return Response.json(result, { headers: { "cache-control": "no-store" } });
       } catch {
         // SDK errors can contain private provider payloads.
         return Response.json({ ok: false }, { status: 503 });
+      }
+    }
+    if (url.pathname === "/durable/read-task") {
+      if (request.method !== "POST") return new Response(null, { status: 405 });
+      const body = await readJsonBody(request);
+      if (!body) return new Response(null, { status: 400 });
+      try {
+        const manager = await this.getDurableRead();
+        return await manager.handle(body);
+      } catch {
+        // Never leak internal SDK or provider error payloads.
+        return Response.json({ ok: false }, { status: 503, headers: { "cache-control": "no-store" } });
       }
     }
     if (request.method === "GET" && url.pathname === "/auth/status") {
@@ -155,12 +191,17 @@ export class EmDashPiDurableAgent {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const auth = request.headers.get("authorization");
-    const storing = request.method === "POST" && new URL(request.url).pathname === "/auth/store";
-    const native = new URL(request.url).pathname === "/pi";
-    if ((native && (!env.PI_WORKER_TOKEN?.trim() || env.PI_WORKER_TOKEN === "default")) ||
+    const pathname = new URL(request.url).pathname;
+    const storing = request.method === "POST" && pathname === "/auth/store";
+    const native = pathname === "/pi";
+    const durableRead = pathname === "/durable/read-task";
+    if (((native || durableRead) && (!env.PI_WORKER_TOKEN?.trim() || env.PI_WORKER_TOKEN === "default")) ||
         (storing && !env.PI_WORKER_TOKEN) ||
         (env.PI_WORKER_TOKEN && auth !== `Bearer ${env.PI_WORKER_TOKEN}`)) {
       return Response.json({ ok: false, error: "UNAUTHORIZED" }, { status: 401 });
+    }
+    if (durableRead && env.PI_DURABLE_READ_TASK_ENABLED !== "true") {
+      return Response.json({ ok: false, error: "DISABLED" }, { status: 404, headers: { "cache-control": "no-store" } });
     }
     const id = env.PI_AGENT.idFromName("default");
     const stub = env.PI_AGENT.get(id);
