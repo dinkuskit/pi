@@ -8,6 +8,7 @@ import {
   addProposal,
   decideProposal,
   isPendingProposal,
+  lookupProposal,
   MAX_PENDING_PROPOSALS,
   MAX_PROPOSAL_DECISIONS,
   reconcileProposals,
@@ -1149,6 +1150,89 @@ export async function piDurableAdmin(
   }
 
   const connection = await loadConnection(ctx, route.user?.id);
+
+  if (event.type === "block_action" && event.action_id === "reopen_proposal") {
+    const proposals = await loadProposals(ctx);
+    const activeTurn = connection ? await loadActiveTurn(ctx).catch(() => null) : null;
+    const proposalId = cleanText(event.value, 120);
+    const found =
+      proposalId && proposalId === event.value && proposals.available
+        ? lookupProposal(
+            { version: 1, pending: proposals.pending, decisions: proposals.decisions },
+            proposalId,
+          )
+        : { status: "not_found" as const };
+    if (found.status === "not_found") {
+      const toast = { type: "error" as const, message: "Proposal not found." };
+      return connection
+        ? workspacePage(connection, collections, proposals, activeTurn, isAdmin, undefined, toast)
+        : {
+            blocks: [header("DinkusKit Pi"), banner("error", "Proposal not found", "Check the link and store, then try again.")],
+            toast,
+          };
+    }
+    const reopenedBlocks: Block[] =
+      found.status === "pending"
+        ? [
+            banner(
+              "default",
+              "Proposal reopened",
+              "Reviewing this proposal does not change or publish content.",
+            ),
+            fields(
+              ["Proposal ID", found.proposal.proposalId],
+              ["Proposal", found.proposal.summary],
+              ["Tool / Action", found.proposal.targetTool],
+              ["Model", found.proposal.model],
+              ...(found.proposal.collection
+                ? [["Target Entry", `${found.proposal.collection}/${found.proposal.entryId ?? ""}`] as [string, string]]
+                : []),
+            ),
+            {
+              type: "actions",
+              elements: [
+                {
+                  type: "button",
+                  label: "Approve",
+                  action_id: "approve_proposal",
+                  value: found.proposal.proposalId,
+                  style: "primary",
+                },
+                {
+                  type: "button",
+                  label: "Reject",
+                  action_id: "reject_proposal",
+                  value: found.proposal.proposalId,
+                  style: "danger",
+                },
+              ],
+            },
+          ]
+        : [
+            banner(
+              "default",
+              "Proposal already reviewed",
+              `This proposal was ${found.decision.decision} by ${found.decision.reviewerId} at ${found.decision.decidedAt}. No content was changed.`,
+            ),
+            fields(
+              ["Proposal ID", found.decision.proposal.proposalId],
+              ["Proposal", found.decision.proposal.summary],
+              ["Decision", found.decision.decision === "approved" ? "Approved" : "Rejected"],
+              ["Reviewed", found.decision.decidedAt],
+            ),
+          ];
+    const toast = {
+      type: "info" as const,
+      message:
+        found.status === "pending"
+          ? "Proposal loaded. No content was changed."
+          : `Already ${found.decision.decision} at ${found.decision.decidedAt}. No content was changed.`,
+    };
+    return connection
+      ? workspacePage(connection, collections, proposals, activeTurn, isAdmin, reopenedBlocks, toast)
+      : { blocks: [header("DinkusKit Pi"), ...reopenedBlocks], toast };
+  }
+
   if (!connection) {
     return setupPage(isAdmin, collections);
   }

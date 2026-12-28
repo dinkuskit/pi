@@ -12,8 +12,74 @@ function unconfirmed() {
 
 const legacyKey = "store-home-opener";
 const id = (value) => typeof value === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
+const PROPOSAL_LINK_PATH = "/_emdash/admin/pi";
+const PROPOSAL_LINK_KEYS = new Set(["store", "entry", "proposal"]);
 function check(ok, message = "Proposal unavailable") {
   if (!ok) throw new Error(message);
+}
+
+// Stable cross-device link identifying one proposal in the store admin.
+// Carries only store, entry, and proposal IDs—never credentials, text, or decisions.
+export function formatProposalLink(origin, design, proposalRef) {
+  let base;
+  try {
+    base = new URL(origin);
+  } catch {
+    throw new Error("Invalid proposal link");
+  }
+  check(
+    base.protocol === "https:" &&
+      !base.username &&
+      !base.password &&
+      !base.search &&
+      !base.hash &&
+      base.origin === origin,
+    "Invalid proposal link",
+  );
+  check(
+    proposalRef?.v === 1 &&
+      proposalRef.owner === "pi" &&
+      proposalRef.kind === "proposal" &&
+      id(proposalRef.storeId) &&
+      id(proposalRef.id) &&
+      Object.keys(proposalRef).length === 5,
+    "Invalid proposal link",
+  );
+  const selected = selection(proposalRef.storeId, design);
+  const url = new URL(PROPOSAL_LINK_PATH, base.origin);
+  url.searchParams.set("store", proposalRef.storeId);
+  url.searchParams.set("entry", selected.id);
+  url.searchParams.set("proposal", proposalRef.id);
+  return url.toString();
+}
+
+export function parseProposalLink(input) {
+  check(typeof input === "string" && input.length > 0 && input.length <= 1024, "Invalid proposal link");
+  let url;
+  try {
+    url = new URL(input);
+  } catch {
+    throw new Error("Invalid proposal link");
+  }
+  check(
+    url.protocol === "https:" &&
+      !url.username &&
+      !url.password &&
+      !url.hash &&
+      url.pathname === PROPOSAL_LINK_PATH,
+    "Invalid proposal link",
+  );
+  const seen = new Set();
+  for (const [key, value] of url.searchParams.entries()) {
+    check(PROPOSAL_LINK_KEYS.has(key) && !seen.has(key) && id(value), "Invalid proposal link");
+    seen.add(key);
+  }
+  check(seen.size === PROPOSAL_LINK_KEYS.size, "Invalid proposal link");
+  return {
+    storeId: url.searchParams.get("store"),
+    entryId: url.searchParams.get("entry"),
+    proposalId: url.searchParams.get("proposal"),
+  };
 }
 
 function fieldLimit(blockType, field) {
@@ -220,6 +286,14 @@ export function headlineProposals({ storeId, actorId, storage, authorize, open, 
 
     async get(input) {
       return structuredClone((await read(input, "read")).value);
+    },
+
+    async reopen(link) {
+      const { storeId: linkStore, entryId, proposalId } = parseProposalLink(link);
+      check(linkStore === storeId);
+      const item = (await read(ref(proposalId), "read")).value;
+      check(item.target.design.id === entryId);
+      return structuredClone(item);
     },
 
     async review(input, decision) {

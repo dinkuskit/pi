@@ -1468,3 +1468,61 @@ test("a store-funded Send form can dispatch at most once, including after the ta
   assert.equal((await send(id)).toast?.type,"error");
   assert.equal(sends,2);
 });
+
+test("reopen_proposal loads pending and decided proposals without a provider or side effects", async () => {
+  const host = createHost();
+  const proposal = {
+    proposalId: "prop_reopen_1",
+    model: "test/model",
+    collection: "pages",
+    entryId: "home",
+    summary: "Tighten hero eyebrow",
+    targetTool: "content:update",
+    createdAt: "2026-12-28T00:00:00.000Z",
+  };
+  await host.ctx.kv.set("proposal_ledger", {
+    version: 1,
+    pending: [proposal],
+    decisions: [],
+  });
+  const call = (action_id, value, role = 40) =>
+    plugin.routes.admin.handler(
+      { ...host.route({ type: "block_action", action_id, value }), user: { id: "u1", role } },
+      host.ctx,
+    );
+
+  // Below Editor role is rejected.
+  const denied = await call("reopen_proposal", proposal.proposalId, 10);
+  assert.match(JSON.stringify(denied.blocks), /Permission denied/);
+
+  // Works with no Worker/provider configured ($0 store AI).
+  const reopened = await call("reopen_proposal", proposal.proposalId);
+  assert.equal(reopened.toast?.type, "info");
+  assert.match(JSON.stringify(reopened.blocks), /Tighten hero eyebrow/);
+  assert.match(JSON.stringify(reopened.blocks), /does not change or publish content/);
+  assert.ok(validateBlockResponse(reopened).valid);
+
+  // Unknown ID reveals nothing.
+  const missing = await call("reopen_proposal", "prop_missing");
+  assert.equal(missing.toast?.type, "error");
+  assert.match(missing.toast?.message ?? "", /Proposal not found/);
+
+  // After a decision is recorded, reopen shows the decision without resubmitting.
+  await host.ctx.kv.set("proposal_ledger", {
+    version: 1,
+    pending: [],
+    decisions: [
+      {
+        proposal,
+        decision: "approved",
+        decidedAt: "2026-12-28T00:05:00.000Z",
+        reviewerId: "u1",
+      },
+    ],
+  });
+  const decided = await call("reopen_proposal", proposal.proposalId);
+  assert.equal(decided.toast?.type, "info");
+  assert.match(JSON.stringify(decided.blocks), /approved by u1/);
+  assert.match(JSON.stringify(decided.blocks), /No content was changed/);
+  assert.ok(validateBlockResponse(decided).valid);
+});

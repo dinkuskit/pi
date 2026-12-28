@@ -2,7 +2,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import plugin from "../dist/plugin.mjs";
 import { createHost } from "./host.mjs";
-import { fieldValue, headlineProposals, sectionTarget } from "../host/headlines.mjs";
+import {
+  fieldValue,
+  formatProposalLink,
+  headlineProposals,
+  parseProposalLink,
+  sectionTarget,
+} from "../host/headlines.mjs";
 import { homeHeadlines } from "../host/home.mjs";
 
 const design = { v: 1, owner: "canvas", kind: "design", id: "home", storeId: "shop", revision: "r1" };
@@ -413,4 +419,139 @@ test("section validation rejects invalid block/field combinations, conflicting t
     make({ suggest: async ({ requestId }) => ({ requestId, actor: "u1", field: "eyebrow", value: "One", headline: "Two", model: "test/one" }) }).request(validEyebrow),
   );
   assert.equal(rows.size, 0);
+});
+
+test("cross-device reopen resolves stable ID links across stores without resubmitting or billing", async () => {
+  const { state, make, rows } = fixture();
+  const sectionTargetDef = {
+    design,
+    base: target.base,
+    blockKey: "hero-1",
+    blockType: "store_hero",
+    blockVersion: 1,
+    field: "eyebrow",
+    before: "Featured",
+  };
+  state.before = "Featured";
+  state.view = {
+    resource: design,
+    base: target.base,
+    blockKey: "hero-1",
+    blockType: "store_hero",
+    blockVersion: 1,
+    field: "eyebrow",
+    value: "Featured",
+    headline: "Featured",
+  };
+  state.result = { reply: "New arrival" };
+
+  // 1. Start a section proposal on phone.
+  const ref = await make().request(sectionTargetDef);
+  assert.equal(state.calls, 1);
+  const url = formatProposalLink("https://shop.example", design, ref);
+
+  // URL contains only store, entry, and proposal IDs—no credentials, text, or decisions.
+  const parsed = new URL(url);
+  assert.equal(parsed.pathname, "/_emdash/admin/pi");
+  assert.deepEqual([...parsed.searchParams.keys()].sort(), ["entry", "proposal", "store"]);
+  assert.doesNotMatch(url, /New arrival|Featured|approved|rejected|demo-only|token|decision|verdict/i);
+  assert.deepEqual(parseProposalLink(url), { storeId: "shop", entryId: "home", proposalId: ref.id });
+
+  // Reject malformed or over-broad URLs.
+  for (const bad of [
+    "http://shop.example/_emdash/admin/pi?store=shop&entry=home&proposal=" + ref.id,
+    "https://user:pass@shop.example/_emdash/admin/pi?store=shop&entry=home&proposal=" + ref.id,
+    url + "#fragment",
+    url + "&token=secret",
+    url + "&headline=Spoofed",
+    url + "&decision=approved",
+    url + "&store=other",
+    "https://shop.example/other?store=shop&entry=home&proposal=" + ref.id,
+    "https://shop.example/_emdash/admin/pi?store=shop&proposal=" + ref.id,
+  ]) {
+    assert.throws(() => parseProposalLink(bad), /Invalid proposal link/);
+  }
+  assert.throws(() => formatProposalLink("http://shop.example", design, ref), /Invalid proposal link/);
+  assert.throws(() => formatProposalLink("https://shop.example?x=1", design, ref), /Invalid proposal link/);
+
+  // 2. Reopen on laptop with no provider/billing connection ($0 store AI).
+  const laptop = make({ suggest: undefined });
+  const reopened = await laptop.reopen(url);
+  assert.equal(reopened.proposalRef.id, ref.id);
+  assert.equal(reopened.proposalRef.storeId, "shop");
+  assert.equal(reopened.target.design.id, "home");
+  assert.equal(reopened.target.field, "eyebrow");
+  assert.equal(reopened.value, "New arrival");
+  assert.equal(reopened.review, null);
+  assert.equal(state.calls, 1);
+
+  // Signing into another store reveals nothing without reading storage or opening the design.
+  let foreignReads = 0;
+  let foreignOpens = 0;
+  const otherStore = make({
+    storeId: "other-shop",
+    suggest: undefined,
+    storage: {
+      getVersioned: async () => { foreignReads++; },
+      compareAndSet: async () => ({ applied: false }),
+      compareAndDelete: async () => {},
+    },
+    open: async () => { foreignOpens++; return structuredClone(state.view); },
+  });
+  await assert.rejects(otherStore.reopen(url), /Proposal unavailable/);
+  assert.equal(foreignReads, 0);
+  assert.equal(foreignOpens, 0);
+
+  // Mismatched entry ID or missing permission fails closed.
+  const wrongEntry = formatProposalLink("https://shop.example", { ...design, id: "about" }, ref);
+  await assert.rejects(laptop.reopen(wrongEntry), /Proposal unavailable/);
+  state.permitted = false;
+  await assert.rejects(laptop.reopen(url), /Access denied/);
+  state.permitted = true;
+
+  // 3. Record a decision in EmDash, then reopen without resubmitting.
+  const review = await laptop.review(ref, "approved");
+  const afterReview = await laptop.reopen(url);
+  assert.equal(afterReview.review.decision, "approved");
+  assert.equal(afterReview.review.decidedAt, review.decidedAt);
+  assert.equal(state.calls, 1);
+
+  // 4. homeHeadlines enforces project membership on proposalUrl and reopen.
+  const links = new Set();
+  const projects = {
+    async open(pid, item) {
+      assert.equal(pid, "proj-1");
+      if (item.kind === "proposal") assert.ok(links.has(item.id), "Not linked");
+      return item;
+    },
+    async add(pid, item) {
+      assert.equal(pid, "proj-1");
+      links.add(item.id);
+    },
+  };
+  const host = homeHeadlines({
+    projectId: "proj-1",
+    projects,
+    reader: { open: async () => structuredClone(state.view) },
+    storeId: "shop",
+    actorId: "u1",
+    storage: {
+      async getVersioned(k) { return structuredClone(rows.get(k)); },
+      async compareAndSet(k, old, value) {
+        if ((rows.get(k)?.revision ?? null) !== old) return { applied: false };
+        const revision = crypto.randomUUID();
+        rows.set(k, { value: structuredClone(value), revision });
+        return { applied: true, revision };
+      },
+      async compareAndDelete(k, old) {
+        if (rows.get(k)?.revision === old) rows.delete(k);
+      },
+    },
+    authorize: async () => true,
+  });
+  await assert.rejects(host.proposalUrl("https://shop.example", ref), /Not linked/);
+  await assert.rejects(host.reopen(url), /Not linked/);
+  await host.link(ref);
+  assert.equal(await host.proposalUrl("https://shop.example", ref), url);
+  assert.equal((await host.reopen(url)).review.decision, "approved");
 });
