@@ -21,7 +21,9 @@
   "capabilities": [
     "network:request:unrestricted",
     "schema:read",
-    "content:read"
+    "content:read",
+    "admin.editor-draft:read",
+    "admin.editor-draft:patch"
   ],
   "storage": {},
   "admin": {
@@ -44,7 +46,18 @@
       {
         "id": "pi-assistant",
         "title": "Pi Assistant",
-        "route": "editor/assistant"
+        "route": "editor/assistant",
+        "collections": ["pages", "posts", "events", "articles", "news", "docs", "projects", "products", "collections"],
+        "draft": {
+          "read": {
+            "fields": ["title", "subtitle", "summary", "excerpt", "description", "headline", "layout"],
+            "translatable": true
+          },
+          "patch": {
+            "fields": ["title", "subtitle", "summary", "excerpt", "description", "headline", "layout"],
+            "translatable": true
+          }
+        }
       }
     ]
   }

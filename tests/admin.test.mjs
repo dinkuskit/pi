@@ -1594,3 +1594,169 @@ test("personal event site uses collection-neutral copy and does not assume pages
   assert.doesNotThrow(() => validateBlockResponse(eventPanel));
   assert.equal(eventPanel.blocks.some(b => b.type === "form" && b.block_id === "pi-entry-form"), true);
 });
+
+test("editor panel supports Option A approve-then-patch draft flow with stale/entry/role guards", async () => {
+  let modelCalls = 0;
+  const { ctx, route } = createHost({
+    role: 40,
+    collections: [{ slug: "events", label: "Events" }],
+    initialConnection: {
+      workerUrl: "https://pi-assistant.example.workers.dev",
+      model: "test/local-v1",
+      workerToken: "example-token",
+      workerBinding: "event-binding",
+      authorityMode: "propose_with_approval",
+      enabledCollections: ["events"],
+      choices: [{
+        actor: "u1",
+        model: "test/local-v1",
+        provider: { scope: "personal", id: "p1", providerId: "test", authType: "api_key", label: "Test" },
+      }],
+    },
+    httpFetch: async () => {
+      modelCalls++;
+      return Response.json({
+        ok: true,
+        binding: "event-binding",
+        scope: "personal",
+        id: "p1",
+        model: "local-v1",
+        responseModel: "local-v1-simulated",
+        status: "completed",
+        reply: "Summer Acoustic Night — Courtyard Edition",
+      });
+    },
+  });
+  const entry = { collection: "events", id: "evt-1", locale: "en", version: 1 };
+  const draft = (title, entryId = "evt-1") => ({ entryId, fields: { title, summary: "Outdoor music." } });
+  const call = (input, role = 40) =>
+    editorPanel({ ...route(input, entry), ui: { surface: "content-editor-panel", locale: "en", direction: "ltr", entry }, user: { id: "u1", role } }, ctx);
+
+  // Open propose form with valid draft snapshot.
+  const form = await call({ type: "block_action", action_id: "open_propose_form", draft: draft("Summer Acoustic Night") });
+  assert.doesNotThrow(() => validateBlockResponse(form));
+  assert.equal(form.blocks.some(b => b.type === "form" && b.block_id === "pi-propose-field-form"), true);
+
+  // Blank proposed text asks the connected provider (simulated) for one title change.
+  const created = await call({
+    type: "form_submit",
+    action_id: "propose_field_change",
+    values: { field: "title", proposed: "" },
+    draft: draft("Summer Acoustic Night"),
+  });
+  assert.doesNotThrow(() => validateBlockResponse(created));
+  assert.equal(modelCalls, 1);
+  assert.equal(created.patch, undefined);
+  assert.equal(created.toast?.type, "success");
+
+  const ledger = await ctx.kv.get("proposal_ledger");
+  const propId = ledger.pending[0].proposalId;
+  assert.equal(ledger.pending[0].field, "title");
+  assert.equal(ledger.pending[0].before, "Summer Acoustic Night");
+  assert.equal(ledger.pending[0].after, "Summer Acoustic Night — Courtyard Edition");
+
+  // Approve alone never emits a patch.
+  const approved = await call({ type: "block_action", action_id: "approve_entry_proposal", value: propId });
+  assert.doesNotThrow(() => validateBlockResponse(approved));
+  assert.equal(approved.patch, undefined);
+  assert.equal(approved.toast?.type, "success");
+
+  // Revoked role refused.
+  const revoked = await call({ type: "block_action", action_id: "apply_entry_proposal", value: propId, draft: draft("Summer Acoustic Night") }, 10);
+  assert.equal(revoked.patch, undefined);
+  assert.match(JSON.stringify(revoked.blocks), /Permission denied/);
+
+  // Wrong entry draft refused.
+  const wrongEntry = await call({ type: "block_action", action_id: "apply_entry_proposal", value: propId, draft: draft("Summer Acoustic Night", "other") });
+  assert.equal(wrongEntry.patch, undefined);
+  assert.equal(wrongEntry.toast?.type, "error");
+
+  // Stale draft refused fail-closed.
+  const stale = await call({ type: "block_action", action_id: "apply_entry_proposal", value: propId, draft: draft("Edited Title") });
+  assert.equal(stale.patch, undefined);
+  assert.equal(stale.toast?.type, "error");
+  assert.match(stale.toast?.message ?? "", /changed after/i);
+
+  // Matching draft emits editor-draft-patch strictly for title.
+  const applied = await call({ type: "block_action", action_id: "apply_entry_proposal", value: propId, draft: draft("Summer Acoustic Night") });
+  assert.doesNotThrow(() => validateBlockResponse(applied));
+  assert.deepEqual(applied.patch, {
+    type: "editor-draft-patch",
+    operations: [{ op: "set", field: "title", value: "Summer Acoustic Night — Courtyard Edition" }],
+  });
+
+  // Already-applied draft is idempotent with no duplicate patch.
+  const again = await call({ type: "block_action", action_id: "apply_entry_proposal", value: propId, draft: draft("Summer Acoustic Night — Courtyard Edition") });
+  assert.equal(again.patch, undefined);
+  assert.equal(again.toast?.type, "info");
+});
+
+test("first setup auto-enables discovered collections and personal sign-in auto-selects a default model", async () => {
+  const { ctx, route } = createHost({
+    role: 50,
+    collections: [
+      { slug: "events", label: "Events" },
+      { slug: "posts", label: "Posts" },
+    ],
+    httpFetch: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      return Response.json({
+        ok: true,
+        binding: body.binding,
+        scope: body.scope,
+        revision: "rev-1",
+        providers: [{ id: "test", name: "Test Provider", key: true }],
+        active: { id: "g1", providerId: "test", label: "Test Provider", authType: "api_key", models: ["default-chat", "alt-chat"] },
+      });
+    },
+  });
+
+  // Save Worker connection without specifying enabledCollections -> auto-enables all discovered collections.
+  const saved = await admin(
+    route({
+      type: "form_submit",
+      action_id: "save_connection",
+      values: { workerUrl: "https://pi.example.workers.dev", workerToken: "tok-123", authorityMode: "propose_with_approval" },
+    }),
+    ctx,
+  );
+  assert.doesNotThrow(() => validateBlockResponse(saved));
+  assert.equal(saved.toast?.type, "success");
+  const connAfterSave = JSON.parse(await ctx.settings.get("connection"));
+  assert.deepEqual(connAfterSave.enabledCollections, ["events", "posts"]);
+
+  // Opening personal providers auto-selects first model from active personal grant.
+  const personal = await admin(route({ type: "block_action", action_id: "pi_list" }), ctx);
+  assert.doesNotThrow(() => validateBlockResponse(personal));
+  const connAfterList = JSON.parse(await ctx.settings.get("connection"));
+  assert.equal(connAfterList.choices[0].model, "test/default-chat");
+  assert.equal(connAfterList.choices[0].provider.scope, "personal");
+
+  // Store scope must NOT auto-select a model (explicit opt-in required for shared billing).
+  const storeHost = createHost({
+    role: 50,
+    collections: [{ slug: "events", label: "Events" }],
+    initialConnection: {
+      workerUrl: "https://pi.example.workers.dev",
+      model: "Select a Pi model",
+      workerToken: "tok-123",
+      workerBinding: "b1",
+      authorityMode: "propose_with_approval",
+      enabledCollections: ["events"],
+    },
+    httpFetch: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      return Response.json({
+        ok: true,
+        binding: body.binding,
+        scope: body.scope,
+        revision: "rev-1",
+        providers: [{ id: "test", name: "Test Provider", key: true }],
+        active: { id: "s1", providerId: "test", label: "Test Provider", authType: "api_key", models: ["default-chat"] },
+      });
+    },
+  });
+  await admin(storeHost.route({ type: "block_action", action_id: "pi_store_list" }), storeHost.ctx);
+  const storeConn = JSON.parse(await storeHost.ctx.settings.get("connection"));
+  assert.equal(storeConn.choices?.length ?? 0, 0);
+});

@@ -124,8 +124,16 @@ export function heroTarget(view) {
 export function sectionTarget(view) {
   const { blockKey, blockType, blockVersion, field } = view;
   if (blockKey === undefined && blockType === undefined && blockVersion === undefined) {
+    if (field === "title") {
+      check(view.resource?.owner === "emdash" && view.resource?.kind === "entry");
+      return { blockKey: "title", field: "title" };
+    }
     check(field === undefined || field === "headline");
     return { blockKey: legacyKey, field: "headline" };
+  }
+  if (field === "title" && blockType === undefined && blockVersion === undefined) {
+    check(id(blockKey) && view.resource?.owner === "emdash" && view.resource?.kind === "entry");
+    return { blockKey, field: "title" };
   }
   check(id(blockKey) && Object.hasOwn(sectionFields, blockType) && blockVersion === 1);
   const selectedField = resolveField(blockType, field);
@@ -135,11 +143,11 @@ export function sectionTarget(view) {
 
 function selection(store, input) {
   const { v, storeId, owner, kind, id: entry, revision } = input ?? {};
+  const validKind = (owner === "canvas" && kind === "design") || (owner === "emdash" && kind === "entry");
   check(
     v === 1 &&
       storeId === store &&
-      owner === "canvas" &&
-      kind === "design" &&
+      validKind &&
       id(entry) &&
       id(revision) &&
       Object.keys(input).length === 6,
@@ -192,9 +200,12 @@ export function headlineProposals({ storeId, actorId, storage, authorize, open, 
   async function current(action, target, proposalRef, historical = false) {
     const design = selection(storeId, target.design);
     check(id(target.blockKey) && typeof target.field === "string");
+    const entryTitle = target.field === "title" && design.owner === "emdash" && design.kind === "entry";
     const legacy =
       target.blockKey === legacyKey && target.blockType === undefined && target.blockVersion === undefined;
-    if (legacy) {
+    if (entryTitle) {
+      check(target.blockType === undefined && target.blockVersion === undefined);
+    } else if (legacy) {
       check(target.field === "headline");
     } else {
       check(target.blockVersion === 1 && fieldLimit(target.blockType, target.field) !== undefined);
@@ -205,11 +216,13 @@ export function headlineProposals({ storeId, actorId, storage, authorize, open, 
     check(
       block.blockKey === target.blockKey &&
         block.field === target.field &&
-        (legacy
-          ? block.blockType === undefined || block.blockType === "home_opener"
-          : block.blockType !== undefined &&
-            block.blockType === target.blockType &&
-            block.blockVersion === target.blockVersion),
+        (entryTitle
+          ? block.blockType === undefined && block.blockVersion === undefined
+          : legacy
+            ? block.blockType === undefined || block.blockType === "home_opener"
+            : block.blockType !== undefined &&
+              block.blockType === target.blockType &&
+              block.blockVersion === target.blockVersion),
     );
     const found = selection(storeId, view.resource);
     check(found.id === design.id && found.revision === design.revision && fieldValue(view) === target.before);
@@ -237,21 +250,27 @@ export function headlineProposals({ storeId, actorId, storage, authorize, open, 
   return {
     async request(input) {
       const design = selection(storeId, input.design);
-      const { base, before, field, blockKey, blockType, blockVersion } = input;
+      const { base, before, field, blockKey, blockType, blockVersion, collection } = input;
+      const entryTitle = field === "title" && design.owner === "emdash" && design.kind === "entry" &&
+        blockType === undefined && blockVersion === undefined && id(blockKey);
       const legacy = blockKey === legacyKey && blockType === undefined && blockVersion === undefined;
-      const limit = legacy
-        ? field === "headline" ? 160 : undefined
-        : blockVersion === 1 ? fieldLimit(blockType, field) : undefined;
+      const limit = entryTitle
+        ? 160
+        : legacy
+          ? field === "headline" ? 160 : undefined
+          : blockVersion === 1 ? fieldLimit(blockType, field) : undefined;
       check(
         limit !== undefined &&
           typeof base === "string" &&
           base.length > 0 &&
           typeof before === "string" &&
           before.trim() &&
-          before.length <= limit,
+          before.length <= limit &&
+          (collection === undefined || (typeof collection === "string" && /^[a-z][a-z0-9_]{0,62}$/.test(collection))),
       );
       const target = { design, base, before, field, blockKey };
-      if (!legacy) Object.assign(target, { blockType, blockVersion });
+      if (!legacy && !entryTitle) Object.assign(target, { blockType, blockVersion });
+      if (collection !== undefined) target.collection = collection;
       const proposalRef = ref(crypto.randomUUID());
       const rowKey = storageKey(proposalRef.id);
       await current("request", target, proposalRef);
@@ -268,8 +287,14 @@ export function headlineProposals({ storeId, actorId, storage, authorize, open, 
         );
         let result;
         try {
-          const suggestInput =
-            target.field === "headline"
+          const suggestInput = entryTitle
+            ? {
+                requestId: proposalRef.id,
+                before,
+                field: "title",
+                ...(collection !== undefined ? { collection } : {}),
+              }
+            : target.field === "headline"
               ? { requestId: proposalRef.id, before }
               : { requestId: proposalRef.id, before, blockType: target.blockType, field: target.field };
           result = await suggest(suggestInput);
