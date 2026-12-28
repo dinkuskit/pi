@@ -116,7 +116,7 @@ jobs:
       - name: Bundle EmDash Registry artifact
         id: bundle
         env:
-          OUT_DIR: ${{ runner.temp }}/emdash-release
+          OUT_DIR: .emdash-release
           EXPECTED_SLUG: ${{ steps.meta.outputs.slug }}
         run: |
           set -euo pipefail
