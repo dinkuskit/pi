@@ -1,0 +1,22 @@
+{
+  "home_opener": {
+    "defaultField": "headline",
+    "fields": { "headline": 160, "eyebrow": 80, "deck": 320 }
+  },
+  "store_hero": {
+    "defaultField": "headline",
+    "fields": { "headline": 160, "eyebrow": 80, "deck": 320 }
+  },
+  "query_card": {
+    "defaultField": "heading",
+    "fields": { "heading": 160 }
+  },
+  "collapsible_section": {
+    "defaultField": "heading",
+    "fields": { "heading": 160 }
+  },
+  "spec_table": {
+    "defaultField": "heading",
+    "fields": { "heading": 160 }
+  }
+}
