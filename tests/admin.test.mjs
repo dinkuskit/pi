@@ -1598,6 +1598,7 @@ test("personal event site uses collection-neutral copy and does not assume pages
 
 test("editor panel supports Option A approve-then-patch draft flow with stale/entry/role guards", async () => {
   let modelCalls = 0;
+  const seenPrompts = [];
   const { ctx, route } = createHost({
     role: 40,
     collections: [{ slug: "events", label: "Events" }],
@@ -1614,7 +1615,9 @@ test("editor panel supports Option A approve-then-patch draft flow with stale/en
         provider: { scope: "personal", id: "p1", providerId: "test", authType: "api_key", label: "Test" },
       }],
     },
-    httpFetch: async () => {
+    httpFetch: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      seenPrompts.push({ prompt: body.prompt, system: body.system });
       modelCalls++;
       return Response.json({
         ok: true,
@@ -1624,24 +1627,36 @@ test("editor panel supports Option A approve-then-patch draft flow with stale/en
         model: "local-v1",
         responseModel: "local-v1-simulated",
         status: "completed",
-        reply: "Summer Acoustic Night — Courtyard Edition",
+        reply: body.prompt.length === 500 ? "Concise outdoor music summary." : "Summer Acoustic Night — Courtyard Edition",
       });
     },
   });
   const entry = { collection: "events", id: "evt-1", locale: "en", version: 1 };
-  const draft = (title, entryId = "evt-1") => ({ entryId, fields: { title, summary: "Outdoor music." } });
+  const draft = (title, entryId = "evt-1", summary = "Outdoor music.") => ({ entryId, fields: { title, summary } });
   const call = (input, role = 40) =>
     editorPanel({ ...route(input, entry), ui: { surface: "content-editor-panel", locale: "en", direction: "ltr", entry }, user: { id: "u1", role } }, ctx);
 
   // Open propose form with valid draft snapshot.
   const form = await call({ type: "block_action", action_id: "open_propose_form", draft: draft("Summer Acoustic Night") });
   assert.doesNotThrow(() => validateBlockResponse(form));
-  assert.equal(form.blocks.some(b => b.type === "form" && b.block_id === "pi-propose-field-form"), true);
+  const proposeForm = form.blocks.find(b => b.type === "form" && b.block_id === "pi-propose-field-form");
+  assert.ok(proposeForm);
+  const submitAction = proposeForm.submit.action_id;
+
+  // Bare unreceipted submit fails closed without calling the model.
+  const bareSubmit = await call({
+    type: "form_submit",
+    action_id: "propose_field_change",
+    values: { field: "title", proposed: "" },
+    draft: draft("Summer Acoustic Night"),
+  });
+  assert.equal(bareSubmit.toast?.type, "error");
+  assert.equal(modelCalls, 0);
 
   // Blank proposed text asks the connected provider (simulated) for one title change.
   const created = await call({
     type: "form_submit",
-    action_id: "propose_field_change",
+    action_id: submitAction,
     values: { field: "title", proposed: "" },
     draft: draft("Summer Acoustic Night"),
   });
@@ -1649,6 +1664,31 @@ test("editor panel supports Option A approve-then-patch draft flow with stale/en
   assert.equal(modelCalls, 1);
   assert.equal(created.patch, undefined);
   assert.equal(created.toast?.type, "success");
+
+  // Re-submitting the same rendered form receipt is rejected without calling the model again.
+  const duplicate = await call({
+    type: "form_submit",
+    action_id: submitAction,
+    values: { field: "title", proposed: "" },
+    draft: draft("Summer Acoustic Night"),
+  });
+  assert.equal(duplicate.toast?.type, "error");
+  assert.equal(modelCalls, 1);
+
+  // A full 500-character summary stays within the Worker's 500-char prompt limit (instructions live in system).
+  const longSummary = "S".repeat(500);
+  const summaryForm = await call({ type: "block_action", action_id: "open_propose_form", draft: draft("Summer Acoustic Night", "evt-1", longSummary) });
+  const summaryAction = summaryForm.blocks.find(b => b.type === "form" && b.block_id === "pi-propose-field-form").submit.action_id;
+  const summaryCreated = await call({
+    type: "form_submit",
+    action_id: summaryAction,
+    values: { field: "summary", proposed: "" },
+    draft: draft("Summer Acoustic Night", "evt-1", longSummary),
+  });
+  assert.equal(summaryCreated.toast?.type, "success");
+  assert.equal(seenPrompts[1].prompt, longSummary);
+  assert.equal(seenPrompts[1].prompt.length, 500);
+  assert.match(seenPrompts[1].system, /summary/);
 
   const ledger = await ctx.kv.get("proposal_ledger");
   const propId = ledger.pending[0].proposalId;
