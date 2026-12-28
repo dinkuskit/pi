@@ -46,6 +46,11 @@
       {
         "id": "pi-assistant",
         "title": "Pi Assistant",
+        "route": "editor/assistant"
+      },
+      {
+        "id": "pi-draft-assistant",
+        "title": "Pi Draft Patch",
         "route": "editor/assistant",
         "collections": ["pages", "posts", "events", "articles", "news", "docs", "projects", "products", "collections"],
         "draft": {

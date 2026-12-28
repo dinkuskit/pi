@@ -1689,6 +1689,92 @@ test("editor panel supports Option A approve-then-patch draft flow with stale/en
   const again = await call({ type: "block_action", action_id: "apply_entry_proposal", value: propId, draft: draft("Summer Acoustic Night — Courtyard Edition") });
   assert.equal(again.patch, undefined);
   assert.equal(again.toast?.type, "info");
+
+  // French locale MUST NOT see or apply an English-approved proposal even when before text matches.
+  const frEntry = { collection: "events", id: "evt-1", locale: "fr", version: 1 };
+  const callFr = (input) =>
+    editorPanel({ ...route(input, frEntry), ui: { surface: "content-editor-panel", locale: "fr", direction: "ltr", entry: frEntry }, user: { id: "u1", role: 40 } }, ctx);
+  const frPanel = await callFr({ type: "panel_load" });
+  assert.doesNotMatch(JSON.stringify(frPanel.blocks), /apply_entry_proposal/);
+  const frApply = await callFr({ type: "block_action", action_id: "apply_entry_proposal", value: propId, draft: draft("Summer Acoustic Night") });
+  assert.equal(frApply.patch, undefined);
+  assert.equal(frApply.toast?.type, "error");
+
+  // Switching site authority back to read_only blocks propose and apply fail-closed.
+  const savedConn = await ctx.settings.getVersioned("connection");
+  await ctx.settings.compareAndSet("connection", savedConn.revision, JSON.stringify({ ...JSON.parse(savedConn.value), authorityMode: "read_only" }));
+  const roOpen = await call({ type: "block_action", action_id: "open_propose_form", draft: draft("Summer Acoustic Night") });
+  assert.equal(roOpen.toast?.type, "error");
+  const roApply = await call({ type: "block_action", action_id: "apply_entry_proposal", value: propId, draft: draft("Summer Acoustic Night") });
+  assert.equal(roApply.patch, undefined);
+  assert.equal(roApply.toast?.type, "error");
+  const roLoad = await call({ type: "panel_load" });
+  assert.doesNotMatch(JSON.stringify(roLoad.blocks), /open_propose_form|apply_entry_proposal/);
+});
+
+test("editor panel bounds 100 pending proposals within Block Kit limit and preserves pre-upgrade data", async () => {
+  const { ctx, route } = createHost({
+    role: 40,
+    collections: [{ slug: "case_studies", label: "Case Studies" }],
+    initialConnection: {
+      workerUrl: "https://pi-assistant.example.workers.dev",
+      model: "Select a Pi model",
+      workerToken: "example-token",
+      workerBinding: "compat-binding",
+      authorityMode: "propose_with_approval",
+      enabledCollections: ["case_studies"],
+    },
+  });
+  const pending = Array.from({ length: 100 }, (_, i) => ({
+    proposalId: `prop_bulk_${i}`,
+    model: "test/model",
+    collection: "case_studies",
+    entryId: "cs-1",
+    locale: "en",
+    field: "title",
+    before: "Before title",
+    after: `After title ${i}`,
+    summary: `Bulk ${i}`,
+    targetTool: "editor:draft_patch",
+    createdAt: "2026-12-28T00:00:00.000Z",
+  }));
+  await ctx.kv.set("proposal_ledger", { version: 1, pending, decisions: [] });
+  const entry = { collection: "case_studies", id: "cs-1", locale: "en", version: 1 };
+  const panel = await editorPanel(
+    { ...route({ type: "panel_load" }, entry), ui: { surface: "content-editor-panel", locale: "en", direction: "ltr", entry }, user: { id: "u1", role: 40 } },
+    ctx,
+  );
+  assert.equal(validateBlockResponse(panel).valid, true);
+  assert.match(JSON.stringify(panel.blocks), /Showing 20 of 100 proposals/);
+
+  // Pre-upgrade proposal without field/before/after/locale still loads in workspace and cannot be applied as a draft patch.
+  await ctx.kv.set("proposal_ledger", {
+    version: 1,
+    pending: [],
+    decisions: [{
+      proposal: {
+        proposalId: "prop_legacy_1",
+        model: "test/model",
+        collection: "case_studies",
+        entryId: "cs-1",
+        summary: "Legacy review item",
+        targetTool: "content:collaborate",
+        createdAt: "2026-12-01T00:00:00.000Z",
+      },
+      decision: "approved",
+      decidedAt: "2026-12-02T00:00:00.000Z",
+      reviewerId: "u1",
+    }],
+  });
+  const workspace = await admin(route({ type: "page_load" }), ctx);
+  assert.equal(validateBlockResponse(workspace).valid, true);
+  assert.match(JSON.stringify(workspace.blocks), /Legacy review item/);
+  const legacyApply = await editorPanel(
+    { ...route({ type: "block_action", action_id: "apply_entry_proposal", value: "prop_legacy_1", draft: { entryId: "cs-1", fields: { title: "Before" } } }, entry), ui: { surface: "content-editor-panel", locale: "en", direction: "ltr", entry }, user: { id: "u1", role: 40 } },
+    ctx,
+  );
+  assert.equal(legacyApply.patch, undefined);
+  assert.equal(legacyApply.toast?.type, "error");
 });
 
 test("first setup auto-enables discovered collections and personal sign-in auto-selects a default model", async () => {

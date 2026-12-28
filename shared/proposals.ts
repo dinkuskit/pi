@@ -18,6 +18,8 @@ export interface PendingProposal {
   field?: string;
   before?: string;
   after?: string;
+  /** Entry locale bound at proposal creation time for translatable draft fields. */
+  locale?: string;
   summary: string;
   targetTool: string;
   createdAt: string;
@@ -63,7 +65,8 @@ export function isPendingProposal(value: unknown): value is PendingProposal {
     (value.entryId === undefined || typeof value.entryId === "string") &&
     (value.field === undefined || typeof value.field === "string") &&
     (value.before === undefined || typeof value.before === "string") &&
-    (value.after === undefined || typeof value.after === "string")
+    (value.after === undefined || typeof value.after === "string") &&
+    (value.locale === undefined || typeof value.locale === "string")
   );
 }
 
