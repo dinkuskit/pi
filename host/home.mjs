@@ -1,6 +1,7 @@
 import {
   fieldValue,
   formatProposalLink,
+  handleProposalRequest,
   headlineProposals,
   parseProposalLink,
   sectionTarget,
@@ -69,7 +70,16 @@ export function homeHeadlines({ projectId, projects, reader, ...options }) {
       await projects.open(projectId, item.target.design);
       return item;
     },
+
+    handleReopen(request) {
+      return handleProposalRequest(request, options.storeId, async (url) => {
+        const item = await pi.reopen(url);
+        await projects.open(projectId, item.proposalRef);
+        await projects.open(projectId, item.target.design);
+        return item;
+      });
+    },
   };
 }
 
-export { formatProposalLink, headlineProposals, parseProposalLink };
+export { formatProposalLink, handleProposalRequest, headlineProposals, parseProposalLink };

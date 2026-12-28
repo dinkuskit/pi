@@ -147,6 +147,43 @@ function selection(store, input) {
   return { v, storeId, owner, kind, id: entry, revision };
 }
 
+export async function handleProposalRequest(request, storeId, reopen) {
+  if (!(request instanceof Request) || request.method !== "GET") {
+    return new Response("Method not allowed", {
+      status: 405,
+      headers: { Allow: "GET", "Cache-Control": "no-store" },
+    });
+  }
+  let parsed;
+  try {
+    parsed = parseProposalLink(request.url);
+  } catch {
+    return new Response("Invalid proposal link", {
+      status: 400,
+      headers: { "Cache-Control": "no-store" },
+    });
+  }
+  if (parsed.storeId !== storeId) {
+    return new Response("Proposal unavailable", {
+      status: 404,
+      headers: { "Cache-Control": "no-store" },
+    });
+  }
+  try {
+    const item = await reopen(request.url);
+    return Response.json(item, {
+      status: 200,
+      headers: { "Cache-Control": "no-store" },
+    });
+  } catch (error) {
+    const denied = error instanceof Error && error.message === "Access denied";
+    return new Response(denied ? "Access denied" : "Proposal unavailable", {
+      status: denied ? 403 : 404,
+      headers: { "Cache-Control": "no-store" },
+    });
+  }
+}
+
 export function headlineProposals({ storeId, actorId, storage, authorize, open, suggest }) {
   check(id(storeId) && typeof actorId === "string" && actorId.length > 0);
   const ref = (proposalId) => ({ v: 1, owner: "pi", kind: "proposal", storeId, id: proposalId });
@@ -297,6 +334,16 @@ export function headlineProposals({ storeId, actorId, storage, authorize, open, 
       const item = (await read(ref(proposalId), "read")).value;
       check(item.target.design.id === entryId);
       return structuredClone(item);
+    },
+
+    handleReopen(request) {
+      return handleProposalRequest(request, storeId, async (link) => {
+        const { storeId: linkStore, entryId, proposalId } = parseProposalLink(link);
+        check(linkStore === storeId);
+        const item = (await read(ref(proposalId), "read")).value;
+        check(item.target.design.id === entryId);
+        return structuredClone(item);
+      });
     },
 
     async review(input, decision) {

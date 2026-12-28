@@ -557,4 +557,18 @@ test("cross-device reopen resolves stable ID links across stores without resubmi
   await host.link(ref);
   assert.equal(await host.proposalUrl("https://shop.example", ref), url);
   assert.equal((await host.reopen(url)).review.decision, "approved");
+
+  // 5. Web Request handler binds the emitted URL path directly to the host reader.
+  const { handleReopen } = host;
+  const ok = await handleReopen(new Request(url));
+  assert.equal(ok.status, 200);
+  assert.equal(ok.headers.get("cache-control"), "no-store");
+  assert.equal((await ok.json()).review.decision, "approved");
+  assert.equal((await handleReopen(new Request(url, { method: "POST" }))).status, 405);
+  assert.equal((await handleReopen(new Request(url + "&extra=1"))).status, 400);
+  assert.equal((await handleReopen(new Request(wrongEntry))).status, 404);
+  assert.equal((await otherStore.handleReopen(new Request(url))).status, 404);
+  state.permitted = false;
+  assert.equal((await laptop.handleReopen(new Request(url))).status, 403);
+  state.permitted = true;
 });
