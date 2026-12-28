@@ -1523,4 +1523,23 @@ test("reopen_proposal loads pending and decided proposals without a provider or 
   assert.match(JSON.stringify(decided.blocks), /approved by u1/);
   assert.match(JSON.stringify(decided.blocks), /No content was changed/);
   assert.ok(validateBlockResponse(decided).valid);
+
+  // Unreadable storage reports unavailable reload guidance instead of not-found.
+  const brokenHost = createHost();
+  const brokenKv = {
+    ...brokenHost.ctx.kv,
+    get: async () => { throw new Error("storage offline"); },
+  };
+  const unavailable = await plugin.routes.admin.handler(
+    {
+      ...brokenHost.route({ type: "block_action", action_id: "reopen_proposal", value: proposal.proposalId }),
+      user: { id: "u1", role: 40 },
+    },
+    { ...brokenHost.ctx, kv: brokenKv },
+  );
+  assert.equal(unavailable.toast?.type, "error");
+  assert.match(unavailable.toast?.message ?? "", /could not be read.*Reload/i);
+  assert.doesNotMatch(JSON.stringify(unavailable.blocks), /Proposal not found/);
+  assert.match(JSON.stringify(unavailable.blocks), /Approval queue unavailable/);
+  assert.ok(validateBlockResponse(unavailable).valid);
 });

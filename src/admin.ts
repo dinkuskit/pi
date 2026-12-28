@@ -1154,9 +1154,28 @@ export async function piDurableAdmin(
   if (event.type === "block_action" && event.action_id === "reopen_proposal") {
     const proposals = await loadProposals(ctx);
     const activeTurn = connection ? await loadActiveTurn(ctx).catch(() => null) : null;
+    if (!proposals.available) {
+      const toast = {
+        type: "error" as const,
+        message: "The stored queue could not be read. Reload to try again.",
+      };
+      return connection
+        ? workspacePage(connection, collections, proposals, activeTurn, isAdmin, undefined, toast)
+        : {
+            blocks: [
+              header("DinkusKit Pi"),
+              banner(
+                "error",
+                "Approval queue unavailable",
+                "The stored queue could not be read, so pending proposals may be missing here. Reload to try again.",
+              ),
+            ],
+            toast,
+          };
+    }
     const proposalId = cleanText(event.value, 120);
     const found =
-      proposalId && proposalId === event.value && proposals.available
+      proposalId && proposalId === event.value
         ? lookupProposal(
             { version: 1, pending: proposals.pending, decisions: proposals.decisions },
             proposalId,
