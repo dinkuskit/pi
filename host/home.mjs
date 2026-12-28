@@ -1,4 +1,4 @@
-import { headlineProposals, heroTarget } from "./headlines.mjs";
+import { fieldValue, headlineProposals, sectionTarget } from "./headlines.mjs";
 
 // Site-side adapter. A project link never grants access to a proposal.
 // The caller binds a project, actor, store and read-only Design port from
@@ -29,9 +29,8 @@ export function homeHeadlines({ projectId, projects, reader, ...options }) {
       return pi.request({
         design: selected,
         base,
-        before: view.headline,
-        ...heroTarget(view),
-        field: "headline",
+        before: fieldValue(view),
+        ...sectionTarget(view),
       });
     },
 
@@ -46,8 +45,11 @@ export function homeHeadlines({ projectId, projects, reader, ...options }) {
     },
 
     async option(ref, label) {
-      const { proposalRef, headline, target } = await pi.alternative(await linked(ref));
-      return { id: proposalRef.id, label, by: "Pi", headline, target };
+      const { proposalRef, headline, value, target } = await pi.alternative(await linked(ref));
+      const text = fieldValue({ headline, value });
+      const choice = { id: proposalRef.id, label, by: "Pi", headline: text, target };
+      if (target.field !== "headline") choice.value = text;
+      return choice;
     },
   };
 }
