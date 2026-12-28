@@ -137,6 +137,20 @@ export function addProposal(
   return { ...ledger, pending: [...ledger.pending, proposal] };
 }
 
+export type ProposalLookupResult =
+  | { status: "pending"; proposal: PendingProposal }
+  | { status: "decided"; decision: ProposalDecision }
+  | { status: "not_found" };
+
+export function lookupProposal(ledger: ProposalLedger, proposalId: string): ProposalLookupResult {
+  const pending = ledger.pending.find(
+    item => isPendingProposal(item) && item.proposalId === proposalId,
+  );
+  if (isPendingProposal(pending)) return { status: "pending", proposal: pending };
+  const decision = ledger.decisions.find(item => item.proposal.proposalId === proposalId);
+  return decision ? { status: "decided", decision } : { status: "not_found" };
+}
+
 export function decideProposal(
   ledger: ProposalLedger,
   proposalId: string,

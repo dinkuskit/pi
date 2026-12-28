@@ -1,0 +1,306 @@
+name: Publish to EmDash Registry
+
+# Called only by release.yml on a version tag push (or Retry publish on that tag):
+# vX.Y.Z with release_mode 'stable' publishes `dinkus-pi`, and vX.Y.Z-beta.N
+# with release_mode 'beta' publishes `dinkus-pi-beta`. Keeping no standalone
+# trigger ensures release.yml is the sole workflow identity recorded by the Registry.
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "The pushed tag's version: X.Y.Z (stable) or X.Y.Z-beta.N (beta)"
+        required: true
+        type: string
+      release_mode:
+        description: "Delegated release mode from release.yml ('beta' or 'stable')"
+        required: true
+        type: string
+    outputs:
+      slug:
+        description: "The Registry listing published (dinkus-pi-beta or dinkus-pi)"
+        value: ${{ jobs.publish.outputs.slug }}
+      version:
+        description: "The version published"
+        value: ${{ jobs.publish.outputs.version }}
+
+permissions: {}
+
+concurrency:
+  group: emdash-registry-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Bundle and publish plugin to EmDash Registry
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && inputs.version != '' && github.ref == format('refs/tags/v{0}', inputs.version) && ((inputs.release_mode == 'beta' && contains(inputs.version, '-beta.')) || (inputs.release_mode == 'stable' && !contains(inputs.version, '-beta.')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      slug: ${{ steps.meta.outputs.slug }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Check repository visibility
+        if: ${{ github.event.repository.visibility != 'public' }}
+        run: |
+          echo "::error title=Public repository required::EmDash releases require a public GitHub repository for verifiable OIDC attestations."
+          exit 1
+
+      - name: Checkout repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Install dependencies (ignore-scripts)
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Validate version and resolve Registry listing
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_RELEASE_MODE: ${{ inputs.release_mode }}
+          TARGET_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          node --input-type=module - <<'NODE'
+          import fs from "node:fs";
+
+          const version = process.env.INPUT_VERSION || "";
+          const mode = process.env.INPUT_RELEASE_MODE || "";
+          const ref = process.env.TARGET_REF || "";
+
+          if (ref !== `refs/tags/v${version}`) {
+            throw new Error(`Tag ref ${ref} does not match version ${version}`);
+          }
+          const isBeta = /^\d+\.\d+\.\d+-beta\.\d+$/.test(version);
+          const isStable = /^\d+\.\d+\.\d+$/.test(version);
+          if (!((mode === "beta" && isBeta) || (mode === "stable" && isStable))) {
+            throw new Error(`Release mode "${mode}" does not match version "${version}"`);
+          }
+          const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+          if (pkg.version !== version) {
+            throw new Error(`package.json version (${pkg.version}) != target version (${version})`);
+          }
+          const slug = mode === "beta" ? "dinkus-pi-beta" : "dinkus-pi";
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `version=${version}\nslug=${slug}\n`);
+          NODE
+
+      - name: Typecheck, test, and verify stable Registry bundle cap
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Stamp beta listing slug in checkout only
+        if: inputs.release_mode == 'beta'
+        env:
+          SLUG: ${{ steps.meta.outputs.slug }}
+        run: |
+          set -euo pipefail
+          node --input-type=module - <<'NODE'
+          import fs from "node:fs";
+          const config = JSON.parse(fs.readFileSync("emdash-plugin.jsonc", "utf8"));
+          config.slug = process.env.SLUG;
+          fs.writeFileSync("emdash-plugin.jsonc", JSON.stringify(config, null, 2) + "\n");
+          NODE
+
+      - name: Bundle EmDash Registry artifact
+        id: bundle
+        env:
+          OUT_DIR: ${{ runner.temp }}/emdash-release
+          EXPECTED_SLUG: ${{ steps.meta.outputs.slug }}
+        run: |
+          set -euo pipefail
+          node --input-type=module - <<'NODE'
+          import { bundlePlugin } from "@emdash-cms/plugin-cli";
+          import assert from "node:assert/strict";
+          import { createHash } from "node:crypto";
+          import { execFileSync } from "node:child_process";
+          import fs from "node:fs";
+          import path from "node:path";
+
+          const outDir = process.env.OUT_DIR;
+          fs.rmSync(outDir, { recursive: true, force: true });
+          fs.mkdirSync(outDir, { recursive: true });
+          const artifact = await bundlePlugin({ dir: path.resolve("."), outDir });
+          const config = JSON.parse(fs.readFileSync("emdash-plugin.jsonc", "utf8"));
+          assert.equal(config.slug, process.env.EXPECTED_SLUG, "bundle slug mismatch");
+          const extracted = path.join(outDir, "extracted");
+          fs.mkdirSync(extracted, { recursive: true });
+          execFileSync("tar", ["-xf", artifact.tarballPath, "-C", extracted]);
+          const manifest = JSON.parse(fs.readFileSync(path.join(extracted, "manifest.json"), "utf8"));
+          assert.equal(manifest.id, process.env.EXPECTED_SLUG, "bundle manifest.id mismatch");
+          assert.ok(
+            !manifest.routes.some((route) => route.public),
+            "bundle must not expose unauthenticated public routes",
+          );
+          const backend = fs.readFileSync(path.join(extracted, "backend.js"));
+          assert.ok(backend.byteLength < 128 * 1024, `backend.js exceeds 128 KiB: ${backend.byteLength}`);
+          const bytes = fs.readFileSync(artifact.tarballPath);
+          const digest = createHash("sha256").update(bytes).digest();
+          const alphabet = "abcdefghijklmnopqrstuvwxyz234567";
+          const mh = Buffer.concat([Buffer.from([0x12, 0x20]), digest]);
+          let bits = 0, val = 0, checksum = "b";
+          for (const byte of mh) {
+            val = (val << 8) | byte;
+            bits += 8;
+            while (bits >= 5) {
+              checksum += alphabet[(val >>> (bits - 5)) & 31];
+              bits -= 5;
+            }
+          }
+          if (bits > 0) checksum += alphabet[(val << (5 - bits)) & 31];
+          fs.appendFileSync(
+            process.env.GITHUB_OUTPUT,
+            [
+              `publisher-did=${config.publisher}`,
+              `bundle-file=${artifact.tarballPath}`,
+              `bundle-size=${bytes.length}`,
+              `bundle-checksum=${checksum}`,
+            ].join("\n") + "\n",
+          );
+          NODE
+
+      - name: Check whether release is already listed on publisher PDS
+        id: registry-check
+        env:
+          PUBLISHER_DID: ${{ steps.bundle.outputs.publisher-did }}
+          EXPECTED_SLUG: ${{ steps.meta.outputs.slug }}
+          EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          node --input-type=module - <<'NODE'
+          import fs from "node:fs";
+          const did = process.env.PUBLISHER_DID;
+          const slug = process.env.EXPECTED_SLUG;
+          const version = process.env.EXPECTED_VERSION;
+          const rkey = `${slug}:${version}`;
+          const url = new URL("https://bsky.social/xrpc/com.atproto.repo.getRecord");
+          url.searchParams.set("repo", did);
+          url.searchParams.set("collection", "com.emdashcms.experimental.package.release");
+          url.searchParams.set("rkey", rkey);
+          const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+          if (res.status === 200) {
+            const record = await res.json();
+            const expectedUri = `at://${did}/com.emdashcms.experimental.package.release/${rkey}`;
+            if (record?.uri !== expectedUri) {
+              throw new Error(`Unexpected PDS record URI: ${String(record?.uri)}`);
+            }
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, "already_published=true\n");
+          } else if (res.status === 400 || res.status === 404) {
+            const body = await res.json().catch(() => null);
+            if (body?.error === "RecordNotFound") {
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, "already_published=false\n");
+            } else {
+              throw new Error(`Unexpected PDS lookup error (${res.status}): ${String(body?.error)}`);
+            }
+          } else {
+            throw new Error(`Unexpected PDS lookup status ${res.status}`);
+          }
+          NODE
+
+      - name: Upload bundled EmDash release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v7.0.0
+        with:
+          name: emdash-plugin-${{ steps.meta.outputs.slug }}-${{ steps.meta.outputs.version }}
+          path: ${{ steps.bundle.outputs.bundle-file }}
+          if-no-files-found: error
+
+      - name: Create build provenance
+        id: attest
+        if: steps.registry-check.outputs.already_published != 'true'
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: ${{ steps.bundle.outputs.bundle-file }}
+
+      - name: Publish plugin to EmDash Registry
+        id: publish
+        if: steps.registry-check.outputs.already_published != 'true'
+        continue-on-error: true
+        uses: emdash-cms/emdash/apps/release-action@45b542c016d35c7a88a590dce8e600e2384c13a9
+        with:
+          service-url: https://releases.emdashcms.com
+          publisher-did: ${{ steps.bundle.outputs.publisher-did }}
+          bundle-file: ${{ steps.bundle.outputs.bundle-file }}
+          provenance-file: ${{ steps.attest.outputs.bundle-path }}
+          wait-for-approval: "true"
+
+      - name: Verify release record on publisher PDS
+        env:
+          PUBLISHER_DID: ${{ steps.bundle.outputs.publisher-did }}
+          EXPECTED_SLUG: ${{ steps.meta.outputs.slug }}
+          EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
+          EXPECTED_SIZE: ${{ steps.bundle.outputs.bundle-size }}
+          EXPECTED_CHECKSUM: ${{ steps.bundle.outputs.bundle-checksum }}
+          ALREADY_PUBLISHED: ${{ steps.registry-check.outputs.already_published }}
+          EXPECTED_BUILDER: https://github.com/${{ github.workflow_ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          node --input-type=module - <<'NODE'
+          import { execFileSync } from "node:child_process";
+          import fs from "node:fs";
+          import path from "node:path";
+
+          const did = process.env.PUBLISHER_DID;
+          const slug = process.env.EXPECTED_SLUG;
+          const version = process.env.EXPECTED_VERSION;
+          const rkey = `${slug}:${version}`;
+          const already = process.env.ALREADY_PUBLISHED === "true";
+          const url = new URL("https://bsky.social/xrpc/com.atproto.repo.getRecord");
+          url.searchParams.set("repo", did);
+          url.searchParams.set("collection", "com.emdashcms.experimental.package.release");
+          url.searchParams.set("rkey", rkey);
+          const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+          if (!res.ok) throw new Error(`PDS lookup failed: HTTP ${res.status}`);
+          const record = await res.json();
+          const expectedUri = `at://${did}/com.emdashcms.experimental.package.release/${rkey}`;
+          if (record?.uri !== expectedUri) {
+            throw new Error(`Unexpected PDS record URI: ${String(record?.uri)}`);
+          }
+          const { value } = record;
+          if (value?.package !== slug || value?.version !== version) {
+            throw new Error(`PDS record mismatch: ${JSON.stringify(value?.package)}@${JSON.stringify(value?.version)}`);
+          }
+          const artifact = value?.artifacts?.package;
+          if (!artifact?.checksum || artifact?.blob?.mimeType !== "application/gzip") {
+            throw new Error("PDS record missing gzip package artifact");
+          }
+          if (already) {
+            const builder = value?.extensions?.["com.emdashcms.experimental.package.releaseExtension"]?.provenance?.builderId;
+            if (builder !== process.env.EXPECTED_BUILDER) {
+              throw new Error(`Unexpected provenance builder: ${JSON.stringify(builder)}`);
+            }
+            const blobUrl = new URL("https://bsky.social/xrpc/com.atproto.sync.getBlob");
+            blobUrl.searchParams.set("did", did);
+            blobUrl.searchParams.set("cid", artifact.blob.ref.$link);
+            const blobRes = await fetch(blobUrl, { signal: AbortSignal.timeout(30000) });
+            if (!blobRes.ok) throw new Error(`Blob fetch failed: HTTP ${blobRes.status}`);
+            const published = path.join(process.env.RUNNER_TEMP, "published-release.tgz");
+            fs.writeFileSync(published, Buffer.from(await blobRes.arrayBuffer()));
+            execFileSync(
+              "gh",
+              [
+                "attestation", "verify", published,
+                "--repo", process.env.GITHUB_REPOSITORY,
+                "--signer-workflow", `${process.env.GITHUB_REPOSITORY}/.github/workflows/emdash-release.yml`,
+                "--source-ref", process.env.GITHUB_REF,
+                "--deny-self-hosted-runners",
+              ],
+              { stdio: "inherit" },
+            );
+          } else {
+            if (artifact.checksum !== process.env.EXPECTED_CHECKSUM || artifact.blob.size !== Number(process.env.EXPECTED_SIZE)) {
+              throw new Error("Published PDS bundle does not match prepared tarball");
+            }
+          }
+          NODE
