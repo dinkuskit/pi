@@ -3,6 +3,7 @@ import descriptor from "@dinkuskit/pi";
 import sandbox from "@dinkuskit/pi/sandbox";
 import { homeHeadlines, headlineProposals } from "@dinkuskit/pi/host";
 
+assert.equal(descriptor.version, "0.1.0");
 assert.equal(descriptor.id, "dinkus-pi");
 assert.equal(descriptor.entrypoint, "@dinkuskit/pi/sandbox");
 assert.equal(typeof headlineProposals, "function");

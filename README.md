@@ -236,7 +236,7 @@ Packing rebuilds the descriptor and sandbox and checks the Registry backend size
 Install the resulting tarball in an EmDash host with the versions above.
 
 ```sh
-npm install /path/to/dinkuskit-pi-0.0.0.tgz
+npm install /path/to/dinkuskit-pi-0.1.0.tgz
 ```
 
 The default export is the plugin descriptor. Its entry point resolves to
@@ -257,4 +257,4 @@ npm run verify:full
 
 ## Status
 
-Unpublished scaffold (`0.0.0`, `private: true`). The Worker supports native Pi provider sign-in and one text response per prompt. A merchant can preview a proposed hero headline in Canvas before explicitly saving a draft. Persistent agent sessions and Roam integration are still planned. MIT.
+The Worker supports native Pi provider sign-in and one text response per prompt. A merchant can preview a proposed hero headline in Canvas before explicitly saving a draft. Persistent agent sessions and Roam integration are still planned. MIT.

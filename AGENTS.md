@@ -42,7 +42,7 @@ Assume every committed byte is immediately public.
 
 ## Bootstrap state and gates
 
-- Public scaffold (`0.0.0`, `"private": true`). Keep out of the DinkusKit v1
+- Preparing a scoped npm package. Keep Pi out of the DinkusKit v1
   store launch critical path (`Commerce`, `Payments`, `Ship`).
 - Run `bin/verify-pi quick` before every commit.
 - Do not publish to npm, list in an EmDash marketplace or registry, deploy,

@@ -27,8 +27,8 @@ export async function withStore(turn, run) {
     name,
     license,
   } = JSON.parse(await readFile("../../emdash-plugin.jsonc", "utf8"));
-  const version = "0.0.0";
-  const bytes = await readFile("../../.tmp/registry-bundle/build/dinkus-pi-0.0.0.tar.gz");
+  const { version } = JSON.parse(await readFile("../../package.json", "utf8"));
+  const bytes = await readFile(`../../.tmp/registry-bundle/build/${slug}-${version}.tar.gz`);
   const validated = await validatePluginBundle(bytes, { expectedSlug: slug, expectedVersion: version });
   assert.ok(validated.success);
   const { manifest } = validated.value;
