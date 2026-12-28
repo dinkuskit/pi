@@ -1690,6 +1690,52 @@ test("editor panel supports Option A approve-then-patch draft flow with stale/en
   assert.equal(seenPrompts[1].prompt.length, 500);
   assert.match(seenPrompts[1].system, /summary/);
 
+  // Empty subtitle sends a non-empty placeholder prompt while keeping exact before: "".
+  const emptyForm = await call({ type: "block_action", action_id: "open_propose_form", draft: { entryId: "evt-1", fields: { title: "Summer Acoustic Night", subtitle: "" } } });
+  const emptyAction = emptyForm.blocks.find(b => b.type === "form" && b.block_id === "pi-propose-field-form").submit.action_id;
+  const emptyCreated = await call({
+    type: "form_submit",
+    action_id: emptyAction,
+    values: { field: "subtitle", proposed: "" },
+    draft: { entryId: "evt-1", fields: { title: "Summer Acoustic Night", subtitle: "" } },
+  });
+  assert.equal(emptyCreated.toast?.type, "success");
+  assert.equal(seenPrompts[2].prompt, "(empty)");
+  assert.equal((await ctx.kv.get("proposal_ledger")).pending.at(-1).before, "");
+
+  // Over-500-char current summary fails cleanly before calling the model.
+  const callsBeforeLong = modelCalls;
+  const overForm = await call({ type: "block_action", action_id: "open_propose_form", draft: draft("Summer Acoustic Night", "evt-1", "L".repeat(501)) });
+  const overAction = overForm.blocks.find(b => b.type === "form" && b.block_id === "pi-propose-field-form").submit.action_id;
+  const overCreated = await call({
+    type: "form_submit",
+    action_id: overAction,
+    values: { field: "summary", proposed: "" },
+    draft: draft("Summer Acoustic Night", "evt-1", "L".repeat(501)),
+  });
+  assert.equal(overCreated.toast?.type, "error");
+  assert.equal(modelCalls, callsBeforeLong);
+
+  // Changing the editor's model in another tab invalidates an already-open proposal form before dispatch.
+  const staleModelForm = await call({ type: "block_action", action_id: "open_propose_form", draft: draft("Summer Acoustic Night") });
+  const staleModelAction = staleModelForm.blocks.find(b => b.type === "form" && b.block_id === "pi-propose-field-form").submit.action_id;
+  const curSettings = await ctx.settings.getVersioned("connection");
+  const parsedConn = JSON.parse(curSettings.value);
+  parsedConn.choices[0].model = "test/other-model";
+  await ctx.settings.compareAndSet("connection", curSettings.revision, JSON.stringify(parsedConn));
+  const staleModelRes = await call({
+    type: "form_submit",
+    action_id: staleModelAction,
+    values: { field: "title", proposed: "" },
+    draft: draft("Summer Acoustic Night"),
+  });
+  assert.equal(staleModelRes.toast?.type, "error");
+  assert.equal(modelCalls, callsBeforeLong);
+  // Restore original model for remaining assertions in this test.
+  const restoredSettings = await ctx.settings.getVersioned("connection");
+  parsedConn.choices[0].model = "test/local-v1";
+  await ctx.settings.compareAndSet("connection", restoredSettings.revision, JSON.stringify(parsedConn));
+
   const ledger = await ctx.kv.get("proposal_ledger");
   const propId = ledger.pending[0].proposalId;
   assert.equal(ledger.pending[0].field, "title");
