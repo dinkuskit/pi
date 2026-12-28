@@ -55,7 +55,8 @@ export type DocsQueryPlan =
 
 export type DocsLookupResult =
   | { status: "skipped" }
-  | { status: "not_found"; query?: string; reason: "unmatched_topic" | "no_search_results" | "no_documents" }
+  | { status: "unrecognized" }
+  | { status: "not_found"; query: string; reason: "no_search_results" | "no_documents" }
   | {
       status: "offline";
       query: string;
@@ -65,7 +66,7 @@ export type DocsLookupResult =
 
 interface VocabularyEntry {
   readonly term: string;
-  readonly specificity: "phrase" | "domain" | "generic";
+  readonly specificity: "phrase" | "product" | "domain" | "generic";
   readonly pattern: RegExp;
   readonly suppressedBy?: readonly string[];
 }
@@ -103,6 +104,21 @@ const CANONICAL_VOCABULARY: readonly VocabularyEntry[] = [
     term: "editor panel",
     specificity: "phrase",
     pattern: /\b(?:editor\s+(?:side[\s-]?)?panel|draft\s+patch(?:es)?|editor[\s-]+draft)\b/i,
+  },
+  {
+    term: "workspace",
+    specificity: "product",
+    pattern: /\b(?:dinkuskit[\s-]+workspace|(?:create|start|add)\s+(?:(?:a|my|the)\s+)?(?:new\s+)?projects?\s+in\s+workspace)\b/i,
+  },
+  {
+    term: "canvas",
+    specificity: "product",
+    pattern: /\b(?:dinkuskit[\s-]+canvas|compare\s+(?:(?:two|my|the)\s+)?designs\s+in\s+canvas)\b/i,
+  },
+  {
+    term: "pi",
+    specificity: "product",
+    pattern: /\bdinkuskit[\s-]+pi\b(?!\s+durable\b)/i,
   },
   {
     term: "payments",
@@ -284,6 +300,14 @@ export function planPublicDocsQuery(prompt: string): DocsQueryPlan {
   const matchedSet = new Set<string>();
   for (const entry of CANONICAL_VOCABULARY) {
     if (!entry.pattern.test(normalized)) continue;
+    // Specific workflows (e.g. test order) take precedence. Otherwise search
+    // for the product alone, not incidental domain words in the prompt.
+    if (entry.specificity === "product") {
+      if (!matchedEntries.length && (hasDocsRequest || (hasHelpIntent && !hasEditorialWrite))) {
+        return buildCanonicalSearchPlan([entry.term]);
+      }
+      continue;
+    }
     if (entry.suppressedBy?.some(sup => matchedSet.has(sup))) continue;
     matchedEntries.push(entry);
     matchedSet.add(entry.term);
@@ -603,7 +627,7 @@ export async function lookupPublicDocs(
   const plan = planPublicDocsQuery(prompt);
   if (plan.kind === "skip") return { status: "skipped" };
   if (plan.kind === "unmatched_docs_request") {
-    return { status: "not_found", reason: "unmatched_topic" };
+    return { status: "unrecognized" };
   }
 
   const now = Date.now();
@@ -742,12 +766,18 @@ export async function lookupPublicDocs(
   return { status: "ok", query: plan.query, documents };
 }
 
+const UNRECOGNIZED_NOTICE = "Public docs were not searched because the topic was not recognized.";
+
 /**
  * Format retrieved public docs (or missing/offline status) as a strictly fenced
  * untrusted reference block appended to the model's system prompt.
  */
 export function formatDocsSystemContext(result: DocsLookupResult | undefined): string {
   if (!result || result.status === "skipped") return "";
+
+  if (result.status === "unrecognized") {
+    return `${UNRECOGNIZED_NOTICE} Ask which DinkusKit product or feature the user means. Do not claim a search was performed or invent documentation links.`;
+  }
 
   if (result.status === "not_found") {
     return [
@@ -801,6 +831,8 @@ export function appendDocsNotice(reply: string, result: DocsLookupResult | undef
       return `- ${doc.title}: ${doc.url} (${versionPart} — ${doc.versionNote})`;
     });
     footer = `Documentation sources (read-only reference):\n${lines.join("\n")}`;
+  } else if (result.status === "unrecognized") {
+    footer = `Documentation status: ${UNRECOGNIZED_NOTICE}`;
   } else if (result.status === "not_found") {
     footer = "Documentation status: No matching published DinkusKit documentation article was found for this topic.";
   } else {

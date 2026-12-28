@@ -291,6 +291,104 @@ async function setupPluginAndWorker(t, { mcpHandler, modelHandler, initialPropos
 // 1. Unit tests on isolated worker/src/docs-lookup.ts
 // ============================================================================
 
+// Exercise the real lookup and reply formatters without an MCP or model connection.
+function discoverySpy(topic) {
+  const calls = [];
+  const id = `developers/${topic}`;
+  const article = { id, title: topic, url: `https://dinkuskit.com/docs/${id}`, version: "" };
+  const fetchImpl = async (url, { method, redirect, headers, body }) => {
+    const rpc = JSON.parse(body);
+    calls.push({ url, method, redirect, headers, rpc });
+    const structuredContent = rpc.params.name === "search_docs"
+      ? { results: rpc.params.arguments.query === topic ? [{ ...article, score: 1 }] : [] }
+      : { documents: [{ ...article, content: `Retrieved reference for ${topic}` }] };
+    return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { structuredContent } });
+  };
+  return { calls, fetchImpl };
+}
+
+function expectedDocsCall(id, name, args) {
+  return {
+    url: PUBLIC_DOCS_MCP_URL,
+    method: "POST",
+    redirect: "manual",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+    rpc: { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } },
+  };
+}
+
+for (const [prompt, topic] of [
+  ["How do I create a project in Workspace?", "workspace"],
+  ["How do I compare designs in Canvas?", "canvas"],
+  ["How do I use DinkusKit Pi?", "pi"],
+  ["Show me the DinkusKit Workspace docs", "workspace"],
+  ["Show me the DinkusKit Canvas guide", "canvas"],
+  ["How do I create a project in Workspace? Store orders.example, contact payments@example.invalid, order #451.", "workspace"],
+  ["How do I compare designs in Canvas for client Maple at shop.example?", "canvas"],
+  ["Show me the DinkusKit Pi docs for my store at shop.example", "pi"],
+]) {
+  test(`admin docs discovery: ${prompt}`, async () => {
+    const { calls, fetchImpl } = discoverySpy(topic);
+    const result = await lookupPublicDocs(prompt, { fetchImpl, knownVersions: { pi: "1.2.3" } });
+    assert.equal(calls.length, 2, `expected search and retrieval; lookup status: ${result.status}`);
+    assert.deepEqual(calls, [
+      expectedDocsCall(1, "search_docs", { query: topic, max_results: 3 }),
+      expectedDocsCall(2, "get_docs", { ids: [`developers/${topic}`] }),
+    ]);
+    assert.equal(result.status, "ok");
+    assert.ok(formatDocsSystemContext(result).includes(`Retrieved reference for ${topic}`));
+    const reply = appendDocsNotice("Answer", result);
+    assert.ok(reply.includes(`https://dinkuskit.com/docs/developers/${topic}`));
+    assert.match(reply, /Unknown version scope/);
+  });
+}
+
+test("admin docs discovery: specific workflows keep their existing queries", async () => {
+  for (const [prompt, query] of [
+    ["How do I place a test order with DinkusKit Pi?", "test order"],
+    ["How do I deploy DinkusKit Pi Durable?", "pi deploy"],
+  ]) {
+    const { calls, fetchImpl } = discoverySpy();
+    await lookupPublicDocs(prompt, { fetchImpl });
+    assert.deepEqual(calls, [expectedDocsCall(1, "search_docs", { query, max_results: 3 })]);
+  }
+});
+
+test("admin docs discovery: unrelated uses do not call MCP or add citations", async () => {
+  for (const prompt of [
+    "How do I stretch a canvas for painting?",
+    "Show me the HTML canvas guide",
+    "How do I create a project in Google Workspace?",
+    "How do I organize my workspace?",
+    "How do I use pi to find the area of a circle?",
+    "Show me the Raspberry Pi manual",
+    "Write a headline about comparing designs in Canvas",
+  ]) {
+    const { calls, fetchImpl } = discoverySpy();
+    const result = await lookupPublicDocs(prompt, { fetchImpl });
+    assert.equal(calls.length, 0, prompt);
+    assert.equal(formatDocsSystemContext(result), "", prompt);
+    assert.equal(appendDocsNotice("Answer", result), "Answer", prompt);
+  }
+});
+
+test("admin docs discovery: unrecognized topic is not a searched miss", async () => {
+  const { calls, fetchImpl } = discoverySpy();
+  const unknown = await lookupPublicDocs("Show me the DinkusKit moonstone guide", { fetchImpl });
+  assert.equal(calls.length, 0);
+  assert.equal(unknown.status, "unrecognized");
+  for (const text of [formatDocsSystemContext(unknown), appendDocsNotice("Answer", unknown)]) {
+    assert.match(text, /not searched/i);
+    assert.doesNotMatch(text, /no matching published/i);
+  }
+  const empty = await lookupPublicDocs("Show me the DinkusKit Workspace docs", { fetchImpl });
+  assert.deepEqual(calls, [expectedDocsCall(1, "search_docs", { query: "workspace", max_results: 3 })]);
+  assert.equal(empty.status, "not_found");
+  assert.equal(empty.reason, "no_search_results");
+  assert.match(formatDocsSystemContext(empty), /No matching published/);
+  assert.match(appendDocsNotice("Answer", empty), /No matching published/);
+});
+
 test("canonical query planner builds strictly allowlisted public terms across multiple topics and never relays prompt text", () => {
   const cases = [
     ["How do I run and verify a test order?", "test order"],
@@ -698,7 +796,8 @@ test("E2E missing & offline docs: explicitly flags nonexistent articles, unmatch
     assert.equal(mcpCalls.length, 0, "never relay unknown terms to public MCP");
     assert.equal(modelCalls.length, 1);
     const turn = await kv.get("active_turn");
-    assert.match(turn.value.lastUpdate, /No matching published DinkusKit documentation article was found/);
+    assert.match(turn.value.lastUpdate, /not searched/i);
+    assert.doesNotMatch(turn.value.lastUpdate, /No matching published/i);
   }
 
   // C: Offline MCP (HTTP 503) -> no retry, explicit offline notice, model turn still succeeds
