@@ -13,6 +13,7 @@ await mkdir(extracted, { recursive: true });
 const artifact = await bundlePlugin({ dir: resolve("."), outDir: resolve(directory, "build") });
 execFileSync("tar", ["-xf", artifact.tarballPath, "-C", extracted]);
 const backend = await readFile(resolve(extracted, "backend.js"));
+assert.ok(backend.byteLength < REGISTRY_FILE_LIMIT_BYTES, "Registry backend must be under 128 KiB");
 const manifest = JSON.parse(await readFile(resolve(extracted, "manifest.json"), "utf8"));
 const pkg = JSON.parse(await readFile("package.json", "utf8"));
 const hostVersion = "1.8.0";

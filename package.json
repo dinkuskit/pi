@@ -8,13 +8,19 @@
     "node": ">=24.15.0 <25"
   },
   "files": [
-    "dist",
-    "host",
-    "emdash-plugin.jsonc",
-    "README.md",
-    "LICENSE"
+    "dist/index.mjs",
+    "dist/index.d.mts",
+    "dist/plugin.mjs",
+    "dist/plugin.d.mts",
+    "dist/manifest.json",
+    "host/home.mjs",
+    "host/headlines.mjs",
+    "host/turn-messages.json",
+    "host/section-fields.json",
+    "emdash-plugin.jsonc"
   ],
   "scripts": {
+    "prepack": "npm run build",
     "build": "emdash-plugin validate && emdash-plugin build && node scripts/check-registry-bundle.mjs",
     "typecheck": "tsc --noEmit",
     "test": "npm run build && node --test tests/*.test.mjs",

@@ -229,6 +229,23 @@ in `roam/` in this repository. It would open the same store-owned work through
 the store's permissions. Keep its dependencies and build separate so installing
 the EmDash plugin never requires Roam.
 
+## Try the npm package locally
+
+Use Node from `.nvmrc`. Run `npm ci --ignore-scripts`, then `npm pack` from this directory.
+Packing rebuilds the descriptor and sandbox and checks the Registry backend size.
+Install the resulting tarball in an EmDash host with the versions above.
+
+```sh
+npm install /path/to/dinkuskit-pi-0.0.0.tgz
+```
+
+The default export is the plugin descriptor. Its entry point resolves to
+`@dinkuskit/pi/sandbox`. Use `@dinkuskit/pi/host` only in trusted host code.
+The companion Worker needs separate setup. This npm tarball neither provisions
+the Worker nor creates an EmDash Registry listing.
+
+See the [isolated install check](proof/npm-preview/PROOF.md) for a local test without provider calls.
+
 ## Verification
 
 ```sh
