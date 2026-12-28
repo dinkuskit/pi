@@ -3,6 +3,7 @@
 // project/entry permissions and the installed plugin's authenticated POST.
 // No content writer, publisher, provider credential or board is needed here.
 import guidance from "./turn-messages.json" with { type: "json" };
+import sectionFields from "./section-fields.json" with { type: "json" };
 
 const failures = new Set([...Object.values(guidance.failures), guidance.outputLimit, guidance.chooseProvider, guidance.incomplete]);
 function unconfirmed() {
@@ -15,6 +16,31 @@ function check(ok, message = "Proposal unavailable") {
   if (!ok) throw new Error(message);
 }
 
+function fieldLimit(blockType, field) {
+  if (typeof blockType !== "string" || typeof field !== "string" || !Object.hasOwn(sectionFields, blockType)) {
+    return undefined;
+  }
+  const fields = sectionFields[blockType].fields;
+  return Object.hasOwn(fields, field) ? fields[field] : undefined;
+}
+
+function resolveField(blockType, field) {
+  if (typeof blockType !== "string" || !Object.hasOwn(sectionFields, blockType)) return undefined;
+  const chosen = field === undefined ? sectionFields[blockType].defaultField : field;
+  return fieldLimit(blockType, chosen) !== undefined ? chosen : undefined;
+}
+
+export function fieldValue(source) {
+  check(source && typeof source === "object");
+  const hasValue = Object.hasOwn(source, "value") && source.value !== undefined;
+  const hasHeadline = Object.hasOwn(source, "headline") && source.headline !== undefined;
+  check(hasValue || hasHeadline);
+  if (hasValue && hasHeadline) check(source.value === source.headline);
+  const text = hasValue ? source.value : source.headline;
+  check(typeof text === "string");
+  return text;
+}
+
 // Older readers and saved proposals knew only the original HomeOpener.
 // Never infer a new block from a heading, position or partial metadata.
 export function heroTarget(view) {
@@ -24,6 +50,18 @@ export function heroTarget(view) {
   }
   check(id(blockKey) && (blockType === "home_opener" || blockType === "store_hero") && blockVersion === 1);
   return { blockKey, blockType, blockVersion };
+}
+
+export function sectionTarget(view) {
+  const { blockKey, blockType, blockVersion, field } = view;
+  if (blockKey === undefined && blockType === undefined && blockVersion === undefined) {
+    check(field === undefined || field === "headline");
+    return { blockKey: legacyKey, field: "headline" };
+  }
+  check(id(blockKey) && Object.hasOwn(sectionFields, blockType) && blockVersion === 1);
+  const selectedField = resolveField(blockType, field);
+  check(selectedField !== undefined);
+  return { blockKey, blockType, blockVersion, field: selectedField };
 }
 
 function selection(store, input) {
@@ -47,16 +85,28 @@ export function headlineProposals({ storeId, actorId, storage, authorize, open, 
 
   async function current(action, target, proposalRef, historical = false) {
     const design = selection(storeId, target.design);
-    check(target.field === "headline" && id(target.blockKey));
+    check(id(target.blockKey) && typeof target.field === "string");
+    const legacy =
+      target.blockKey === legacyKey && target.blockType === undefined && target.blockVersion === undefined;
+    if (legacy) {
+      check(target.field === "headline");
+    } else {
+      check(target.blockVersion === 1 && fieldLimit(target.blockType, target.field) !== undefined);
+    }
     check((await authorize(action, design, proposalRef)) === true, "Access denied");
     const view = await open(design);
-    const block = heroTarget(view);
-    const legacy = target.blockKey === legacyKey && target.blockType === undefined && target.blockVersion === undefined;
-    check(block.blockKey === target.blockKey && (legacy
-      ? block.blockType === undefined || block.blockType === "home_opener"
-      : block.blockType !== undefined && block.blockType === target.blockType && block.blockVersion === target.blockVersion));
+    const block = sectionTarget(view);
+    check(
+      block.blockKey === target.blockKey &&
+        block.field === target.field &&
+        (legacy
+          ? block.blockType === undefined || block.blockType === "home_opener"
+          : block.blockType !== undefined &&
+            block.blockType === target.blockType &&
+            block.blockVersion === target.blockVersion),
+    );
     const found = selection(storeId, view.resource);
-    check(found.id === design.id && found.revision === design.revision && view.headline === target.before);
+    check(found.id === design.id && found.revision === design.revision && fieldValue(view) === target.before);
     check(historical || (!view.historical && view.base === target.base), "Design changed");
   }
 
@@ -82,18 +132,20 @@ export function headlineProposals({ storeId, actorId, storage, authorize, open, 
     async request(input) {
       const design = selection(storeId, input.design);
       const { base, before, field, blockKey, blockType, blockVersion } = input;
+      const legacy = blockKey === legacyKey && blockType === undefined && blockVersion === undefined;
+      const limit = legacy
+        ? field === "headline" ? 160 : undefined
+        : blockVersion === 1 ? fieldLimit(blockType, field) : undefined;
       check(
-        typeof base === "string" &&
+        limit !== undefined &&
+          typeof base === "string" &&
           base.length > 0 &&
           typeof before === "string" &&
           before.trim() &&
-          before.length <= 160,
+          before.length <= limit,
       );
       const target = { design, base, before, field, blockKey };
-      if (blockType !== undefined || blockVersion !== undefined) {
-        check(blockType !== undefined && blockVersion !== undefined);
-        Object.assign(target, { blockType, blockVersion });
-      }
+      if (!legacy) Object.assign(target, { blockType, blockVersion });
       const proposalRef = ref(crypto.randomUUID());
       const rowKey = storageKey(proposalRef.id);
       await current("request", target, proposalRef);
@@ -104,10 +156,17 @@ export function headlineProposals({ storeId, actorId, storage, authorize, open, 
         // The response belongs to this invocation. Never consult a shared chat
         // turn, board position, or the bounded list of recent decisions.
         await current("request", target, proposalRef);
-        check(typeof suggest === "function", "Connect Pi to request a headline");
+        check(
+          typeof suggest === "function",
+          target.field === "headline" ? "Connect Pi to request a headline" : "Connect Pi to request a suggestion",
+        );
         let result;
         try {
-          result = await suggest({ requestId: proposalRef.id, before });
+          const suggestInput =
+            target.field === "headline"
+              ? { requestId: proposalRef.id, before }
+              : { requestId: proposalRef.id, before, blockType: target.blockType, field: target.field };
+          result = await suggest(suggestInput);
         } catch {
           // The route may have run even if its reply never reached the host.
           throw unconfirmed();
@@ -123,20 +182,25 @@ export function headlineProposals({ storeId, actorId, storage, authorize, open, 
             result.model.length > 0 &&
             result.model.length <= 256,
         );
-        const headline = result.headline;
+        if (target.field === "headline") {
+          check(result.field === undefined || result.field === "headline");
+        } else {
+          check(result.field === target.field);
+        }
+        const suggestion = fieldValue(result);
         check(
-          typeof headline === "string" &&
-            headline.trim() === headline &&
-            headline &&
-            headline.length <= 160 &&
-            !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(headline) &&
-            headline !== before,
+          suggestion.trim() === suggestion &&
+            suggestion &&
+            suggestion.length <= limit &&
+            !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(suggestion) &&
+            suggestion !== before,
         );
         const value = {
           status: "ready",
           proposalRef,
           target,
-          headline,
+          headline: suggestion,
+          ...(target.field !== "headline" && { field: target.field, value: suggestion }),
           review: null,
           attribution: {
             source: "Pi",

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
 import test from "node:test";
 import pkg from "../package.json" with { type: "json" };
 
@@ -16,8 +15,7 @@ test("npm packs all public entries and only their runtime files", () => {
     "package.json", "LICENSE", "README.md",
     ...entries.map(path => path.slice(2)),
     "dist/plugin.d.mts", "dist/manifest.json", "emdash-plugin.jsonc",
-    "host/headlines.mjs", "host/turn-messages.json",
+    "host/headlines.mjs", "host/turn-messages.json", "host/section-fields.json",
   ];
-  if (existsSync("host/section-fields.json")) expected.push("host/section-fields.json");
   assert.deepEqual(pack.files.map(file => file.path).sort(), expected.sort());
 });

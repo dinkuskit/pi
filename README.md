@@ -84,12 +84,18 @@ of them on the server. Resolve current permissions on every operation.
    Canvas's review receipt. EmDash owns publication.
 
 Bind the reader to the selected EmDash layout block by its saved `_key`.
-Its `blockKey`, `blockType` and `blockVersion` identify a version-one
-`store_hero` or `home_opener`. Only `headline` is eligible. Two blocks
-can have the same text, so never select one by its text or position.
-Changing the block or revision requires a fresh review. Older readers
+Its `blockKey`, `blockType`, `blockVersion` and `field` identify a supported
+version-one homepage block:
+- `store_hero` or `home_opener`: `headline` (default, 160 chars), `eyebrow` (80 chars), or `deck` (320 chars).
+- `query_card`, `collapsible_section` or `spec_table`: `heading` (default, 160 chars).
+
+Two blocks can have the same text, so never select one by its text or position.
+Changing the block, field or revision requires a fresh review. Older readers
 without block metadata are supported only for the original HomeOpener
-at `store-home-opener`. Never use that fallback for a StoreHero.
+`headline` at `store-home-opener`. Never use that fallback for a StoreHero,
+another section block, or a non-headline field. For non-headline fields, the
+adapter sends `blockType` and `field` alongside `requestId` and `before` to
+`POST suggest/headline`.
 
 The page title stays separate. The manual editor needs no model.
 See the [runnable host and browser example](tests/journey/journey.mjs)

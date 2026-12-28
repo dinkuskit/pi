@@ -24,13 +24,13 @@ node consumer.mjs
 ## Evidence
 
 The [consumer](consumer.mjs) passed and npm reported a complete runtime dependency tree.
-The tarball contained 12 files including the README, license and package metadata.
+The tarball contained 13 files including the README, license and package metadata.
 The [package test](../../tests/package.test.mjs) checks the npm file list.
-The preview tarball's SHA-256 was `53be337b0c81d6866510747bf42472fea8b722da0f037163411c12e3a04f08b9`.
+The preview tarball's SHA-256 was `1186b53c80199e53c2ad240f706797fd10031ac70f2f89ab478088cf3da570d8`.
 
-The clean source export started without `dist/`. Packing generated the plugin descriptor, sandbox, declarations and manifest. The consumer checked the descriptor, three permissioned POST routes, host exports and a rejected stale proposal. The host import loaded its JSON dependency. The npm package excludes the companion Worker and Registry archive. The separately built sandbox backend was 45,047 bytes, below the 128 KiB limit.
+The clean source export started without `dist/`. Packing generated the plugin descriptor, sandbox, declarations and manifest. The consumer checked the descriptor, three permissioned POST routes, host exports and a rejected stale proposal. The host import loaded both JSON dependencies. The npm package excludes the companion Worker and Registry archive. The separately built sandbox backend was 46,445 bytes, below the 128 KiB limit.
 
-`bin/verify-pi full` passed 78 plugin and 34 Worker tests. The companion Worker dry run built locally. TLC checked 3,228 distinct proposal states. No provider call, deployed Worker or Registry listing was tested. Workflow linting passed with actionlint 1.7.12 and the models used the CI checksum for TLC 1.7.4.
+`bin/verify-pi full` passed 80 plugin and 34 Worker tests. The companion Worker dry run built locally. TLC checked 3,228 distinct proposal states. No provider call, deployed Worker or Registry listing was tested. Workflow linting passed with actionlint 1.7.12 and the models used the CI checksum for TLC 1.7.4.
 
 The clean install reported transitive deprecations including Oslo packages and Arctic. Review these with the host dependency versions before release.
 

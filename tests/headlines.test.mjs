@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import plugin from "../dist/plugin.mjs";
 import { createHost } from "./host.mjs";
-import { headlineProposals } from "../host/headlines.mjs";
+import { fieldValue, headlineProposals, sectionTarget } from "../host/headlines.mjs";
+import { homeHeadlines } from "../host/home.mjs";
 
 const design = { v: 1, owner: "canvas", kind: "design", id: "home", storeId: "shop", revision: "r1" };
 const target = {
@@ -46,6 +47,7 @@ function fixture() {
   const state = {
     permitted: true,
     calls: 0,
+    before: target.before,
     view: { resource: design, headline: target.before, base: target.base },
   };
   const host = createHost({
@@ -53,7 +55,7 @@ function fixture() {
     httpFetch: async (_, { body }) => {
       const { action, actor, binding, scope, id, model, prompt } = JSON.parse(body);
       assert.deepEqual([action, actor, scope, id, model], ["turn", "u1", "personal", provider.id, "one"]);
-      assert.ok(prompt.includes(target.before));
+      assert.ok(prompt.includes(state.before));
       state.calls++;
       await state.during?.();
       return Response.json({
@@ -278,8 +280,137 @@ test("legacy proposals reopen only on the original version-one HomeOpener", asyn
   await make().review(ref, "approved");
   assert.equal((await make().alternative(ref)).headline, "A fresh start");
   for (const edit of [{ blockType: "store_hero" }, { blockType: "home_opener", blockVersion: 2 },
-    { blockVersion: 1, blockKey: "different" }]) {
+    { blockVersion: 1, blockKey: "different" }, { blockType: "home_opener", blockVersion: 1, field: "eyebrow" },
+    { blockType: "home_opener", blockVersion: 1, field: "deck" }, { blockType: "query_card", blockVersion: 1, field: "heading" }]) {
     Object.assign(state.view, edit);
     await assert.rejects(make().get(ref));
   }
+});
+
+test("keyed homepage section proposals support hero and section fields with strict limits", async () => {
+  const cases = [
+    { blockKey: "hero-1", blockType: "store_hero", field: "headline", before: "Still here", reply: "Fresh goods", max: 160 },
+    { blockKey: "hero-1", blockType: "store_hero", field: "eyebrow", before: "Featured", reply: "New arrival", max: 80 },
+    { blockKey: "hero-1", blockType: "store_hero", field: "deck", before: "Everyday essentials.", reply: "d".repeat(320), max: 320 },
+    { blockKey: "opener-1", blockType: "home_opener", field: "eyebrow", before: "Seasonal", reply: "Spring edit", max: 80 },
+    { blockKey: "opener-1", blockType: "home_opener", field: "deck", before: "Built for daily use.", reply: "Light, durable goods made for daily routines.", max: 320 },
+    { blockKey: "query-1", blockType: "query_card", field: "heading", before: "Latest notes", reply: "Field dispatches", max: 160 },
+    { blockKey: "faq-1", blockType: "collapsible_section", field: "heading", before: "Care instructions", reply: "How to care", max: 160 },
+    { blockKey: "specs-1", blockType: "spec_table", field: "heading", before: "Materials", reply: "Specs and fabrics", max: 160 },
+  ];
+
+  for (const c of cases) {
+    const { state, make, invoke, rows } = fixture();
+    const sectionReq = { design, base: target.base, blockKey: c.blockKey, blockType: c.blockType, blockVersion: 1, field: c.field, before: c.before };
+    state.before = c.before;
+    state.view = { resource: design, base: target.base, blockKey: c.blockKey, blockType: c.blockType, blockVersion: 1, field: c.field, value: c.before, headline: c.before };
+    state.result = { reply: c.reply };
+
+    // Over-limit reply fails closed and deletes reservation.
+    state.result = { reply: "z".repeat(c.max + 1) };
+    await assert.rejects(make().request(sectionReq));
+    assert.equal(rows.size, 0);
+
+    // Valid reply succeeds and binds to the exact field.
+    state.result = { reply: c.reply };
+    const projectLinks = new Map();
+    const projects = {
+      async open(_, ref) { return ref; },
+      async add(_, ref) { projectLinks.set(ref.id, ref); },
+    };
+    const host = homeHeadlines({
+      projectId: "proj-1",
+      projects,
+      reader: { open: async () => structuredClone(state.view) },
+      storeId: "shop",
+      actorId: "u1",
+      storage: {
+        async getVersioned(k) { return structuredClone(rows.get(k)); },
+        async compareAndSet(k, old, value) {
+          if ((rows.get(k)?.revision ?? null) !== old) return { applied: false };
+          const revision = crypto.randomUUID();
+          rows.set(k, { value: structuredClone(value), revision });
+          return { applied: true, revision };
+        },
+        async compareAndDelete(k, old) {
+          if (rows.get(k)?.revision === old) rows.delete(k);
+        },
+      },
+      authorize: async () => true,
+      suggest: invoke,
+    });
+    const ref = await host.propose(design, target.base);
+    await host.link(ref);
+    await host.review(ref, "approved");
+    const option = await host.option(ref, "Option B");
+    assert.deepEqual(option.target, sectionReq);
+    assert.equal(option.headline, c.reply);
+    if (c.field === "headline") {
+      assert.equal(Object.hasOwn(option, "value"), false);
+    } else {
+      assert.equal(option.value, c.reply);
+    }
+
+    // Wrong field or blockType fails closed on reopen.
+    state.view.blockType = c.blockType === "spec_table" ? "query_card" : "spec_table";
+    await assert.rejects(make().get(ref));
+    state.view.blockType = c.blockType;
+    if (c.blockType === "store_hero" || c.blockType === "home_opener") {
+      state.view.field = c.field === "eyebrow" ? "headline" : "eyebrow";
+      await assert.rejects(make().alternative(ref));
+    }
+  }
+});
+
+test("section validation rejects invalid block/field combinations, conflicting text, and mismatched route fields", async () => {
+  const { state, make, invoke, rows } = fixture();
+  for (const bad of [
+    { blockKey: "q1", blockType: "query_card", blockVersion: 1, field: "headline" },
+    { blockKey: "q1", blockType: "query_card", blockVersion: 1, field: "eyebrow" },
+    { blockKey: "q1", blockType: "query_card", blockVersion: 1, field: "deck" },
+    { blockKey: "h1", blockType: "store_hero", blockVersion: 1, field: "heading" },
+    { blockKey: "f1", blockType: "collapsible_section", blockVersion: 1, field: "headline" },
+    { blockKey: "s1", blockType: "spec_table", blockVersion: 1, field: "deck" },
+    { blockKey: "h1", blockType: "constructor", blockVersion: 1, field: "headline" },
+    { blockKey: "h1", blockType: "store_hero", blockVersion: 1, field: "__proto__" },
+    { blockKey: "h1", blockType: "store_hero", blockVersion: 2, field: "eyebrow" },
+  ]) {
+    assert.throws(() => sectionTarget(bad));
+    if (bad.blockVersion === 1) {
+      assert.ok((await invoke({ requestId: "req1", before: "Still here", blockType: bad.blockType, field: bad.field })).error);
+    }
+  }
+  assert.ok((await invoke({ requestId: "req2", before: "Still here", blockType: "store_hero" })).error);
+  assert.ok((await invoke({ requestId: "req3", before: "Still here", field: "eyebrow" })).error);
+  assert.equal(state.calls, 0);
+
+  // Conflicting value/headline aliases must fail closed.
+  assert.throws(() => fieldValue({ value: "One", headline: "Two" }));
+  assert.equal(fieldValue({ value: "Same", headline: "Same" }), "Same");
+  assert.equal(fieldValue({ headline: "Legacy" }), "Legacy");
+  assert.equal(fieldValue({ value: "New" }), "New");
+
+  // Default field resolves per block type when reader omits view.field.
+  assert.equal(sectionTarget({ blockKey: "q1", blockType: "query_card", blockVersion: 1 }).field, "heading");
+  assert.equal(sectionTarget({ blockKey: "h1", blockType: "store_hero", blockVersion: 1 }).field, "headline");
+
+  // Over-limit before for eyebrow fails closed.
+  const eyebrowTarget = { design, base: target.base, blockKey: "hero-1", blockType: "store_hero", blockVersion: 1, field: "eyebrow", before: "x".repeat(81) };
+  state.view = { resource: design, base: target.base, blockKey: "hero-1", blockType: "store_hero", blockVersion: 1, field: "eyebrow", value: eyebrowTarget.before };
+  await assert.rejects(make().request(eyebrowTarget));
+  assert.ok((await invoke({ requestId: "req4", before: eyebrowTarget.before, blockType: "store_hero", field: "eyebrow" })).error);
+
+  // Mismatched result.field from route fails closed without persisting.
+  const validEyebrow = { ...eyebrowTarget, before: "Featured" };
+  state.view = { resource: design, base: target.base, blockKey: "hero-1", blockType: "store_hero", blockVersion: 1, field: "eyebrow", value: "Featured" };
+  await assert.rejects(
+    make({ suggest: async ({ requestId }) => ({ requestId, actor: "u1", field: "headline", headline: "Wrong field", model: "test/one" }) }).request(validEyebrow),
+  );
+  await assert.rejects(
+    make({ suggest: async ({ requestId }) => ({ requestId, actor: "u1", headline: "Missing field", model: "test/one" }) }).request(validEyebrow),
+  );
+  await assert.rejects(
+    make({ suggest: async ({ requestId }) => ({ requestId, actor: "u1", field: "eyebrow", value: "One", headline: "Two", model: "test/one" }) }).request(validEyebrow),
+  );
+  assert.equal(rows.size, 0);
 });
