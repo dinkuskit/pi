@@ -16,6 +16,7 @@ const backend = await readFile(resolve(extracted, "backend.js"));
 assert.ok(backend.byteLength < REGISTRY_FILE_LIMIT_BYTES, "Registry backend must be under 128 KiB");
 const manifest = JSON.parse(await readFile(resolve(extracted, "manifest.json"), "utf8"));
 const pkg = JSON.parse(await readFile("package.json", "utf8"));
+assert.equal(manifest.version, pkg.version, "Registry bundle must match the npm version");
 const hostVersion = "1.8.0";
 for (const name of ["emdash", "@emdash-cms/cloudflare"]) {
   const installed = JSON.parse(await readFile(resolve("node_modules", name, "package.json"), "utf8"));

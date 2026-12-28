@@ -1,3 +1,5 @@
+import pkg from "../package.json" with { type: "json" };
+
 export function createHost({
   role = 50,
   initialConnection = null,
@@ -27,7 +29,7 @@ export function createHost({
     putKv(name, value);
   }
   const ctx = {
-    plugin: { id: "dinkus-pi", version: "0.0.0" },
+    plugin: { id: "dinkus-pi", version: pkg.version },
     site: { url: "https://site.example.test", name: "Example Site", locale: "en" },
     schema: {
       listCollections: async () => collections,

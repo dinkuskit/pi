@@ -1,7 +1,7 @@
-# Pi npm preview
+# Pi npm 0.1.0 installation check
 
-Local package check on Node 24.22.0 and npm 11.19.1, based on `0db8b8ae9c5d212130d653e181d08d5052799dae`.
-The package version is `0.0.0` and the publish guard remains enabled.
+Local package check on Node 24.22.0 and npm 11.19.1, based on `193841ba2c0b1a698cd72feb746d70a22d967ae9`.
+The package targets public npm distribution. The commands below only build and test a local archive.
 
 ## Replay
 
@@ -16,7 +16,7 @@ npm pack --pack-destination "$preview"
 cp proof/npm-preview/consumer.mjs "$preview/"
 cd "$preview"
 printf '%s\n' '{"name":"local-consumer","type":"module","private":true}' > package.json
-npm install --ignore-scripts --omit=dev --no-audit --no-fund ./dinkuskit-pi-0.0.0.tgz
+npm install --ignore-scripts --omit=dev --no-audit --no-fund ./dinkuskit-pi-0.1.0.tgz
 npm ls --omit=dev --all
 node consumer.mjs
 ```
@@ -26,7 +26,7 @@ node consumer.mjs
 The [consumer](consumer.mjs) passed and npm reported a complete runtime dependency tree.
 The tarball contained 13 files including the README, license and package metadata.
 The [package test](../../tests/package.test.mjs) checks the npm file list.
-The preview tarball's SHA-256 was `1186b53c80199e53c2ad240f706797fd10031ac70f2f89ab478088cf3da570d8`.
+The 0.1.0 tarball's SHA-256 was `51a823b894e0caf47665281d0bb87d4f0557f9c9c3ffbbcb4e53749878c4d8dd`.
 
 The clean source export started without `dist/`. Packing generated the plugin descriptor, sandbox, declarations and manifest. The consumer checked the descriptor, three permissioned POST routes, host exports and a rejected stale proposal. The host import loaded both JSON dependencies. The npm package excludes the companion Worker and Registry archive. The separately built sandbox backend was 46,445 bytes, below the 128 KiB limit.
 
@@ -34,4 +34,4 @@ The clean source export started without `dist/`. Packing generated the plugin de
 
 The clean install reported transitive deprecations including Oslo packages and Arctic. Review these with the host dependency versions before release.
 
-This check covers the local tarball. It does not publish to npm or reserve a package name.
+The local `npm stage publish ./dinkuskit-pi-0.1.0.tgz --access public --dry-run` check also passed. This verifies local package preparation only. It sends no archive to npm and gives no indication of account access or release status.

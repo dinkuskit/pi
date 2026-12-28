@@ -1,7 +1,9 @@
 {
   "name": "@dinkuskit/pi",
-  "version": "0.0.0",
-  "private": true,
+  "version": "0.1.0",
+  "publishConfig": {
+    "access": "public"
+  },
   "description": "Run a serverless Pi Durable agent (Cloudflare Worker + Durable Object) alongside your EmDash CMS site with BYO model subscriptions",
   "type": "module",
   "engines": {
