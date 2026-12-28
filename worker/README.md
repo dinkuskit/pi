@@ -63,13 +63,104 @@ a newer version once a row is versioned. A legacy turn marked `running`
 only confirms storage. Update the Worker before the plugin and connect
 your provider again using the new admin page.
 
+## Opt-in durable read task (`POST /durable/read-task`)
+
+[DurableReadManager](src/durable-read.ts) runs an opt-in
+[Pi Durable](https://earendil.com/posts/pi-durable-on-cloudflare/) `Harness`
+inside `EmDashPiDurableAgent` on SQLite tables prefixed with `pi_durable_`.
+Existing `/pi`, `/auth/status`, `/auth/store`, `/turn`, and plugin
+draft/approval gates are unchanged.
+
+### Prerequisites
+
+The route is disabled by default (`404 DISABLED`). To enable it:
+
+1. Configure a non-empty `PI_WORKER_TOKEN` (not `"default"`) and send the
+   matching `Authorization: Bearer <PI_WORKER_TOKEN>` header.
+2. Set `PI_DURABLE_READ_TASK_ENABLED="true"` on the Worker.
+3. Configure one trusted EmDash site authority:
+   - Preferred: bind `EMDASH_SITE` as a Cloudflare Service Binding to the
+     EmDash host Worker; or
+   - Set `EMDASH_SITE_URL` (strict `https://`, no embedded credentials) and a
+     separate `EMDASH_SITE_TOKEN` (must differ from `PI_WORKER_TOKEN`).
+4. Connect a personal or store provider grant through `POST /pi` first. No new
+   provider choices are added.
+
+### Exact capabilities and limits
+
+- **Single reviewed read-only tool:** The Harness installs one extension with
+  one tool (`content_get`, `callers: ["model"]`, empty JSON Schema with
+  `additionalProperties: false`). The model cannot pass a collection, ID, slug,
+  locale, revision, or field name.
+- **Explicit saved-field binding:** Every `start` request must specify
+  `target: { collection, id, locale, rev, field }`. Implicit `"current"` IDs,
+  wildcards, missing revisions/locales, and extra keys are rejected with `400`.
+- **No mutations or publishing:** The task exposes no write, draft-save,
+  publish, or code-execution tools. Proposal reviews and draft edits remain
+  human-gated in EmDash.
+- **No self-authorization:** Every `start`, `resume`, `status`, and `result`
+  call must carry a live, short-lived, site-issued `selectionToken`. The Worker
+  never persists `selectionToken` or provider credentials in Durable Object
+  SQLite or Harness transcripts. Scheduled Durable Object alarms only expire
+  past-TTL parked tasks with zero active credentials or models.
+- **Private results separated from shared tasks:** Each task runs in its own
+  `pi-durable` conversation and stores its finding only in private
+  `emdash.read_task` state, never in `turns` or `/pi`. Cross-actor, cross-site,
+  wrong-binding, revoked, stale, or expired calls fail closed with `403`/`409`.
+- **Supported Harness settings and hooks:** Uses `retry: { enabled: false, maxRetries: 0 }`,
+  `compaction: { enabled: false }`, `toolExecution: "sequential"`,
+  `afterFailedRun: "withdraw"`, `stream: { transport: "sse", maxRetries: 0 }`,
+  `maxTurns: 2`, atomic `conversation.admit(tx, ...)`, a `ToolTask` `beforeTool`
+  guard (blocks extra args, repeat reads, or revoked access), a `GenerationTask`
+  `afterTools` gate (`emdash.post_read_gate` + `ResumeSignal`), and `onWake`.
+
+### Worker endpoint interface
+
+All requests use `POST /durable/read-task` with `Authorization: Bearer <PI_WORKER_TOKEN>`
+and common JSON fields `action`, `binding`, `site`, `actor`, and `selectionToken`:
+
+- `action: "start"` — Requires `requestId`, `prompt` (`1..500` chars),
+  `target: { collection, id, locale, rev, field }`, and
+  `grant: { scope, id, providerId, modelId }`. Optional `checkpoint`
+  (`"none"` default, or `"after_read"` to park after the completed read until
+  explicit `resume`), `ttlMs` (`1000..300000`, default `300000`), and
+  `deadlineAt` (clamped to `25s`). Repeating the same `requestId` for the same
+  `(binding, site, actor, target)` returns the existing task; changing `target`
+  returns `409 TARGET_MISMATCH`.
+- `action: "resume"` — Requires `taskId` and matching active `grant`. Rechecks
+  site authority, TTL, and Pi grant before signaling the parked `afterTools`
+  gate and completing the same submission without replaying the finished read.
+- `action: "status"` — Requires `taskId`. Rechecks site authority and returns
+  lifecycle state (`running`, `awaiting_resume`, `done`, `expired`, etc.) and
+  `readsCompleted` without disclosing field text or findings.
+- `action: "result"` — Requires `taskId`. Rechecks site authority and returns
+  the private `finding` only to the owning `(binding, site, actor)` once `done`.
+
+### Trusted site authority contract
+
+The Worker calls two internal POST endpoints on `EMDASH_SITE` / `EMDASH_SITE_URL`:
+
+- `POST /authorize` with `{ site, actor, phase, selectionToken, target }`
+  (`phase` is `start`, `before_tool`, `after_tool`, `resume`, `status`, or
+  `result`). Must return `200 { "ok": true }` only when the token is valid and
+  unexpired, the actor currently holds `content:edit_any`,
+  `content:read_drafts`, and scope `content:read`, and `target` matches the
+  editor's active explicit saved-field selection.
+- `POST /read-field` with `{ site, actor, selectionToken, target }`. Must
+  recheck all authorization rules, invoke EmDash's existing read-only MCP
+  `content_get` tool under current permissions, verify returned canonical `id`,
+  `locale`, and `_rev` (`409` if stale), and return only the single selected
+  field string as `200 { "ok": true, collection, id, locale, rev, field, value }`.
+
+## Verification
+
 Run the [full local checks](../README.md#verification) to exercise the
-bundled Worker using simulated providers. No account is required.
+bundled Worker—including [durable-read.test.mjs](tests/durable-read.test.mjs)
+against plain local EmDash 1.8.0 and Miniflare SQLite Durable Objects with
+deterministic offline model responses. No account is required.
 
 ## Planned execution
 
-Use [Pi Durable](https://earendil.com/posts/pi-durable-on-cloudflare/) to run
-the agent and connect to the store through its permissioned EmDash tools.
 Keep proposal reviews in the [store admin](../README.md#review-and-execution).
 A model response alone cannot authorize a change. A draft edit needs its own
 permission check, revision check and confirmed save.

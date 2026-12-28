@@ -257,4 +257,4 @@ npm run verify:full
 
 ## Status
 
-The Worker supports native Pi provider sign-in and one text response per prompt. A merchant can preview a proposed hero headline in Canvas before explicitly saving a draft. Persistent agent sessions and Roam integration are still planned. MIT.
+The Worker supports native Pi provider sign-in, one text response per `/pi` prompt, and an opt-in [Pi Durable read-only field task](worker/README.md#opt-in-durable-read-task-post-durableread-task) over a trusted site authority backed by EmDash MCP `content_get`. A merchant can preview a proposed hero headline in Canvas before explicitly saving a draft. General persistent agent sessions and Roam integration are still planned. MIT.
