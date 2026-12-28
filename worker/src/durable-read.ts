@@ -121,7 +121,7 @@ type ActiveInvocation = {
 
 type SiteReadResult =
   | { ok: true; value: string }
-  | { ok: false; status: 403 | 409; code: "FORBIDDEN" | "STALE_TARGET" };
+  | { ok: false; status: 403 | 409 | 422; code: "FORBIDDEN" | "STALE_TARGET" | "MISSING_FIELD" };
 
 const ReadTaskIndexDoc = defineDoc<ReadTaskIndex>({
   kind: "emdash.read_task_index",
@@ -328,6 +328,7 @@ function createSiteAuthority(env: DurableReadEnv) {
       try {
         const res = await post("/read-field", input, signal);
         if (res.status === 409) return { ok: false, status: 409, code: "STALE_TARGET" };
+        if (res.status === 422) return { ok: false, status: 422, code: "MISSING_FIELD" };
         if (res.status !== 200) return { ok: false, status: 403, code: "FORBIDDEN" };
         const body = (await res.json()) as unknown;
         if (!isPlainRecord(body) || body.ok !== true) {
@@ -469,7 +470,7 @@ export class DurableReadManager {
             await api.commit(async tx => {
               const state = await tx.doc(ReadTaskDoc, api.conversationId);
               state.errorCode = result.code;
-              state.status = result.code === "STALE_TARGET" ? "stale" : "denied";
+              state.status = result.code === "STALE_TARGET" ? "stale" : result.code === "MISSING_FIELD" ? "failed" : "denied";
             }, context);
             return {
               isError: true,
@@ -1154,6 +1155,7 @@ export class DurableReadManager {
 
       if (doc.status === "denied") return jsonResponse({ ok: false, error: "FORBIDDEN" }, 403);
       if (doc.status === "stale") return jsonResponse({ ok: false, error: "STALE_TARGET" }, 409);
+      if (doc.errorCode === "MISSING_FIELD") return jsonResponse({ ok: false, error: "MISSING_FIELD" }, 422);
       if (doc.status === "failed") return jsonResponse({ ok: false, error: "TASK_FAILED" }, 502);
 
       const submission = await harness.submission(doc.submissionId, BACKGROUND_CONTEXT);
@@ -1227,6 +1229,9 @@ export class DurableReadManager {
 
     if (doc.errorCode === "STALE_TARGET") {
       return jsonResponse({ ok: false, error: "STALE_TARGET" }, 409);
+    }
+    if (doc.errorCode === "MISSING_FIELD") {
+      return jsonResponse({ ok: false, error: "MISSING_FIELD" }, 422);
     }
     if (doc.errorCode === "EXPIRED") {
       return jsonResponse({ ok: false, error: "EXPIRED" }, 403);
