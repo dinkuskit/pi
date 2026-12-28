@@ -572,3 +572,45 @@ test("cross-device reopen resolves stable ID links across stores without resubmi
   assert.equal((await laptop.handleReopen(new Request(url))).status, 403);
   state.permitted = true;
 });
+
+test("ordinary EmDash entries support title proposals outside Canvas and pages", async () => {
+  const { state, make, invoke, host } = fixture();
+  const entry = { v: 1, owner: "emdash", kind: "entry", id: "summer-acoustic-night", storeId: "personal", revision: "rev1" };
+  const conn = { ...connection, enabledCollections: ["events"] };
+  await host.ctx.settings.compareAndSet("connection", "1", JSON.stringify(conn));
+  state.before = "Summer Acoustic Night";
+  state.view = { resource: entry, base: "rev1", blockKey: "title", field: "title", value: state.before };
+  state.result = { reply: "Summer Acoustic Night — Courtyard Edition" };
+
+  // Disabled collection fails closed.
+  const disabled = await invoke({ requestId: "evt-req-0", before: state.before, collection: "posts", field: "title" });
+  assert.equal(disabled.status, "failed");
+  assert.equal(state.calls, 0);
+
+  // Invalid collection slug fails closed.
+  const badCol = await invoke({ requestId: "evt-req-bad", before: state.before, collection: "../etc", field: "title" });
+  assert.ok(badCol.error);
+
+  // Direct route call with collection: "events" + field: "title" succeeds.
+  const direct = await invoke({ requestId: "evt-req-1", before: state.before, collection: "events", field: "title" });
+  assert.equal(direct.field, "title");
+  assert.equal(direct.value, "Summer Acoustic Night — Courtyard Edition");
+  assert.equal(direct.headline, "Summer Acoustic Night — Courtyard Edition");
+
+  // Host helper supports owner: "emdash", kind: "entry", field: "title" end-to-end.
+  const pi = make({ storeId: "personal" });
+  const ref = await pi.request({
+    design: entry,
+    base: "rev1",
+    blockKey: "title",
+    field: "title",
+    collection: "events",
+    before: state.before,
+  });
+  const url = formatProposalLink("https://events.example", entry, ref);
+  const reopened = await make({ storeId: "personal", suggest: undefined }).reopen(url);
+  assert.equal(reopened.value, "Summer Acoustic Night — Courtyard Edition");
+  assert.equal(reopened.target.collection, "events");
+  await pi.review(ref, "approved");
+  assert.equal((await pi.alternative(ref)).value, "Summer Acoustic Night — Courtyard Edition");
+});

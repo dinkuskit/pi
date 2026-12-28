@@ -14,6 +14,12 @@ export interface PendingProposal {
   model: string;
   collection?: string;
   entryId?: string;
+  /** Optional structured field-patch data for editor-draft review & apply. */
+  field?: string;
+  before?: string;
+  after?: string;
+  /** Entry locale bound at proposal creation time for translatable draft fields. */
+  locale?: string;
   summary: string;
   targetTool: string;
   createdAt: string;
@@ -56,7 +62,11 @@ export function isPendingProposal(value: unknown): value is PendingProposal {
     typeof value.targetTool === "string" &&
     typeof value.createdAt === "string" &&
     (value.collection === undefined || typeof value.collection === "string") &&
-    (value.entryId === undefined || typeof value.entryId === "string")
+    (value.entryId === undefined || typeof value.entryId === "string") &&
+    (value.field === undefined || typeof value.field === "string") &&
+    (value.before === undefined || typeof value.before === "string") &&
+    (value.after === undefined || typeof value.after === "string") &&
+    (value.locale === undefined || typeof value.locale === "string")
   );
 }
 

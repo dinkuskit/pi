@@ -262,5 +262,30 @@ export async function providerAction(
     const { id, providerId, label, authType } = active;
     return { view, selection: { id, providerId, label, authType, scope }, model: providerId + "/" + value };
   }
+  // Auto-select a default model on personal connections when none is set yet
+  // (or when the saved model belongs to a disconnected provider), so the first
+  // prompt works immediately. Store-funded billing still requires explicit opt-in.
+  const needsDefault =
+    !store &&
+    view.active &&
+    !view.active.catalogFailed &&
+    view.active.models.length > 0 &&
+    (!connection.provider ||
+      (connection.provider.scope === "personal" &&
+        (connection.provider.id !== view.active.id ||
+          !connection.model.startsWith(view.active.providerId + "/"))));
+  if (
+    needsDefault &&
+    view.active &&
+    (action === "pi_list" ||
+      action.startsWith("pi_answer.") ||
+      action.startsWith("pi_key.") ||
+      action.startsWith("pi_start_") ||
+      action === "pi_allow_meta" ||
+      action === "pi_allow_copilot")
+  ) {
+    const { id, providerId, label, authType, models } = view.active;
+    return { view, selection: { id, providerId, label, authType, scope }, model: providerId + "/" + models[0] };
+  }
   return { view };
 }
