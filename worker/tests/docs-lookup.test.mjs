@@ -433,7 +433,19 @@ test("canonical query planner skips irrelevant/editorial conversations and flags
 
 test("canonical ID and URL validation rejects traversal, external hosts, non-HTTPS, query/hash, and path mismatches", () => {
   assert.equal(isValidCanonicalDocId("store-owners/test-order"), true);
-  assert.equal(isValidCanonicalDocUrl("https://dinkuskit.com/docs/store-owners/test-order", "store-owners/test-order"), true);
+  const validUrl = "https://dinkuskit.com/docs/store-owners/test-order";
+  assert.equal(isValidCanonicalDocUrl(validUrl, "store-owners/test-order"), true);
+
+  for (const [label, username, password] of [
+    ["username only", "fake-test-user", ""],
+    ["password only", "", "fake-test-pass"],
+    ["username and password", "fake-test-user", "fake-test-pass"],
+  ]) {
+    const url = new URL(validUrl);
+    url.username = username;
+    url.password = password;
+    assert.equal(isValidCanonicalDocUrl(url.href, "store-owners/test-order"), false, label);
+  }
 
   for (const badId of ["", "../etc/passwd", "/store-owners/test-order", "Store-Owners/Test", "a/b?x=1", "a/b#c", "a//b", "a/b/c/d/e"]) {
     assert.equal(isValidCanonicalDocId(badId), false, badId);
@@ -444,7 +456,6 @@ test("canonical ID and URL validation rejects traversal, external hosts, non-HTT
     "https://dinkuskit.com/docs/other-page",
     "https://dinkuskit.com/docs/store-owners/test-order?redirect=https://evil.example",
     "https://dinkuskit.com/docs/store-owners/test-order#frag",
-    "https://user:pass@dinkuskit.com/docs/store-owners/test-order",
     "javascript:alert(1)",
   ]) {
     assert.equal(isValidCanonicalDocUrl(badUrl, "store-owners/test-order"), false, badUrl);
