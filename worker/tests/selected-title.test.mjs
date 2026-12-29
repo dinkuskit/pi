@@ -395,8 +395,28 @@ test("durable read task integrates with host/selected-title.mjs over real EmDash
   });
   assert.equal(resumed.status, 200);
   assert.equal(resumed.body.status, "done");
+  assert.equal(resumed.body.readsCompleted, 1);
   assert.equal(resumed.body.finding, 'Reviewed title: "Issue 01: Autumn Light"');
-  assert.equal(reads, readsBeforePark + 2); // 1 for issueSelection + 1 for the parked content_get read
+  // 1 issueSelection + 1 /read-field + 4 live target revalidations on /authorize (status, resume, after_tool, result).
+  assert.equal(reads, readsBeforePark + 6);
+
+  // 4b. Edit during pause (_rev changed) immediately fails closed on status, resume, and result.
+  const parkedEditSel = await authority.issueSelection({ actorId: "editor-a", target: coverTarget });
+  assert.equal(parkedEditSel.ok, true);
+  const parkedEdit = await instance.readTaskCall({
+    action: "start",
+    binding: BINDING,
+    site: SITE_ID,
+    actor: "editor-a",
+    selectionToken: parkedEditSel.selectionToken,
+    requestId: "req-parked-edit-cover",
+    prompt: "Review the cover title.",
+    target: coverTarget,
+    grant: grantA,
+    checkpoint: "after_read",
+  });
+  assert.equal(parkedEdit.status, 200);
+  assert.equal(parkedEdit.body.status, "awaiting_resume");
 
   // 5. Stale selection fails closed with 409, then fresh selection rereads updated title cleanly.
   const updated = await handleContentUpdate(db, "pages", coverTarget.id, {
@@ -404,6 +424,20 @@ test("durable read task integrates with host/selected-title.mjs over real EmDash
     _rev: coverTarget.rev,
   });
   assert.equal(updated.success, true);
+
+  for (const action of ["status", "resume", "result"]) {
+    const deniedEdited = await instance.readTaskCall({
+      action,
+      binding: BINDING,
+      site: SITE_ID,
+      actor: "editor-a",
+      selectionToken: parkedEditSel.selectionToken,
+      taskId: parkedEdit.body.taskId,
+      ...(action === "resume" ? { grant: grantA } : {}),
+    });
+    assert.equal(deniedEdited.status, 403, `edited during pause ${action}`);
+    assert.equal(deniedEdited.body.finding, undefined, `edited during pause no leak ${action}`);
+  }
   const staleTask = await instance.readTaskCall({
     action: "start",
     binding: BINDING,

@@ -20,11 +20,20 @@ const CONTROL_CHAR_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
 const TOKEN_WHITESPACE_RE = /[\s\u0000-\u001f\u007f-\u009f]/;
 
 const PHASES = new Set(["start", "before_tool", "after_tool", "resume", "status", "result"]);
+// Post-read authorization phases revalidate the live entry, field, locale, and _rev via content_get.
+// `start` and `before_tool` defer content_get classification to `/read-field` so callers receive
+// distinct 409 STALE_TARGET and 422 MISSING_FIELD responses on the initial read path.
+const LIVE_TARGET_PHASES = new Set(["after_tool", "resume", "status", "result"]);
 const DEFAULT_TTL_MS = 300_000;
 const MIN_TTL_MS = 1_000;
 const MAX_TTL_MS = 600_000;
 const DEFAULT_MAX_FIELD_CHARS = 16_384;
 const ALLOWED_FIELD = "title";
+const FORBIDDEN_RESULT = Object.freeze({ ok: false, status: 403, code: "FORBIDDEN", reason: "restricted" });
+
+function forbidden() {
+  return { ...FORBIDDEN_RESULT };
+}
 
 function isPlainRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -226,6 +235,12 @@ export function createSelectedTitleAuthority({
   if (typeof resolveActor !== "function" || typeof callContentGet !== "function") {
     throw new TypeError("resolveActor and callContentGet are required");
   }
+  if (typeof canReadTitle !== "function") {
+    throw new TypeError("canReadTitle must be a function");
+  }
+  if (checkSelection !== undefined && typeof checkSelection !== "function") {
+    throw new TypeError("checkSelection must be a function");
+  }
   if (!selections || typeof selections.get !== "function" || typeof selections.set !== "function" || typeof selections.delete !== "function") {
     throw new TypeError("selections store with get/set/delete is required");
   }
@@ -237,40 +252,112 @@ export function createSelectedTitleAuthority({
   }
   const expectedBearer = typeof siteToken === "string" && siteToken.trim() ? `Bearer ${siteToken.trim()}` : undefined;
 
+  async function checkActorAccess(actorId, target, phase, selectionToken) {
+    let actor;
+    try {
+      actor = await resolveActor(actorId);
+    } catch {
+      return forbidden();
+    }
+    if (
+      !isPlainRecord(actor) ||
+      actor.id !== actorId ||
+      !Array.isArray(actor.scopes) ||
+      !actor.scopes.every((scope) => typeof scope === "string")
+    ) {
+      return forbidden();
+    }
+    let canRead;
+    try {
+      canRead = await canReadTitle(actor);
+    } catch {
+      return forbidden();
+    }
+    if (canRead !== true) {
+      return forbidden();
+    }
+    if (typeof checkSelection === "function") {
+      let allowed;
+      try {
+        allowed = await checkSelection({
+          site: siteId,
+          actor: actorId,
+          target: { ...target },
+          phase,
+          selectionToken,
+        });
+      } catch {
+        return forbidden();
+      }
+      if (allowed !== true) {
+        return forbidden();
+      }
+    }
+    return {
+      ok: true,
+      actor: { ...actor, scopes: [...actor.scopes] },
+    };
+  }
+
+  async function safeContentGet(actor, target) {
+    let read;
+    try {
+      read = await callContentGet({
+        user: { id: actor.id, role: actor.role },
+        tokenScopes: [...actor.scopes],
+        collection: target.collection,
+        id: target.id,
+        locale: target.locale,
+      });
+    } catch {
+      return forbidden();
+    }
+    if (!isPlainRecord(read)) {
+      return forbidden();
+    }
+    if (read.ok !== true) {
+      if (read.status === 409 || read.code === "STALE_TARGET") {
+        return { ok: false, status: 409, code: "STALE_TARGET", reason: "stale" };
+      }
+      return forbidden();
+    }
+    return { ok: true, data: read.data };
+  }
+
   async function authorizeLive(actorId, selectionToken, target, phase) {
     if (typeof actorId !== "string" || !ACTOR_RE.test(actorId)) {
-      return { ok: false, status: 403, code: "FORBIDDEN", reason: "restricted" };
+      return forbidden();
     }
     const token = parseToken(selectionToken);
     if (!token || !target) {
-      return { ok: false, status: 403, code: "FORBIDDEN", reason: "restricted" };
+      return forbidden();
     }
-    const record = await selections.get(token);
+    let record;
+    try {
+      record = await selections.get(token);
+    } catch {
+      return forbidden();
+    }
     if (!isPlainRecord(record)) {
-      return { ok: false, status: 403, code: "FORBIDDEN", reason: "restricted" };
+      return forbidden();
     }
     if (
       record.revoked === true ||
       typeof record.expiresAt !== "number" ||
+      !Number.isFinite(record.expiresAt) ||
       now() >= record.expiresAt ||
       record.siteId !== siteId ||
       record.actorId !== actorId ||
       !isPlainRecord(record.target) ||
       !targetsEqual(record.target, target)
     ) {
-      return { ok: false, status: 403, code: "FORBIDDEN", reason: "restricted" };
+      return forbidden();
     }
-    const actor = await resolveActor(actorId);
-    if (!actor || !canReadTitle(actor) || actor.id !== actorId) {
-      return { ok: false, status: 403, code: "FORBIDDEN", reason: "restricted" };
+    const access = await checkActorAccess(actorId, target, phase, token);
+    if (!access.ok) {
+      return access;
     }
-    if (typeof checkSelection === "function") {
-      const allowed = await checkSelection({ site: siteId, actor: actorId, target, phase, selectionToken: token });
-      if (allowed !== true) {
-        return { ok: false, status: 403, code: "FORBIDDEN", reason: "restricted" };
-      }
-    }
-    return { ok: true, actor, token, record };
+    return { ok: true, actor: access.actor, token, record };
   }
 
   /**
@@ -285,30 +372,19 @@ export function createSelectedTitleAuthority({
       return { ok: false, status: 400, code: "INVALID_TARGET", reason: "invalid_target" };
     }
     if (typeof actorId !== "string" || !ACTOR_RE.test(actorId)) {
-      return { ok: false, status: 403, code: "FORBIDDEN", reason: "restricted" };
+      return forbidden();
     }
     const effectiveTtl = overrideTtlMs === undefined ? ttlMs : overrideTtlMs;
     if (!Number.isSafeInteger(effectiveTtl) || effectiveTtl < MIN_TTL_MS || effectiveTtl > MAX_TTL_MS) {
       return { ok: false, status: 400, code: "INVALID_REQUEST", reason: "invalid_request" };
     }
-    const actor = await resolveActor(actorId);
-    if (!actor || !canReadTitle(actor) || actor.id !== actorId) {
-      return { ok: false, status: 403, code: "FORBIDDEN", reason: "restricted" };
+    const access = await checkActorAccess(actorId, target, "start", null);
+    if (!access.ok) {
+      return access;
     }
-    const read = await callContentGet({
-      user: { id: actor.id, role: actor.role },
-      tokenScopes: [...actor.scopes],
-      collection: target.collection,
-      id: target.id,
-      locale: target.locale,
-    });
+    const read = await safeContentGet(access.actor, target);
     if (!read.ok) {
-      return {
-        ok: false,
-        status: read.status,
-        code: read.code,
-        reason: read.code === "STALE_TARGET" ? "stale" : "restricted",
-      };
+      return read;
     }
     const classified = classifyTitleRead(read.data, target, maxFieldChars);
     if (!classified.ok) return classified;
@@ -367,6 +443,21 @@ export function createSelectedTitleAuthority({
       if (!auth.ok) {
         return json({ ok: false, error: auth.code, reason: auth.reason }, auth.status);
       }
+      if (LIVE_TARGET_PHASES.has(phase)) {
+        const read = await safeContentGet(auth.actor, target);
+        // Recheck live authority after the MCP read before disclosing target state.
+        const afterAuth = await authorizeLive(actor, selectionToken, target, phase);
+        if (!afterAuth.ok) {
+          return json({ ok: false, error: afterAuth.code, reason: afterAuth.reason }, afterAuth.status);
+        }
+        if (!read.ok) {
+          return json({ ok: false, error: read.code, reason: read.reason }, read.status);
+        }
+        const classified = classifyTitleRead(read.data, target, maxFieldChars);
+        if (!classified.ok) {
+          return json({ ok: false, error: classified.code, reason: classified.reason }, classified.status);
+        }
+      }
       return json({ ok: true });
     }
 
@@ -383,21 +474,14 @@ export function createSelectedTitleAuthority({
       if (!auth.ok) {
         return json({ ok: false, error: auth.code, reason: auth.reason }, auth.status);
       }
-      const read = await callContentGet({
-        user: { id: auth.actor.id, role: auth.actor.role },
-        tokenScopes: [...auth.actor.scopes],
-        collection: target.collection,
-        id: target.id,
-        locale: target.locale,
-      });
-      if (!read.ok) {
-        const reason = read.code === "STALE_TARGET" ? "stale" : "restricted";
-        return json({ ok: false, error: read.code, reason }, read.status);
-      }
-      // Recheck live authority after the MCP read before disclosing the field value.
+      const read = await safeContentGet(auth.actor, target);
+      // Recheck live authority after the MCP read before disclosing the field value or target state.
       const afterAuth = await authorizeLive(actor, selectionToken, target, "after_tool");
       if (!afterAuth.ok) {
         return json({ ok: false, error: afterAuth.code, reason: afterAuth.reason }, afterAuth.status);
+      }
+      if (!read.ok) {
+        return json({ ok: false, error: read.code, reason: read.reason }, read.status);
       }
       const classified = classifyTitleRead(read.data, target, maxFieldChars);
       if (!classified.ok) {
