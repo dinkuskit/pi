@@ -1,8 +1,8 @@
 // Internal only. The site binds one identity for the entire traversal, handles
 // JSON-RPC/errors and bounds wire responses. There is no endpoint or call here.
-type ListTools = (params: { cursor?: string }) => Promise<unknown>;
-type Schema = Record<string, unknown>;
-type Tool = {
+export type ListTools = (params: { cursor?: string }) => Promise<unknown>;
+export type Schema = Record<string, unknown>;
+export type Tool = {
   name: string;
   description?: string;
   inputSchema: Schema;

@@ -46,6 +46,7 @@ function notFound(error = "NOT_FOUND"): Response {
 export class EmDashPiDurableAgent {
   private native?: import("./native").NativePi;
   private durableRead?: import("./durable-read").DurableReadManager;
+  private conversations?: import("./conversations").ConversationsManager;
   private readonly ctx: DurableObjectState;
   private readonly env: Env;
 
@@ -71,7 +72,16 @@ export class EmDashPiDurableAgent {
     return this.durableRead;
   }
 
+  private async getConversations(): Promise<import("./conversations").ConversationsManager> {
+    const { ConversationsManager } = await import("./conversations");
+    this.conversations ??= new ConversationsManager(this.ctx, this.env, () => this.getNative());
+    return this.conversations;
+  }
+
   async alarm(): Promise<void> {
+    if (this.conversations) {
+      this.conversations.pruneExpiredReceipts();
+    }
     if (this.env.PI_DURABLE_READ_TASK_ENABLED !== "true") return;
     const manager = await this.getDurableRead();
     await manager.alarm();
@@ -104,6 +114,18 @@ export class EmDashPiDurableAgent {
         return Response.json({ ok: false }, { status: 503, headers: { "cache-control": "no-store" } });
       }
     }
+    if (url.pathname === "/conversations") {
+      if (request.method !== "POST") return new Response(null, { status: 405 });
+      const body = await readJsonBody(request);
+      if (!body) return new Response(null, { status: 400 });
+      try {
+        const manager = await this.getConversations();
+        return await manager.handle(body);
+      } catch {
+        // Never leak internal SDK, provider, or site error payloads.
+        return Response.json({ ok: false }, { status: 503, headers: { "cache-control": "no-store" } });
+      }
+    }
     return notFound();
   }
 }
@@ -122,7 +144,7 @@ export default {
       if (request.method !== "GET") return new Response(null, { status: 405, headers: { allow: "GET" } });
       return Response.json({ ok: true, service: "dinkus-pi-worker" }, { headers: { "cache-control": "no-store" } });
     }
-    if (pathname !== "/pi" && pathname !== "/durable/read-task") return notFound();
+    if (pathname !== "/pi" && pathname !== "/durable/read-task" && pathname !== "/conversations") return notFound();
     if (pathname === "/durable/read-task" && env.PI_DURABLE_READ_TASK_ENABLED !== "true") {
       return notFound("DISABLED");
     }
