@@ -199,6 +199,12 @@ limit, the reply keeps any text returned and a warning. When Pi reports
 an interrupted stream with partial text, the task keeps that text with an
 interruption warning.
 
+For recognized products and workflows, an admin Send can also look up
+public DinkusKit documentation. The Worker searches with fixed topic labels,
+not your prompt or site data. The same model request selects supporting
+articles or none. If the model omits a valid selection, Pi labels the
+articles as retrieved rather than cited.
+
 Use **Read more** to page through long replies. If another task takes over,
 the original user can reopen the latest saved overflow reply after a reload.
 **Discard copy** removes that separate copy. A later overflow replaces it.
