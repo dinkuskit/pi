@@ -17,7 +17,7 @@ import { createDialect } from "emdash/db/sqlite";
 import { createSandboxRunner } from "@emdash-cms/sandbox-workerd/sandbox";
 import { randomBytes } from "node:crypto";
 
-export async function withStore(turn, run) {
+export async function withStore(turn, run, { beforeInstall, offlineEditor = false } = {}) {
   process.env.EMDASH_ENCRYPTION_KEY = "emdash_enc_v1_" + randomBytes(32).toString("base64url");
 
   const loopbackFetch = globalThis.fetch;
@@ -35,7 +35,8 @@ export async function withStore(turn, run) {
   assert.ok(!manifest.allowedHosts.length && !manifest.routes.some((r) => r.public));
   assert.ok(
     manifest.capabilities.every((c) =>
-      ["content:read", "schema:read", "network:request:unrestricted", "network:request"].includes(c),
+      ["content:read", "schema:read", "network:request:unrestricted", "network:request",
+        "admin.editor-draft:read", "admin.editor-draft:patch"].includes(c),
     ),
   );
   const checksum = (await computeMultihash(bytes)).value;
@@ -90,6 +91,8 @@ export async function withStore(turn, run) {
     assert.ok(["archive.example.test", "pi.example.test", "registry.test"].includes(host));
     return ["93.184.216.34"];
   });
+  const providerId = offlineEditor ? "fixture" : "openai-codex";
+  const modelId = offlineEditor ? "offline" : "gpt-6.3-astra";
   const transport = {
     async fetch(input) {
       const u = input.url;
@@ -104,8 +107,8 @@ export async function withStore(turn, run) {
         assert.equal(payload.scope, "personal");
         assert.equal(payload.binding, "demo-binding");
         assert.equal(payload.id, "fixture");
-        assert.equal(payload.model, "gpt-6.3-astra");
-        assert.equal(payload.providerId, "openai-codex");
+        assert.equal(payload.model, modelId);
+        assert.equal(payload.providerId, providerId);
         const answer = await turn(payload);
         response = Response.json({
           ok: true,
@@ -134,7 +137,8 @@ export async function withStore(turn, run) {
       url.hostname === "127.0.0.1" &&
       (url.pathname === "/__ready" ||
         url.pathname.startsWith("/hook/") ||
-        url.pathname === "/route/suggest/headline")
+        url.pathname === "/route/suggest/headline" ||
+        url.pathname === "/route/editor/assistant")
     ) {
       const res = await loopbackFetch(input, { ...init, redirect: "error" });
       console.log("workerd", url.pathname, res.status);
@@ -180,7 +184,9 @@ export async function withStore(turn, run) {
   });
   const { EmDashRuntime } = await import("emdash/internal/plugin-test-runtime");
 
-  const runtime = await EmDashRuntime.create({
+  // A fresh runtime can reopen the same in-memory SQLite connection and bucket.
+  const dialect = createDialect({ url: ":memory:" });
+  const start = () => EmDashRuntime.create({
     config: {
       database: { entrypoint: "sqlite", config: { url: ":memory:" } },
       storage: { entrypoint: "memory", config: {} },
@@ -190,12 +196,18 @@ export async function withStore(turn, run) {
     plugins: [],
     siteInfo: { url: "https://merchant.test" },
     sandboxedPluginEntries: [],
-    createDialect,
+    createDialect: () => dialect,
     sandboxEnabled: true,
     createStorage: () => storage,
     createSandboxRunner,
   });
+  let runtime = await start();
   const { db } = runtime;
+  const restart = async () => {
+    await runtime.shutdown();
+    runtime = await start();
+    return runtime;
+  };
 
   const routes = "./node_modules/emdash/dist/astro/routes/api/admin/plugins/registry/";
   const { POST: verify } = await import(routes + "verify.mjs");
@@ -221,11 +233,11 @@ export async function withStore(turn, run) {
       res.status,
       Math.round(performance.now() - begin) + "ms",
       result.error?.code ?? "ok",
-      result.error?.message ?? "",
     );
     return { status: res.status, ...result };
   }
   try {
+    await beforeInstall?.(runtime);
     const target = { did, slug, version };
 
     const verified = await call(verify, target);
@@ -257,13 +269,13 @@ export async function withStore(turn, run) {
     const meta = runtime.getPluginRouteMeta(pluginId, "suggest/headline");
     assert.equal(meta.public, false);
     assert.equal(meta.permission, "content:edit_any");
-    const model = "openai-codex/gpt-6.3-astra";
+    const model = `${providerId}/${modelId}`;
     const connection = {
       workerUrl: "https://pi.example.test",
       workerToken: "fixture-only",
       workerBinding: "demo-binding",
       model,
-      authorityMode: "read_only",
+      authorityMode: offlineEditor ? "propose_with_approval" : "read_only",
       enabledCollections: ["pages"],
       choices: [
         {
@@ -272,7 +284,7 @@ export async function withStore(turn, run) {
           provider: {
             scope: "personal",
             id: "fixture",
-            providerId: "openai-codex",
+            providerId,
             authType: "oauth",
             label: "Test",
           },
@@ -300,10 +312,10 @@ export async function withStore(turn, run) {
       assert.equal(reply.success, true, reply.error?.message);
       return reply.data;
     };
-    await run({ db, suggest, disconnect: () => configure(null), pluginId, checksum });
+    await run({ runtime, restart, db, suggest, disconnect: () => configure(null), pluginId, checksum });
   } finally {
     await runtime.shutdown();
-    await db.destroy();
+    await runtime.db.destroy();
     hooks.deregister();
     globalThis.fetch = loopbackFetch;
   }
