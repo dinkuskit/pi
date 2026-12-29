@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { validateBlockResponse } from "@emdash-cms/blocks/server";
 import { createHost } from "./host.mjs";
@@ -426,4 +427,97 @@ test("discovery outage recovery requires seeing and confirming options in save_c
   );
   assert.equal(confirmed.toast?.type, "success");
   assert.deepEqual(JSON.parse(await host.ctx.settings.get("connection")).enabledCollections, ["zines"]);
+});
+
+test("post-install custom collection (exhibitions) falls back cleanly to pi-assistant without extra manifest grants", async () => {
+  // 1. Verify manifest constraints under EmDash 1.8.0: pi-assistant mounts everywhere with no draft grants;
+  //    pi-draft-assistant remains static and does not list exhibitions.
+  const rawManifest = await readFile(new URL("../emdash-plugin.jsonc", import.meta.url), "utf8");
+  const manifest = JSON.parse(rawManifest);
+  const panels = manifest.admin.editorPanels;
+  const fallbackPanel = panels.find(p => p.id === "pi-assistant");
+  const draftPanel = panels.find(p => p.id === "pi-draft-assistant");
+  assert.ok(fallbackPanel && !fallbackPanel.collections && !fallbackPanel.draft);
+  assert.ok(draftPanel && Array.isArray(draftPanel.collections) && !draftPanel.collections.includes("exhibitions"));
+
+  // 2. Discover newly added exhibitions after an outage -> recovery requires explicit confirmation before enabling.
+  let available = false;
+  let modelCalls = 0;
+  const schemaGets = [];
+  const liveCollections = [{ slug: "exhibitions", label: "Exhibitions" }];
+  const host = createHost({
+    role: 50,
+    initialConnection: baseConnection({ enabledCollections: [] }),
+    httpFetch: async () => {
+      modelCalls += 1;
+      throw new Error("should not call model");
+    },
+  });
+  host.ctx.schema.listCollections = async () => {
+    if (!available) throw new Error("schema outage");
+    return [...liveCollections];
+  };
+  host.ctx.schema.getCollection = async slug => {
+    schemaGets.push(slug);
+    return liveCollections.find(c => c.slug === slug) ?? null;
+  };
+  host.ctx.content = {
+    get: async (col, id) => ({ id, type: col, locale: "en", _rev: "rev-1", data: { title: "Winter Show" } }),
+  };
+
+  await piDurableAdmin(host.route({ type: "page_load" }), host.ctx);
+  available = true;
+  const rejected = await piDurableAdmin(
+    host.route({
+      type: "form_submit",
+      action_id: "save_collections",
+      values: { enabledCollections: ["exhibitions"] },
+    }),
+    host.ctx,
+  );
+  assert.equal(rejected.toast?.type, "error");
+  assert.deepEqual(JSON.parse(await host.ctx.settings.get("connection")).enabledCollections, []);
+  const form = findBlocks(rejected.blocks, b => b.type === "form" && b.block_id === "pi-collections-form")[0];
+  assert.deepEqual(form.fields.find(f => f.action_id === "enabledCollections").options.map(o => o.value), ["exhibitions"]);
+  assert.deepEqual(form.fields.find(f => f.action_id === "enabledCollections").initial_value, []);
+
+  const confirmed = await piDurableAdmin(
+    host.route({
+      type: "form_submit",
+      action_id: form.submit.action_id,
+      values: { enabledCollections: ["exhibitions"] },
+    }),
+    host.ctx,
+  );
+  assert.equal(confirmed.toast?.type, "success");
+  assert.deepEqual(JSON.parse(await host.ctx.settings.get("connection")).enabledCollections, ["exhibitions"]);
+
+  // 3. On pi-assistant (no draft object because exhibitions is outside static pi-draft-assistant list):
+  //    on-demand getCollection("exhibitions") succeeds, Ask Pi saved-title button is hidden,
+  //    and direct ask_pi_title or apply_entry_proposal refuses cleanly with zero model calls or patches.
+  const entry = { collection: "exhibitions", id: "ex-1", locale: "en" };
+  const panel = await piDurableEditorPanel(host.route({ type: "panel_load" }, entry), host.ctx);
+  assert.equal(validateBlockResponse(panel).valid, true);
+  assert.deepEqual(schemaGets, ["exhibitions"]);
+  assert.equal(
+    findBlocks(panel.blocks, b => b.type === "actions").flatMap(b => b.elements).some(el => el.action_id?.startsWith("ask_pi_title.")),
+    false,
+  );
+  assert.equal(panel.patch, undefined);
+
+  const directAsk = await piDurableEditorPanel(
+    host.route({ type: "block_action", action_id: "ask_pi_title" }, entry),
+    host.ctx,
+  );
+  assert.equal(directAsk.toast?.type, "error");
+  assert.equal(directAsk.patch, undefined);
+  assert.equal(modelCalls, 0);
+
+  const directApply = await piDurableEditorPanel(
+    host.route({ type: "block_action", action_id: "apply_entry_proposal", value: "prop_missing" }, entry),
+    host.ctx,
+  );
+  assert.equal(directApply.toast?.type, "error");
+  assert.equal(directApply.patch, undefined);
+  assert.equal(modelCalls, 0);
 });
