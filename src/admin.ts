@@ -2699,8 +2699,11 @@ export async function suggestHeadline(route: SandboxedRouteContext, ctx: PluginC
     return { requestId, actor, status: "failed", error: guidance.chooseProvider };
   }
   const selectedCollection = await loadSelectedCollectionDetail(ctx, collection);
-  if (selectedCollection.status === "missing" || selectedCollection.status === "unavailable") {
-    return { requestId, actor, status: "failed", error: guidance.chooseProvider };
+  if (selectedCollection.status === "missing") {
+    return { requestId, actor, status: "failed", error: guidance.collectionMissing };
+  }
+  if (selectedCollection.status === "unavailable") {
+    return { requestId, actor, status: "failed", error: guidance.schemaUnavailable };
   }
   const colLabel = selectedCollection.status === "ok" ? selectedCollection.info.label : collection;
   const deadlineAt = Date.now() + 25_000;

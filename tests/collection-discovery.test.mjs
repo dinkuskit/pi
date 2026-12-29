@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { validateBlockResponse } from "@emdash-cms/blocks/server";
+import guidance from "../host/turn-messages.json" with { type: "json" };
+import { headlineProposals } from "../host/headlines.mjs";
 import { createHost } from "./host.mjs";
 import plugin from "../dist/plugin.mjs";
 
@@ -193,6 +195,8 @@ test("loss of schema permission or removed collection fails closed in editor pan
     host.ctx,
   );
   assert.equal(missingSuggest.status, "failed");
+  assert.equal(missingSuggest.error, guidance.collectionMissing);
+  assert.notEqual(missingSuggest.error, guidance.chooseProvider);
 
   // Permission denied -> getCollection throws.
   host.ctx.schema.getCollection = async () => { throw new Error("forbidden"); };
@@ -201,6 +205,51 @@ test("loss of schema permission or removed collection fails closed in editor pan
     host.ctx,
   );
   assert.match(JSON.stringify(deniedPanel), /Schema access unavailable/);
+
+  const deniedSuggest = await suggestHeadline(
+    host.route({ requestId: "r2", collection: "zines", field: "title", before: "Old Title" }),
+    host.ctx,
+  );
+  assert.equal(deniedSuggest.status, "failed");
+  assert.equal(deniedSuggest.error, guidance.schemaUnavailable);
+  assert.notEqual(deniedSuggest.error, guidance.chooseProvider);
+
+  // Shared host contract (host/headlines.mjs) preserves both schema errors as confirmed pre-send failures.
+  const runHostRequest = async getCollectionImpl => {
+    host.ctx.schema.getCollection = getCollectionImpl;
+    const rows = new Map();
+    const storage = {
+      getVersioned: async key => rows.get(key) ?? null,
+      compareAndSet: async (key, rev, value) => {
+        if ((rows.get(key)?.revision ?? null) !== rev) return { applied: false };
+        const revision = String((Number(rev ?? 0)) + 1);
+        rows.set(key, { value, revision });
+        return { applied: true, revision };
+      },
+      compareAndDelete: async (key, rev) => {
+        if (rows.get(key)?.revision !== rev) return { applied: false };
+        return { applied: rows.delete(key) };
+      },
+    };
+    const design = { v: 1, storeId: "s1", owner: "emdash", kind: "entry", id: "z1", revision: "rev-1" };
+    const proposals = headlineProposals({
+      storeId: "s1",
+      actorId: "u1",
+      storage,
+      authorize: async () => true,
+      open: async () => ({ resource: design, base: "base-1", blockKey: "title", field: "title", value: "Old Title" }),
+      suggest: input => suggestHeadline(host.route(input), host.ctx),
+    });
+    return proposals.request({ design, base: "base-1", before: "Old Title", field: "title", blockKey: "title", collection: "zines" });
+  };
+  await assert.rejects(
+    () => runHostRequest(async () => null),
+    err => err.status === "failed" && err.message === guidance.collectionMissing,
+  );
+  await assert.rejects(
+    () => runHostRequest(async () => { throw new Error("forbidden"); }),
+    err => err.status === "failed" && err.message === guidance.schemaUnavailable,
+  );
 
   // Schema access alone never grants editor panel access to roles below Editor.
   host.ctx.schema.getCollection = async slug => ({ slug, label: "Zines" });
@@ -520,4 +569,85 @@ test("post-install custom collection (exhibitions) falls back cleanly to pi-assi
   assert.equal(directApply.toast?.type, "error");
   assert.equal(directApply.patch, undefined);
   assert.equal(modelCalls, 0);
+});
+
+test("existing stored connections and legacy proposals remain compatible after upgrade", async () => {
+  const host = createHost({
+    role: 50,
+    collections: [{ slug: "pages", label: "Pages" }, { slug: "posts", label: "Posts" }],
+    // Pre-upgrade connection: explicit enabledCollections, no state:pi-discovery-status record in KV.
+    initialConnection: {
+      workerUrl: "https://pi.example.workers.dev",
+      model: "test/default-chat",
+      workerToken: "tok-123",
+      workerBinding: "binding-1234567890123456",
+      authorityMode: "propose_with_approval",
+      enabledCollections: ["pages"],
+      choices: [{
+        actor: "u1",
+        model: "test/default-chat",
+        provider: { scope: "personal", id: "g1", providerId: "test", label: "Test", authType: "api_key" },
+      }],
+    },
+    // Pre-upgrade legacy pending_proposals key.
+    initialProposals: [{
+      proposalId: "prop_legacy_1",
+      model: "test/default-chat",
+      collection: "pages",
+      entryId: "p1",
+      locale: "en",
+      field: "title",
+      before: "Old Page Title",
+      after: "New Page Title",
+      summary: "pages/p1 [en] (title): \"Old Page Title\" -> \"New Page Title\"",
+      targetTool: "editor:draft_patch",
+      createdAt: "2026-12-01T00:00:00.000Z",
+    }],
+  });
+  host.ctx.schema.getCollection = async slug => ({ slug, label: slug === "pages" ? "Pages" : "Posts" });
+  host.ctx.content = {
+    get: async (col, id) => ({ id, type: col, locale: "en", _rev: "rev-1", data: { title: "Old Page Title" } }),
+  };
+
+  // 1. Existing connection loads without triggering outage-recovery lock and preserves explicit enabledCollections.
+  const loaded = await piDurableAdmin(host.route({ type: "page_load" }), host.ctx);
+  assert.equal(validateBlockResponse(loaded).valid, true);
+  assert.doesNotMatch(JSON.stringify(loaded), /Review recovered collections/);
+  const colForm = findBlocks(loaded.blocks, b => b.type === "form" && b.block_id === "pi-collections-form")[0];
+  assert.deepEqual(colForm.fields.find(f => f.action_id === "enabledCollections").initial_value, ["pages"]);
+
+  // 2. Existing legacy proposal displays cleanly in the editor panel and can be approved without data loss.
+  const entry = { collection: "pages", id: "p1", locale: "en" };
+  const draft = { collection: "pages", entryId: "p1", locale: "en", baseRevision: "rev-1", fields: { title: "Old Page Title" } };
+  const panel = await piDurableEditorPanel(host.route({ type: "panel_load", draft }, entry), host.ctx);
+  assert.equal(validateBlockResponse(panel).valid, true);
+  assert.match(JSON.stringify(panel), /Old Page Title/);
+  assert.match(JSON.stringify(panel), /New Page Title/);
+
+  const approved = await piDurableEditorPanel(
+    host.route({ type: "block_action", action_id: "approve_entry_proposal", value: "prop_legacy_1", draft }, entry),
+    host.ctx,
+  );
+  assert.equal(approved.toast?.type, "success");
+
+  const applied = await piDurableEditorPanel(
+    host.route({ type: "block_action", action_id: "apply_entry_proposal", value: "prop_legacy_1", draft }, entry),
+    host.ctx,
+  );
+  assert.deepEqual(applied.patch, {
+    type: "editor-draft-patch",
+    operations: [{ op: "set", field: "title", value: "New Page Title" }],
+  });
+
+  // 3. Updating enabled collections works immediately for an already-healthy pre-upgrade site.
+  const updated = await piDurableAdmin(
+    host.route({
+      type: "form_submit",
+      action_id: colForm.submit.action_id,
+      values: { enabledCollections: ["pages", "posts"] },
+    }),
+    host.ctx,
+  );
+  assert.equal(updated.toast?.type, "success");
+  assert.deepEqual(JSON.parse(await host.ctx.settings.get("connection")).enabledCollections, ["pages", "posts"]);
 });
