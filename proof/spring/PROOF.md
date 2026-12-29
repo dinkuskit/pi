@@ -3,8 +3,9 @@
 This is a **suggestion**, not an edit. In the editor sidebar for a saved
 Page, choose **Use current title**, review the snapshot and edit the
 instruction, then **Send**. Discard dismisses the result; it does not undo
-your typing. A new selection replaces your previous one, even in another
-tab. The panel needs an editor with a model selected, Pages enabled and
+your typing. A refresh can reset an unsent form: select the current title
+again and re-enter the instruction. Another tab can replace an unsent form
+by explicitly reselecting. The panel needs an editor with a model selected, Pages enabled and
 site authority set to propose with approval. It accepts a nonblank,
 single-line `pages.title` string (up to 300 characters, no custom widget).
 It does not add a control to the title input itself.
@@ -26,10 +27,18 @@ The site needs a configured URL so Pi can bind a selection to that site.
   history, docs lookup or tools accompany the prompt. A connected provider
   may retain requests or charge for them.
 - The new path writes no raw draft, prompt or suggestion to logs, task history
-  or the proposal ledger. It keeps one random selection ID, digest and expiry
-  per editor in site-local KV. Send conditionally deletes the exact receipt
-  before dispatch. A selection expires after five minutes; an expired record
-  can remain until replaced. Discard before Send invalidates that selection.
+  or the proposal ledger. Site-local KV holds one receipt per site URL,
+  editor, Page and locale, keyed by a digest. A random ID, expiry and status
+  identify the request. Only an unsent selection also has a fingerprint.
+  Send conditionally replaces that selection with **pending** before dispatch.
+  Only the matching pending revision can record an outcome. A reload checks
+  current access and entry metadata before showing status, never an answer.
+- Use **Check status** while pending. If delivery is uncertain, check your
+  provider before retrying. **Acknowledge** dismisses a notice; it does not
+  send anything. Discard invalidates an unsent selection or dismisses its
+  suggestion. Selections expire after five minutes; Send starts a fresh
+  five-minute status window. Expired records are ignored and can remain
+  until replaced. Expiry does not mean the provider missed the request.
 - The separate **Ask Pi about saved title** uses a saved value and requires a
   matching snapshot. **Pi Draft Patch** retains its existing static selectors,
   proposal review and native patch path. Neither is a fallback for this panel.
@@ -43,7 +52,7 @@ setup is needed for this fixture.
 ```sh
 npm ci --offline --ignore-scripts --no-audit --no-fund
 bin/verify-pi quick
-(cd tests/journey && npm ci --offline --ignore-scripts --no-audit --no-fund && node spring/journey.mjs)
+(cd tests/journey && npm ci --offline --ignore-scripts --no-audit --no-fund && node spring/journey.mjs && node spring/autosave.mjs)
 (cd worker && npm ci --offline --ignore-scripts --no-audit --no-fund && node --test tests/tool-discovery.test.mjs tests/tool-execution.test.mjs)
 node tests/journey/tool-confirmation/journey.mjs
 ```
@@ -57,8 +66,10 @@ terminates at a deterministic `fixture/offline` function. **No real model,
 provider, subscription or physical touchscreen was tested.** Provider
 independence remains a separate check.
 
-Full masked screenshots, `result.json` and `first-publication.json` go to
-`tests/journey/runs/spring/`. Keep the synthetic screenshots local.
+By default, masked screenshots, `result.json` and `first-publication.json` go to
+`tests/journey/runs/spring/`; the [autosave regression](../../tests/journey/spring/autosave.mjs)
+writes screenshots under `tests/journey/runs/spring-autosave/`. Each accepts
+an alternate output directory as its first argument. Keep screenshots local.
 For a joint disposable replay, the optional callback to `seed(runtime,
 onFirstPublication)` in [site.mjs](../../tests/journey/spring/site.mjs)
 receives the exact collection, entry ID, locale and first publication revision
@@ -80,16 +91,13 @@ integration or edit authority comes from this reference.
   opening the panel. Four panel loads sent zero draft snapshots. Keyboard
   selection and Send produced one offline turn. At that instant the private
   draft was still **Spring: Studio proof**; the fixture required the exact
-  unsaved text and “Shorten this for the cover”. The response was **Spring
+  unsaved text and “Make this title clearer and more concise.” The response was **Spring
   in the city**. Replay made no second call. **Touch Discard**
   left the editor value unchanged. There was no patch, save or publish by Pi.
-- Native autosave PUTs started about **2,024 ms** and **2,014 ms** after the
+- Native autosave PUTs started about **2,024 ms** and **2,019 ms** after the
   two editors began filling the title, respectively. The first saved the
-  editor’s text, not the suggestion. EmDash’s 2,000 ms debounce and version
-  refresh are active: a slow user or turn can lose the form or comparison.
-  The test uses the preset and completes the unsaved comparison before the
-  first autosave. Re-select after a refresh; the panel does not distinguish
-  already-autosaved text from text still in the browser.
+  editor’s text, not the suggestion. This fast control uses the preset and
+  finishes the comparison before the first autosave.
 - **Changing the selected value** stopped Send. Downgrading
   the fixture caller returned 403 and showed **read-only**
   and **panel unavailable**. After restoration and reload,
@@ -110,11 +118,36 @@ integration or edit authority comes from this reference.
   The general Pi panel reported the disabled collection. Neither draft panel
   mounted there. This is not a new MCP client or chooser in the plugin.
 
-Quick passed 110 tests (72,950-byte backend). The independent discovery and
+## Autosave and reload regression
+
+In a separate installed AdminApp run, the editor selected the title by
+keyboard, typed a custom instruction and paused. At about 2 seconds EmDash
+autosaved and replaced the form. The host does not send unsent instructions
+on panel load. The panel explained the reset and offered **Use current
+title**. There were zero turns. Touch reselection captured the latest title;
+the editor had to re-enter the instruction.
+
+| 3.2-second fixture reply | Autosave during Send | Same request after autosave settled |
+| --- | --- | --- |
+| Success | Completion notice, out-of-date suggestion withheld | Suggestion visible; completion notice only after reload |
+| Delivery uncertain | Provider warning survived the queued panel load | Same warning without a version change |
+
+All four notices survived a full reload. While each stable turn was
+pending, a second panel for the same editor used **Check status** by touch
+and then keyboard to see the outcome. Acknowledgment by touch or keyboard
+returned to selection. Four explicit Sends made exactly four fixture calls;
+no automatic retries. The only three saves were the editor’s title changes.
+The editor value, saved title, untouched summary, live pointer and published
+data were checked after each turn and reload. No patch was returned.
+
+Quick passed 114 tests (74,812-byte backend). The independent discovery and
 execution suites passed 76 tests; the owner-confirmation browser journey
 passed ten cases. [Panel tests](../../tests/current-title.test.mjs) include
 concurrent Send, switched actor/site, stale schema, scope, revision, value,
-model and in-flight changes. The title panel shows Pi’s fixed guidance on
+model and in-flight changes. Switching the selected model invalidated the
+old selection; a fresh Send went to the new fixture model. Tests also cover
+competing selection, failed conditional discard, stale acknowledgment and
+a delayed completion after pending expiry. The title panel shows Pi’s fixed guidance on
 billing and sign-in failures. If delivery is uncertain, check the provider
 before sending again. The regression test also checks that partial replies
 and provider diagnostics stay out of error messages and replay sends nothing.

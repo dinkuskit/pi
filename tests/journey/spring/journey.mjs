@@ -7,10 +7,10 @@ import { withStore } from "../store.mjs";
 import { previewProbe } from "./preview.mjs";
 import { editor, rival, assets, attach, collection, data, mcp, seed, slug, titles } from "./site.mjs";
 
-const output = "runs/spring";
+const output = process.argv[2] ?? "runs/spring";
 await mkdir(output, { recursive: true });
 const files = await assets();
-const instruction = "Shorten this for the cover";
+const instruction = "Make this title clearer and more concise.";
 const origin = "https://merchant.test";
 const panelName = "Change this… · Page title";
 const button = (page, name) => page.getByRole("button", { name, exact: true });
@@ -126,7 +126,7 @@ await withStore(offline, async store => {
     assert.ok(await title(page).inputValue() === titles.typing);
     assert.ok(turns === 1 && !autosaves.length);
     const repeated = await replay(runtime);
-    assert.ok((await repeated.json()).data.blocks[0].title.includes("changed"));
+    assert.match((await repeated.json()).data.blocks[0].title, /Request completed/);
     await discard.tap();
     await page.getByText("Discarded", { exact: true }).waitFor();
     await shot(page, "04-discard", select);
