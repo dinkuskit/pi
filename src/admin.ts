@@ -535,9 +535,49 @@ async function reviewProposal(
   };
 }
 
-async function loadActiveTurn(ctx: PluginContext): Promise<ActiveTurn | null> {
-  if (!ctx.kv) return null;
-  const raw = await ctx.kv.get("active_turn");
+function validActorId(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 && value === value.trim() && value.length <= 128
+    ? value
+    : undefined;
+}
+
+function siteIdentity(ctx: PluginContext, route: SandboxedRouteContext): string {
+  const ctxSite = (ctx as { site?: { id?: unknown; url?: unknown } }).site;
+  const routeSite = (route as { site?: { id?: unknown; url?: unknown } }).site;
+  for (const candidate of [ctxSite?.id, routeSite?.id, ctxSite?.url, routeSite?.url]) {
+    if (typeof candidate === "string" && candidate.length > 0 && candidate === candidate.trim()) {
+      return candidate;
+    }
+  }
+  return "default";
+}
+
+function turnSiteScope(
+  ctx: PluginContext,
+  route: SandboxedRouteContext,
+  connection: PiDurableConnection | null,
+): string {
+  const binding = connection?.credentialBinding ?? connection?.workerBinding ?? "unbound";
+  return `${encodeURIComponent(siteIdentity(ctx, route))}:${encodeURIComponent(binding)}`;
+}
+
+/** Scoped KV key for one editor's active turn on a specific site and Worker binding. */
+export function activeTurnKey(siteScope: string, actorId: string): string {
+  return `active_turn:${encodeURIComponent(siteScope)}:${encodeURIComponent(actorId)}`;
+}
+
+/** Scoped KV key for one editor's saved overflow reply copy on a specific site and Worker binding. */
+export function replyCopyKey(siteScope: string, actorId: string): string {
+  return `reply_copy:${encodeURIComponent(siteScope)}:${encodeURIComponent(actorId)}`;
+}
+
+async function loadActiveTurn(
+  ctx: PluginContext,
+  siteScope: string | undefined,
+  actorId: string | undefined,
+): Promise<ActiveTurn | null> {
+  if (!ctx.kv || !siteScope || !actorId) return null;
+  const raw = await ctx.kv.get(activeTurnKey(siteScope, actorId));
   if (!raw || typeof raw !== "object") return null;
   return raw as ActiveTurn;
 }
@@ -793,12 +833,12 @@ function sendForm(connection: PiDurableConnection, editor: string) {
   return connection.provider ? destination + "." + Date.now() + "." + randomId() : destination;
 }
 
-// A rendered form has one send, independent of the shared task slot.
+// A rendered form has one send, independent of the editor's active task slot.
 // Keep a bounded window per editor. Remember the oldest expired timestamp
 // so evicting a receipt never makes that form usable again.
 type Sends = { expired: number; recent: Array<{ at: number; id: string }> };
 async function claimSend(ctx: PluginContext, actor: string, at: number, id: string) {
-  if (!actor || !Number.isSafeInteger(at) || !/^[A-Za-z0-9_-]{22}$/.test(id)) return false;
+  if (!validActorId(actor) || !Number.isSafeInteger(at) || !/^[A-Za-z0-9_-]{22}$/.test(id)) return false;
   const saved = await mutateKey<Sends>(ctx, "state:pi-sends:" + actor, prior => {
     const { recent, expired } = prior ?? { recent: [], expired: 0 };
     if (at <= expired || recent.some(send => send.id === id)) return "keep";
@@ -932,7 +972,7 @@ function renderWorkspace(
   if (activeTurn && !hasReply) {
     const uncertain = activeTurn.status === "unconfirmed" ||
       (activeTurn.deadlineAt !== undefined && activeTurn.deadlineAt <= Date.now());
-    const update = uncertain ? UNCONFIRMED.reply : activeTurn.lastUpdate;
+    const update = uncertain ? `I can’t confirm whether this finished. ${UNCONFIRMED.reply}` : activeTurn.lastUpdate;
     assistantRight.push(
       banner(
         "alert",
@@ -1220,7 +1260,8 @@ export async function piDurableAdmin(
     };
   }
 
-  const editor = route.user?.id ?? "";
+  const actorId = validActorId(route.user?.id);
+  const editor = actorId ?? "";
   // Bind all render paths to the editor whose model and billing choice
   // produced this page, including the responses to other form actions.
   const discovery = await discoverSiteCollections(ctx);
@@ -1357,7 +1398,7 @@ export async function piDurableAdmin(
       await ctx.kv.set(DISCOVERY_STATE_KEY, { status: "ok", pendingConfirmation: false }).catch(() => undefined);
     }
     const proposals = await loadProposals(ctx);
-    const activeTurn = await loadActiveTurn(ctx);
+    const activeTurn = await loadActiveTurn(ctx, turnSiteScope(ctx, route, saved.connection), actorId);
     return workspacePage(
       saved.connection,
       collections,
@@ -1381,7 +1422,7 @@ export async function piDurableAdmin(
 
   if (event.type === "block_action" && event.action_id === "reopen_proposal") {
     const proposals = await loadProposals(ctx);
-    const activeTurn = connection ? await loadActiveTurn(ctx).catch(() => null) : null;
+    const activeTurn = connection ? await loadActiveTurn(ctx, turnSiteScope(ctx, route, connection), actorId).catch(() => null) : null;
     if (!proposals.available) {
       const toast = {
         type: "error" as const,
@@ -1504,7 +1545,7 @@ export async function piDurableAdmin(
       };
     }
     // A failed turn read must not hide the outcome of the decision.
-    const turn = await loadActiveTurn(ctx).catch(() => null);
+    const turn = await loadActiveTurn(ctx, turnSiteScope(ctx, route, connection), actorId).catch(() => null);
     return workspacePage(
       connection,
       collections,
@@ -1533,11 +1574,14 @@ export async function piDurableAdmin(
   }
 
   const proposals = await loadProposals(ctx);
+  const siteScope = turnSiteScope(ctx, route, connection);
+  const turnKey = actorId ? activeTurnKey(siteScope, actorId) : undefined;
+  const copyKey = actorId ? replyCopyKey(siteScope, actorId) : undefined;
   const asking = event.type === "form_submit" &&
     (event.action_id === "ask_agent" || event.action_id.startsWith("ask_agent_"));
   // A prompt reads the versioned task below. Avoid a duplicate read to
   // reserve one call for a displaced reply.
-  const activeTurn = asking ? null : await loadActiveTurn(ctx);
+  const activeTurn = asking ? null : await loadActiveTurn(ctx, siteScope, actorId);
   if (isAdmin && route.user?.id && event.type === "form_submit" && event.action_id.startsWith("worker_token_")) {
     const token = cleanText(event.values.workerToken, 300);
     const failure = () => workspacePage(connection, collections, proposals, activeTurn, isAdmin,
@@ -1664,14 +1708,14 @@ export async function piDurableAdmin(
   }
 
   const taskError = async (message: string) =>
-    workspacePage(connection, collections, proposals, await loadActiveTurn(ctx).catch(() => null),
+    workspacePage(connection, collections, proposals, await loadActiveTurn(ctx, siteScope, actorId).catch(() => null),
       isAdmin, undefined, { type: "error", message });
 
-  const copyKey = route.user?.id ? `reply_copy:${route.user.id}` : undefined;
   if (event.type === "block_action" &&
       (event.action_id === "discard_copy" || event.action_id.startsWith("copy_part_") ||
         (event.action_id.startsWith("reply_part_") && event.value !== activeTurn?.turnId))) {
-    if (!copyKey || !ctx.kv) return taskError("Reply storage is unavailable.");
+    if (!actorId || !copyKey) return taskError("Sign in with a valid account to access saved replies.");
+    if (!ctx.kv) return taskError("Reply storage is unavailable.");
     const row = await ctx.kv.getVersioned<RecoveryCopy>(copyKey).catch(() => null);
     if (!row || row.value.turnId !== event.value) return taskError("That reply copy is no longer available.");
     if (event.action_id === "discard_copy") {
@@ -1689,6 +1733,7 @@ export async function piDurableAdmin(
   }
 
   if (event.type === "block_action" && event.action_id.startsWith("reply_part_")) {
+    if (!actorId || !turnKey) return taskError("Sign in with a valid account to access saved replies.");
     const offset = Number(event.action_id.slice("reply_part_".length));
     if (!activeTurn || event.value !== activeTurn.turnId ||
         !hasAnswer(activeTurn.status) ||
@@ -1700,25 +1745,27 @@ export async function piDurableAdmin(
   }
 
   if (event.type === "form_submit" && event.action_id.startsWith("steer_agent")) {
+    if (!actorId || !turnKey) return taskError("Sign in with a valid account to update your task.");
     const note = cleanText(event.values.steerMessage, 500);
     if (!activeTurn || event.action_id !== `steer_agent_${activeTurn.turnId}`) {
       return taskError("The selected task has changed. Reload before adding a note.");
     }
     if (!note) return taskError("Enter a steering note.");
-    const result = await mutateKey<ActiveTurn>(ctx, "active_turn", current =>
+    const result = await mutateKey<ActiveTurn>(ctx, turnKey, current =>
       current?.turnId === activeTurn.turnId ? { ...current, note } : "keep",
     ).catch(() => "unavailable");
     if (result !== "stored") return taskError("Could not confirm the steering note. Check the current task.");
-    return workspacePage(connection, collections, proposals, await loadActiveTurn(ctx), isAdmin, undefined, {
+    return workspacePage(connection, collections, proposals, await loadActiveTurn(ctx, siteScope, actorId), isAdmin, undefined, {
       type: "info", message: "Steering note saved locally.",
     });
   }
 
   if (event.type === "block_action" && event.action_id === "check_status") {
+    if (!actorId || !turnKey) return taskError("Sign in with a valid account to clear your task.");
     if (!activeTurn || event.value !== activeTurn.turnId) {
       return taskError("The selected task has changed. Reload before clearing it.");
     }
-    const result = await mutateKey<ActiveTurn>(ctx, "active_turn", current =>
+    const result = await mutateKey<ActiveTurn>(ctx, turnKey, current =>
       current?.turnId === activeTurn.turnId ? "delete" : "keep",
     ).catch(() => "unavailable");
     if (result !== "deleted") return taskError("Could not confirm the task was cleared. Reload to check.");
@@ -1734,6 +1781,9 @@ export async function piDurableAdmin(
   }
 
   if (asking) {
+    if (!actorId || !turnKey) {
+      return taskError("Sign in with a valid account to send a prompt. The prompt was not sent.");
+    }
     const [destination, issued, requestId, extra] = event.action_id.split(".");
     if (extra !== undefined || destination !== promptAction(connection, editor)) {
       return taskError("The editor, provider or model changed. Reload before sending. The prompt was not sent.");
@@ -1747,15 +1797,15 @@ export async function piDurableAdmin(
 
     // Reserve this task before dispatch. A slower response may only complete
     // its own reservation, even if the next prompt has already been cleared.
-    const seen = await ctx.kv.getVersioned<ActiveTurn>("active_turn");
+    const seen = await ctx.kv.getVersioned<ActiveTurn>(turnKey);
     const settings = await ctx.settings.getVersioned<string>("connection");
-    const current = parseStoredConnection(settings?.value, route.user?.id);
+    const current = parseStoredConnection(settings?.value, actorId);
     if (!settings || !current || promptAction(current, editor) !== destination ||
         current.workerBinding !== connection.workerBinding || current.model !== connection.model) {
       return taskError("The model or connection changed. Reload before sending the prompt.");
     }
     if (current.provider && (!issued || !requestId ||
-        !await claimSend(ctx, route.user?.id ?? "", Number(issued), requestId).catch(() => false))) {
+        !await claimSend(ctx, actorId, Number(issued), requestId).catch(() => false))) {
       return taskError("This Send form was already used or could not be reserved. Check the current task before sending again.");
     }
     const turn: ActiveTurn = {
@@ -1767,12 +1817,12 @@ export async function piDurableAdmin(
       // warning only. It never resends work or prevents a late completion.
       ...(current.provider ? { deadlineAt: Date.now() + 30_000 } : {}),
     };
-    const reserved = await ctx.kv.compareAndSet("active_turn", seen?.revision ?? null, turn)
+    const reserved = await ctx.kv.compareAndSet(turnKey, seen?.revision ?? null, turn)
       .catch(() => null);
     if (!reserved?.applied) return taskError("Could not reserve the task. The prompt was not sent.");
     const canDispatch = async () => {
       const [owner, latest] = await Promise.all([
-        loadActiveTurn(ctx),
+        loadActiveTurn(ctx, siteScope, actorId),
         ctx.settings.getVersioned<string>("connection"),
       ]).catch(() => [null, null] as const);
       return owner?.turnId === turn.turnId && latest?.revision === settings.revision &&
@@ -1780,13 +1830,13 @@ export async function piDurableAdmin(
     };
     if (!await canDispatch()) {
       const reason = "The task or connection changed. The prompt was not sent.";
-      await mutateKey<ActiveTurn>(ctx, "active_turn", task =>
+      await mutateKey<ActiveTurn>(ctx, turnKey, task =>
         task?.turnId === turn.turnId ? { ...task, deadlineAt: undefined, lastUpdate: reason } : "keep",
       ).catch(() => "unavailable");
       return taskError(reason);
     }
     const result = await executeModelTurn(
-      ctx, current, route.user?.id ?? "", prompt, collections, deadlineAt, undefined, { docsLookup: true, discoveryStatus },
+      ctx, current, actorId, prompt, collections, deadlineAt, undefined, { docsLookup: true, discoveryStatus },
     );
     const updated: ActiveTurn = {
       ...turn,
@@ -1795,14 +1845,14 @@ export async function piDurableAdmin(
       lastUpdate: result.reply,
       responseModel: result.responseModel,
     };
-    const saved = await mutateKey<ActiveTurn>(ctx, "active_turn", current =>
+    const saved = await mutateKey<ActiveTurn>(ctx, turnKey, current =>
       current?.turnId === turn.turnId ? { ...current, ...updated } : "keep",
     ).catch(() => "unavailable");
     const answer: RecoveryCopy | undefined = hasAnswer(result.status)
       ? { turnId: turn.turnId, text: result.reply, status: result.status } : undefined;
     // Keep a completed answer in the submitting request even if a different
     // prompt now owns the workspace. Never pair it with the other task's controls.
-    const visible = saved === "stored" ? await loadActiveTurn(ctx).catch(() => updated) : null;
+    const visible = saved === "stored" ? await loadActiveTurn(ctx, siteScope, actorId).catch(() => updated) : null;
     if (visible?.turnId !== turn.turnId) {
       const blocks = answer ? await detachedReply(ctx, copyKey, answer) : undefined;
       return workspacePage(current, collections, proposals, null, isAdmin, blocks, saved === "unavailable" ? {

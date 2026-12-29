@@ -113,8 +113,10 @@ and [local verification](../proof/storehero/PROOF.md).
 2. As an editor or administrator, open **Providers → Personal connection**.
    Choose an account button or select an API provider and continue to
    the key form. Use a store you trust. Its Worker stores the credential.
-   Your selection follows your EmDash account on this store. Other editors
-   can see the shared task, including its prompt and reply.
+   Your selection follows your EmDash account on this store. Ordinary prompts
+   and replies stay private to your EmDash account on this store and
+   connection, while proposals submitted for review are shared in the approval
+   queue.
 3. For a device login, approve the code on the provider’s page and return
    to **Check sign-in**. You can reopen your personal connection after a
    reload or cancel a pending login. For a copy-code login, open the
@@ -188,14 +190,22 @@ UI and Worker with Pi and exercise both device and copy-code sign-in.
 Each rendered Send form can start one model request. Repeated submissions
 of that form stop, even after another task starts. To send again, use the
 new form. If an older tab can no longer reserve a prompt, reload and check
-the current task first. A prompt reserves the local task before a single
-request to the selected model. A late reply cannot replace a newer task. An unconfirmed request
-may already have reached the provider. Check before retrying. Reloading
-does not send another prompt. Recognized provider refusals display safe
-guidance without storing the raw error. If the model reaches its output
-limit, the reply keeps any text returned and a warning. When Pi reports
-an interrupted stream with partial text, the task keeps that text with an
-interruption warning.
+your current task first. A prompt reserves your local task before a single
+request to the selected model. Active tasks and saved overflow reply copies
+are private to your EmDash account, scoped to this store and Worker
+connection binding, so simultaneous sends by different editors do not block
+or overwrite each other. Proposals submitted for review remain separate in
+the shared approval queue. Legacy shared `active_turn` records are left
+intact in storage and stay outside new private history.
+
+A late reply cannot replace a newer task or another editor’s task. If a
+connection drops before completion is recorded, reloading reports an
+unconfirmed outcome (`I can’t confirm whether this finished.`) without
+sending another prompt automatically. Check before retrying. Recognized
+provider refusals display safe guidance without storing the raw error. If
+the model reaches its output limit, the reply keeps any text returned and a
+warning. When Pi reports an interrupted stream with partial text, the task
+keeps that text with an interruption warning.
 
 For recognized products and workflows, an admin Send can also look up
 public DinkusKit documentation. The Worker searches with fixed topic labels,
@@ -203,8 +213,8 @@ not your prompt or site data. The same model request selects supporting
 articles or none. If the model omits a valid selection, Pi labels the
 articles as retrieved rather than cited.
 
-Use **Read more** to page through long replies. If another task takes over,
-the original user can reopen the latest saved overflow reply after a reload.
+Use **Read more** to page through long replies. If another of your tasks
+takes over, you can reopen your latest saved overflow reply after a reload.
 **Discard copy** removes that separate copy. A later overflow replaces it.
 If storage fails, copy the visible answer before leaving the page.
 

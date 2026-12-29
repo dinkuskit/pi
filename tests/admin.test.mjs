@@ -135,6 +135,16 @@ async function waitUntil(predicate) {
   throw new Error("timed out waiting for condition");
 }
 
+const DEFAULT_SITE_URL = "https://site.example.test";
+const siteScope = (binding = "sample-worker-binding", siteId = DEFAULT_SITE_URL) =>
+  `${encodeURIComponent(siteId)}:${encodeURIComponent(binding)}`;
+const turnKey = (actor = "u1", binding = "sample-worker-binding", siteId = DEFAULT_SITE_URL) =>
+  `active_turn:${encodeURIComponent(siteScope(binding, siteId))}:${encodeURIComponent(actor)}`;
+const copyKey = (actor = "u1", binding = "sample-worker-binding", siteId = DEFAULT_SITE_URL) =>
+  `reply_copy:${encodeURIComponent(siteScope(binding, siteId))}:${encodeURIComponent(actor)}`;
+const TURN_KEY = turnKey();
+const COPY_KEY = copyKey();
+
 test("a mismatched model never sends the prompt or refreshes the wrong provider", async () => {
   for (const [model, providerId] of [
     ["openai-codex/gpt-6.1-sol:high", "anthropic"],
@@ -151,7 +161,7 @@ test("a mismatched model never sends the prompt or refreshes the wrong provider"
     assert.deepEqual(calls, []);
     assert.equal(page.toast.type, "error");
     assert.match(page.toast.message, /model/i);
-    assert.equal(await host.ctx.kv.get("active_turn"), null);
+    assert.equal(await host.ctx.kv.get(TURN_KEY), null);
   }
 });
 
@@ -189,7 +199,7 @@ test("does not let a late prompt completion overwrite a newer active turn", asyn
   assert.match(JSON.stringify(original.blocks), /reply-1/);
   assert.doesNotMatch(JSON.stringify(original.blocks), /Prompt B|reply-2/);
   assert.match(original.toast.message, /task changed/i);
-  const turn = await ctx.kv.get("active_turn");
+  const turn = await ctx.kv.get(TURN_KEY);
   assert.equal(turn.prompt, "Prompt B");
   assert.equal(turn.lastUpdate, "reply-2");
 });
@@ -274,7 +284,7 @@ test("does not clear a newer active turn when an older status check finishes lat
     {},
     {
       initialKv: {
-        active_turn: {
+        [TURN_KEY]: {
           turnId: "turn-old",
           prompt: "Old prompt",
           status: "running",
@@ -291,7 +301,7 @@ test("does not clear a newer active turn when an older status check finishes lat
   const originalDelete = ctx.kv.delete.bind(ctx.kv);
   const originalCompareAndDelete = ctx.kv.compareAndDelete.bind(ctx.kv);
   const pause = async name => {
-    if (name !== "active_turn") return;
+    if (name !== TURN_KEY) return;
     attempts += 1;
     if (attempts === 1) await gate;
   };
@@ -305,7 +315,7 @@ test("does not clear a newer active turn when an older status check finishes lat
   };
   const statusCheck = admin(route({ type: "block_action", action_id: "check_status", value: "turn-old" }), ctx);
   await waitUntil(() => attempts === 1);
-  await ctx.kv.set("active_turn", {
+  await ctx.kv.set(TURN_KEY, {
     turnId: "turn-new",
     prompt: "New prompt",
     status: "running",
@@ -313,7 +323,7 @@ test("does not clear a newer active turn when an older status check finishes lat
   });
   releaseDelete();
   await statusCheck;
-  const turn = await ctx.kv.get("active_turn");
+  const turn = await ctx.kv.get(TURN_KEY);
   assert.equal(turn?.prompt, "New prompt");
 });
 
@@ -322,7 +332,7 @@ test("does not let a late steer overwrite a newer active turn", async () => {
     {},
     {
       initialKv: {
-        active_turn: {
+        [TURN_KEY]: {
           turnId: "turn-old",
           prompt: "Old prompt",
           status: "running",
@@ -339,7 +349,7 @@ test("does not let a late steer overwrite a newer active turn", async () => {
   const originalSet = ctx.kv.set.bind(ctx.kv);
   const originalCompareAndSet = ctx.kv.compareAndSet.bind(ctx.kv);
   const pause = async name => {
-    if (name !== "active_turn") return;
+    if (name !== TURN_KEY) return;
     attempts += 1;
     if (attempts === 1) await gate;
   };
@@ -360,7 +370,7 @@ test("does not let a late steer overwrite a newer active turn", async () => {
     ctx,
   );
   await waitUntil(() => attempts === 1);
-  await originalSet("active_turn", {
+  await originalSet(TURN_KEY, {
     turnId: "turn-new",
     prompt: "New prompt",
     status: "running",
@@ -368,7 +378,7 @@ test("does not let a late steer overwrite a newer active turn", async () => {
   });
   releaseWrite();
   await steer;
-  const turn = await ctx.kv.get("active_turn");
+  const turn = await ctx.kv.get(TURN_KEY);
   assert.equal(turn.prompt, "New prompt");
   assert.equal(turn.status, "running");
 });
@@ -739,8 +749,8 @@ test("a delayed task reservation cannot send after the task or settings changed"
     const replacement = { turnId: "later", prompt: "New task", status: "running", lastUpdate: "New" };
     host.ctx.kv.compareAndSet = async (...args) => {
       const result = await reserve(...args);
-      if (args[0] === "active_turn" && args[2].deadlineAt) {
-        if (change === "task") await host.ctx.kv.set("active_turn", replacement);
+      if (args[0] === TURN_KEY && args[2].deadlineAt) {
+        if (change === "task") await host.ctx.kv.set(TURN_KEY, replacement);
         else await host.ctx.settings.delete("connection");
       }
       return result;
@@ -748,7 +758,7 @@ test("a delayed task reservation cannot send after the task or settings changed"
     const result = await ask(host, "Never send");
     assert.equal(calls, 0);
     assert.equal(result.toast.type, "error");
-    const task = await host.ctx.kv.get("active_turn");
+    const task = await host.ctx.kv.get(TURN_KEY);
     if (change === "task") assert.deepEqual(task, replacement);
     else {
       assert.equal(task.deadlineAt, undefined);
@@ -771,7 +781,7 @@ test("an interrupted provider response remains unconfirmed across reloads withou
     });
     const result = await ask(host, "Check my draft");
     const reload = await admin(host.route({ type: "page_load" }), host.ctx);
-    assert.equal((await host.ctx.kv.get("active_turn")).status, "unconfirmed");
+    assert.equal((await host.ctx.kv.get(TURN_KEY)).status, "unconfirmed");
     assert.notEqual(result.toast.type, "success");
     for (const page of [result, reload]) {
       assert.match(JSON.stringify(page.blocks), /outcome unconfirmed/i);
@@ -814,7 +824,7 @@ test("oversized replies can be read to the end without sending another prompt", 
   }
   assert.ok(read === text);
   assert.equal(sends, 1);
-  await host.ctx.kv.delete("active_turn");
+  await host.ctx.kv.delete(TURN_KEY);
   const reloaded = await admin(host.route({ type: "page_load" }), host.ctx);
   assert.match(JSON.stringify(reloaded), /Open saved reply/);
   assert.match(JSON.stringify(await admin(host.route(more), host.ctx)), /End of reply/);
@@ -831,7 +841,7 @@ test("an oversized reply keeps the workspace and clear control usable after relo
     });
     const result = await ask(host, "Large draft");
     const reload = await admin(host.route({ type: "page_load" }), host.ctx);
-    assert.equal((await host.ctx.kv.get("active_turn")).lastUpdate, text);
+    assert.equal((await host.ctx.kv.get(TURN_KEY)).lastUpdate, text);
     for (const page of [result, reload]) {
       const checked = validateBlockResponse(page);
       assert.equal(checked.valid, true, JSON.stringify(checked.errors));
@@ -851,10 +861,10 @@ test("a prompt past its deadline warns on reload without retrying or losing a la
   });
   const prompt = ask(host, "Check my draft");
   await started.promise;
-  const turn = await host.ctx.kv.get("active_turn");
+  const turn = await host.ctx.kv.get(TURN_KEY);
   const reload = async () => JSON.stringify((await admin(host.route({ type: "page_load" }), host.ctx)).blocks);
   assert.match(await reload(), /Waiting for a response/);
-  await host.ctx.kv.set("active_turn", { ...turn, deadlineAt: Date.now() - 1 });
+  await host.ctx.kv.set(TURN_KEY, { ...turn, deadlineAt: Date.now() - 1 });
   const interrupted = await reload();
   reply.resolve(answer("Late answer"));
   await prompt;
@@ -888,19 +898,19 @@ test("a new prompt owns the task even when the preceding response arrives first"
   assert.match(JSON.stringify(late.blocks), /first reply/);
   assert.doesNotMatch(JSON.stringify(latest.blocks), /first reply/);
   assert.equal(latest.toast?.type, "success");
-  assert.equal((await host.ctx.kv.get("active_turn")).prompt, "Second");
+  assert.equal((await host.ctx.kv.get(TURN_KEY)).prompt, "Second");
   const third = ask(host, "Third");
   await waitUntil(() => replies.length === 3);
   replies[2].resolve(answer("third reply"));
   assert.equal((await third).toast?.type, "success");
-  assert.equal((await host.ctx.kv.get("active_turn")).prompt, "Third");
+  assert.equal((await host.ctx.kv.get(TURN_KEY)).prompt, "Third");
 });
 
 test("failed writes never confirm a prompt, steer, or clear", async () => {
   const prior = { turnId: "kept", prompt: "Original", status: "running", lastUpdate: "Waiting" };
   let calls = 0;
   const host = connectedHost({ provider: testSubscription }, {
-    initialKv: { active_turn: prior }, httpFetch: async () => { calls++; return Response.json({}); },
+    initialKv: { [TURN_KEY]: prior }, httpFetch: async () => { calls++; return Response.json({}); },
   });
   const { ctx, route } = host;
   ctx.kv.compareAndSet = ctx.kv.compareAndDelete = async () => ({ applied: false });
@@ -911,7 +921,7 @@ test("failed writes never confirm a prompt, steer, or clear", async () => {
   ]) {
     assert.equal(result.toast?.type, "error");
     assert.doesNotMatch(JSON.stringify(result), /Completed task|Sent mid-task/);
-    assert.deepEqual(await ctx.kv.get("active_turn"), prior);
+    assert.deepEqual(await ctx.kv.get(TURN_KEY), prior);
   }
   assert.equal(calls, 0);
 });
@@ -924,7 +934,7 @@ test("long replies stay readable after supersession or a failed active-task save
         httpFetch: async () => {
           sends++;
           if (displaced) {
-            await host.ctx.kv.set("active_turn", { turnId: "next", prompt: "Other", status: "running", lastUpdate: "Waiting" });
+            await host.ctx.kv.set(TURN_KEY, { turnId: "next", prompt: "Other", status: "running", lastUpdate: "Waiting" });
           } else {
             host.ctx.kv.compareAndSet = async () => ({ applied: false });
           }
@@ -932,9 +942,9 @@ test("long replies stay readable after supersession or a failed active-task save
         },
       });
       let page = await ask(host, "Original");
-      const active = await host.ctx.kv.get("active_turn");
+      const active = await host.ctx.kv.get(TURN_KEY);
       assert.equal(active.prompt, displaced ? "Other" : "Original");
-      assert.ok((await host.ctx.kv.get("reply_copy:u1"))?.text === text);
+      assert.ok((await host.ctx.kv.get(COPY_KEY))?.text === text);
       let received = "";
       let discard;
       for (let i = 0; i < 8; i++) {
@@ -959,7 +969,7 @@ test("long replies stay readable after supersession or a failed active-task save
         assert.equal((await admin(host.route(clear), host.ctx)).toast.type, "error");
       }
       assert.equal(sends, 1);
-      assert.deepEqual(await host.ctx.kv.get("active_turn"), active);
+      assert.deepEqual(await host.ctx.kv.get(TURN_KEY), active);
     }
   }
 });
@@ -977,7 +987,7 @@ test("a lost reply save reports uncertainty and never calls the provider twice",
   assert.equal(result.toast?.type, "error");
   assert.match(JSON.stringify(result.blocks), /One reply/);
   assert.equal(calls, 1);
-  assert.notEqual((await host.ctx.kv.get("active_turn")).status, "completed");
+  assert.notEqual((await host.ctx.kv.get(TURN_KEY)).status, "completed");
 });
 
 test("ambiguous legacy IDs cannot approve a different proposal or record a second decision", async () => {
@@ -1049,11 +1059,11 @@ test("old task buttons cannot change the task a second browser opened", async ()
   const host = connectedHost();
   const actions = taskActions(await ask(host, "Old"));
   await ask(host, "Current");
-  const current = await host.ctx.kv.get("active_turn");
+  const current = await host.ctx.kv.get(TURN_KEY);
   for (const action of [actions.note, actions.clear]) {
     const response = await admin(host.route(action), host.ctx);
     assert.equal(response.toast?.type, "error");
-    assert.deepEqual(await host.ctx.kv.get("active_turn"), current);
+    assert.deepEqual(await host.ctx.kv.get(TURN_KEY), current);
   }
 });
 
@@ -1088,7 +1098,7 @@ test("a completed reply can be cleared from the reloaded workspace", async () =>
   const clear = actions?.elements.find(item => item.action_id === "check_status");
   assert.ok(clear?.value);
   const result = await admin(host.route({ type: "block_action", action_id: clear.action_id, value: clear.value }), host.ctx);
-  assert.equal(await host.ctx.kv.get("active_turn"), null);
+  assert.equal(await host.ctx.kv.get(TURN_KEY), null);
   assert.doesNotMatch(JSON.stringify(result.blocks), /Stored reply/);
 });
 
@@ -1211,7 +1221,7 @@ test("mismatched turn receipts cannot confirm or display an answer", async () =>
       Response.json({...await answer("Unrelated answer").json(),...change})});
     const result = await ask(host,"Test");
     assert.doesNotMatch(JSON.stringify(result),/Unrelated answer/);
-    assert.equal((await host.ctx.kv.get("active_turn")).status,"unconfirmed");
+    assert.equal((await host.ctx.kv.get(TURN_KEY)).status,"unconfirmed");
   }
 });
 
@@ -1260,12 +1270,12 @@ test("a failed answer save leaves its overflow copy reachable even after clearin
   host.ctx.kv.compareAndSet = async (key,rev,next) => next.status==="completed" ? {applied:false} : write(key,rev,next);
   const result = await ask(host, "Large draft");
   assert.equal(result.toast.type,"error");
-  const stalled = await host.ctx.kv.get("active_turn");
+  const stalled = await host.ctx.kv.get(TURN_KEY);
   const reload = () => admin(host.route({type:"page_load"}), host.ctx);
   assert.ok(JSON.stringify(await reload()).includes("Open saved reply"));
   await piAction(host, "check_status", stalled.turnId);
   assert.ok(JSON.stringify(await reload()).includes("Open saved reply"));
-  assert.equal((await host.ctx.kv.get("reply_copy:u1")).text.length,text.length);
+  assert.equal((await host.ctx.kv.get(COPY_KEY)).text.length,text.length);
 });
 
 test("the token form verifies the same Worker before saving and rejects stale submissions", async () => {
@@ -1326,7 +1336,7 @@ test("a stale prompt cannot cross a model, account or Worker change", async () =
     assert.equal(requests,0);
     assert.equal(result.toast?.type,"error");
     assert.match(result.toast.message,/reload/i);
-    assert.equal(await host.ctx.kv.get("active_turn"),null);
+    assert.equal(await host.ctx.kv.get(TURN_KEY),null);
   }
 });
 
@@ -1336,7 +1346,7 @@ test("a prompt rendered before login cannot use a newly selected provider", asyn
   const result = await submit(host,"ask_agent",{prompt:"Private draft"});
   assert.equal(requests,0);
   assert.equal(result.toast?.type,"error");
-  assert.equal(await host.ctx.kv.get("active_turn"),null);
+  assert.equal(await host.ctx.kv.get(TURN_KEY),null);
 });
 
 test("a Copilot button requires explicit policy consent before requesting a device code", async () => {
@@ -1394,8 +1404,8 @@ test("every saved page of a partial answer retains its warning after another tas
       httpFetch:async () => answer("Q".repeat(200_000),status),
     });
     await ask(host, "Long draft");
-    const copy = await host.ctx.kv.get("reply_copy:u1");
-    await host.ctx.kv.set("active_turn",{turnId:"other",status:"completed",lastUpdate:"Other draft"});
+    const copy = await host.ctx.kv.get(COPY_KEY);
+    await host.ctx.kv.set(TURN_KEY,{turnId:"other",status:"completed",lastUpdate:"Other draft"});
     for (const offset of [0,131072]) {
       const page = await piAction(host,"copy_part_"+offset,copy.turnId);
       assert.equal(validateBlockResponse(page).valid,true);
@@ -1424,11 +1434,11 @@ test("a failed personal overflow copy warns while the full task reply is still a
   const host=connectedHost({provider:testSubscription},{httpFetch:async()=>answer(text)});
   const write=host.ctx.kv.set;
   host.ctx.kv.set=async(key,value)=>{
-    if(key==="reply_copy:u1") throw new Error("Fixture failure");
+    if(key===COPY_KEY) throw new Error("Fixture failure");
     return write(key,value);
   };
   const reply=await ask(host,"Draft");
-  assert.equal((await host.ctx.kv.get("active_turn")).lastUpdate,text);
+  assert.equal((await host.ctx.kv.get(TURN_KEY)).lastUpdate,text);
   assert.match(reply.toast.message,/copy.*before/i);
   assert.ok(validateBlockResponse(reply).valid);
 });
@@ -1444,7 +1454,7 @@ test("store-funded Send forms require the rendering editor even with the same mo
   const second = {...host,route:input => ({...host.route(input),user:{...host.route(input).user,id:"u2"}})};
   const result = await submit(second,form,{prompt:"Example"});
   assert.equal(result.toast?.type,"error");
-  assert.equal(await host.ctx.kv.get("active_turn"),null);
+  assert.equal(await host.ctx.kv.get(TURN_KEY),null);
 });
 
 test("a store-funded Send form can dispatch at most once, including after the task is replaced",async()=>{
