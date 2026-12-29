@@ -400,7 +400,42 @@ test("durable read task integrates with host/selected-title.mjs over real EmDash
   // 1 issueSelection + 1 /read-field + 4 live target revalidations on /authorize (status, resume, after_tool, result).
   assert.equal(reads, readsBeforePark + 6);
 
-  // 4b. Edit during pause (_rev changed) immediately fails closed on status, resume, and result.
+  // 4b. Missing field during pause preserves 422 MISSING_FIELD on status, resume, and result.
+  const parkedMissingSel = await authority.issueSelection({ actorId: "editor-a", target: essayTarget });
+  assert.equal(parkedMissingSel.ok, true);
+  const parkedMissing = await instance.readTaskCall({
+    action: "start",
+    binding: BINDING,
+    site: SITE_ID,
+    actor: "editor-a",
+    selectionToken: parkedMissingSel.selectionToken,
+    requestId: "req-parked-missing-essay",
+    prompt: "Review the essay title.",
+    target: essayTarget,
+    grant: grantA,
+    checkpoint: "after_read",
+  });
+  assert.equal(parkedMissing.status, 200);
+  assert.equal(parkedMissing.body.status, "awaiting_resume");
+
+  forceMissingField = true;
+  for (const action of ["status", "resume", "result"]) {
+    const missingDuringPause = await instance.readTaskCall({
+      action,
+      binding: BINDING,
+      site: SITE_ID,
+      actor: "editor-a",
+      selectionToken: parkedMissingSel.selectionToken,
+      taskId: parkedMissing.body.taskId,
+      ...(action === "resume" ? { grant: grantA } : {}),
+    });
+    assert.equal(missingDuringPause.status, 422, `missing during pause ${action}`);
+    assert.equal(missingDuringPause.body.error, "MISSING_FIELD", `missing code during pause ${action}`);
+    assert.equal(missingDuringPause.body.finding, undefined, `missing during pause no leak ${action}`);
+  }
+  forceMissingField = false;
+
+  // 4c. Edit during pause (_rev changed) preserves 409 STALE_TARGET on status, resume, and result.
   const parkedEditSel = await authority.issueSelection({ actorId: "editor-a", target: coverTarget });
   assert.equal(parkedEditSel.ok, true);
   const parkedEdit = await instance.readTaskCall({
@@ -435,7 +470,8 @@ test("durable read task integrates with host/selected-title.mjs over real EmDash
       taskId: parkedEdit.body.taskId,
       ...(action === "resume" ? { grant: grantA } : {}),
     });
-    assert.equal(deniedEdited.status, 403, `edited during pause ${action}`);
+    assert.equal(deniedEdited.status, 409, `edited during pause ${action}`);
+    assert.equal(deniedEdited.body.error, "STALE_TARGET", `edited code during pause ${action}`);
     assert.equal(deniedEdited.body.finding, undefined, `edited during pause no leak ${action}`);
   }
   const staleTask = await instance.readTaskCall({
