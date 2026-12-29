@@ -383,9 +383,12 @@ async function executeModelTurn(
       ? "Enabled collections: (none - site has no collections)."
       : `Enabled collections: ${authorized.join(", ") || "(none enabled)"}.`;
   const system = systemOverride ?? `You are Pi Assistant in EmDash. Answer in text. ${collectionContext} Authority: ${connection.authorityMode}.`;
+  const pluginVersion = options?.docsLookup && typeof ctx.plugin?.version === "string" &&
+    /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(ctx.plugin.version) ? ctx.plugin.version : undefined;
   try {
     const result = await callPi(ctx, connection, actor, {
       action: "turn", prompt, system, deadlineAt, providerId: provider.providerId, id: provider.id, model,
+      ...(options?.docsLookup ? { docsLookup: true, ...(pluginVersion ? { docsVersions: { pi: pluginVersion } } : {}) } : {}),
     }, provider.scope);
     if (result.id !== provider.id || result.model !== model) return UNCONFIRMED;
     if (result.status === "failed") {
@@ -1782,7 +1785,9 @@ export async function piDurableAdmin(
       ).catch(() => "unavailable");
       return taskError(reason);
     }
-    const result = await executeModelTurn(ctx, current, route.user?.id ?? "", prompt, collections, deadlineAt, undefined, { discoveryStatus });
+    const result = await executeModelTurn(
+      ctx, current, route.user?.id ?? "", prompt, collections, deadlineAt, undefined, { docsLookup: true, discoveryStatus },
+    );
     const updated: ActiveTurn = {
       ...turn,
       status: result.status,
