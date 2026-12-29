@@ -508,3 +508,97 @@ export function createSelectedTitleAuthority({
     handleRequest,
   };
 }
+
+/**
+ * Run one explicit read-only saved-title check from the trusted site host:
+ * issues a live MCP-verified selection token, invokes the companion Worker's
+ * opt-in `POST /durable/read-task`, and returns a read-only finding.
+ * Never grants edit, draft-save, or publish authority.
+ */
+export async function requestSelectedTitleRead({
+  authority,
+  workerFetch,
+  workerToken,
+  workerUrl = "https://worker.invalid",
+  binding,
+  siteId,
+  actorId,
+  target,
+  grant,
+  requestId,
+  prompt,
+  checkpoint = "none",
+  ttlMs,
+}) {
+  if (!authority || typeof authority.issueSelection !== "function" || typeof workerFetch !== "function") {
+    throw new TypeError("authority and workerFetch are required");
+  }
+  if (typeof workerToken !== "string" || !workerToken.trim()) {
+    return { ok: false, status: 503, error: "PROVIDER_DISCONNECTED", reason: "disconnected" };
+  }
+  const issued = await authority.issueSelection({ actorId, target });
+  if (!issued.ok) {
+    return { ok: false, status: issued.status, error: issued.code, reason: issued.reason };
+  }
+  const endpoint = new URL("/durable/read-task", workerUrl).toString();
+  const res = await workerFetch(endpoint, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${workerToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      action: "start",
+      binding,
+      site: siteId,
+      actor: actorId,
+      selectionToken: issued.selectionToken,
+      requestId,
+      prompt,
+      target,
+      grant,
+      checkpoint,
+      ...(ttlMs !== undefined ? { ttlMs } : {}),
+    }),
+  });
+  let body;
+  try {
+    body = await res.json();
+  } catch {
+    return { ok: false, status: 503, error: "WORKER_UNAVAILABLE", reason: "unavailable" };
+  }
+  if (res.status !== 200 || !body?.ok) {
+    return {
+      ok: false,
+      status: res.status,
+      error: typeof body?.error === "string" ? body.error : "FORBIDDEN",
+      reason: res.status === 409 ? "stale" : res.status === 422 ? "missing_field" : "restricted",
+    };
+  }
+  if (body.status === "awaiting_resume") {
+    return {
+      ok: true,
+      readOnly: true,
+      taskId: body.taskId,
+      submissionId: body.submissionId,
+      status: body.status,
+      readsCompleted: body.readsCompleted,
+      target: { ...issued.target },
+      blank: issued.blank,
+    };
+  }
+  if (body.status !== "done" || body.readsCompleted !== 1 || typeof body.finding !== "string") {
+    return { ok: false, status: 502, error: "TASK_FAILED", reason: "failed" };
+  }
+  return {
+    ok: true,
+    readOnly: true,
+    taskId: body.taskId,
+    submissionId: body.submissionId,
+    status: "done",
+    readsCompleted: 1,
+    target: { ...issued.target },
+    blank: issued.blank,
+    finding: body.finding,
+  };
+}

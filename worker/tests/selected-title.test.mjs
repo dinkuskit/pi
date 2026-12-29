@@ -15,6 +15,7 @@ import {
   createEmDashMcpCaller,
   createSelectedTitleAuthority,
   createSelectionStore,
+  requestSelectedTitleRead,
 } from "../../host/selected-title.mjs";
 
 // Build Worker from an isolated directory so accidental imports outside worker/ fail.
@@ -510,4 +511,55 @@ test("durable read task integrates with host/selected-title.mjs over real EmDash
   for (const body of modelPayloads) {
     assert.doesNotMatch(JSON.stringify(body), /SECRET_|essay_plate|internal_notes|sel_/);
   }
+
+  // 6. Host helper requestSelectedTitleRead() runs issueSelection + Worker /durable/read-task and stays read-only.
+  const helperOk = await requestSelectedTitleRead({
+    authority,
+    workerFetch: (url, init) => instance.mf.dispatchFetch(url, init),
+    workerToken: WORKER_TOKEN,
+    binding: BINDING,
+    siteId: SITE_ID,
+    actorId: "editor-a",
+    target: freshTarget,
+    grant: grantA,
+    requestId: "req-helper-ok",
+    prompt: "Review revised cover title.",
+  });
+  assert.equal(helperOk.ok, true);
+  assert.equal(helperOk.readOnly, true);
+  assert.equal(helperOk.status, "done");
+  assert.equal(helperOk.readsCompleted, 1);
+  assert.equal(helperOk.finding, 'Reviewed title: "Issue 01: Autumn Light (Revised)"');
+
+  const helperStale = await requestSelectedTitleRead({
+    authority,
+    workerFetch: (url, init) => instance.mf.dispatchFetch(url, init),
+    workerToken: WORKER_TOKEN,
+    binding: BINDING,
+    siteId: SITE_ID,
+    actorId: "editor-a",
+    target: coverTarget,
+    grant: grantA,
+    requestId: "req-helper-stale",
+    prompt: "Review stale title.",
+  });
+  assert.equal(helperStale.ok, false);
+  assert.equal(helperStale.status, 409);
+  assert.equal(helperStale.error, "STALE_TARGET");
+
+  const helperNoToken = await requestSelectedTitleRead({
+    authority,
+    workerFetch: (url, init) => instance.mf.dispatchFetch(url, init),
+    workerToken: "",
+    binding: BINDING,
+    siteId: SITE_ID,
+    actorId: "editor-a",
+    target: freshTarget,
+    grant: grantA,
+    requestId: "req-helper-disc",
+    prompt: "Review title.",
+  });
+  assert.equal(helperNoToken.ok, false);
+  assert.equal(helperNoToken.status, 503);
+  assert.equal(helperNoToken.error, "PROVIDER_DISCONNECTED");
 });
