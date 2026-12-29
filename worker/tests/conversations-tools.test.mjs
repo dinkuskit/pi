@@ -1575,3 +1575,194 @@ test("navigation verification fails closed to plain-text fallback when verifier 
   assert.equal(resNoVer.json.message.navigationFallbacks[0].supported, false);
   assert.equal(resNoVer.json.message.navigationFallbacks[0].reason, "unsupported");
 });
+
+test("interrupted pending turn reconciles consumed marker to uncertain after restart and receipt expiry (status and cold alarm paths)", async t => {
+  const { adapter } = createDynamicMultiPluginSite();
+
+  // Path A: restart -> clock past receipt TTL -> status prunes expired receipt -> duplicate send reports state "uncertain" (not "pending") with zero replay.
+  const env = createHarnessTestEnv(t, { site: { adapter } });
+  const convId = (await env.call({ action: "create", siteScope: SITE_A, actorId: EDITOR_A })).json.conversation.id;
+  const snapA = join(env.dir, "interrupted-expire-status.sqlite");
+  const snapB = join(env.dir, "interrupted-expire-alarm.sqlite");
+
+  await env.restart(env.dbPath, {
+    onAfterPendingReceipt: ({ requestId }) => {
+      if (requestId === "req-pending-expire-a") env.snapshotTo(snapA);
+      if (requestId === "req-pending-expire-b") env.snapshotTo(snapB);
+    },
+  });
+  env.setSteps([
+    () => fauxAssistantMessage("Completed on original instance A"),
+    () => fauxAssistantMessage("Completed on original instance B"),
+  ]);
+  await env.call({
+    action: "send",
+    siteScope: SITE_A,
+    actorId: EDITOR_A,
+    conversationId: convId,
+    requestId: "req-pending-expire-a",
+    prompt: "Turn A interrupted before completion",
+    receiptTtlMs: 30_000,
+    ...env.grant(),
+  });
+  await env.call({
+    action: "send",
+    siteScope: SITE_A,
+    actorId: EDITOR_A,
+    conversationId: convId,
+    requestId: "req-pending-expire-b",
+    prompt: "Turn B interrupted before completion",
+    receiptTtlMs: 30_000,
+    ...env.grant(),
+  });
+  assert.equal(env.requests.length, 2);
+
+  // Reopen crashed snapshot A, advance clock past 30s TTL BEFORE calling status or recover!
+  await env.restart(snapA);
+  env.setSteps([]); // Zero model replay permitted!
+  env.advanceClock(31_000);
+
+  const expiredStatus = await env.call({
+    action: "status",
+    siteScope: SITE_A,
+    actorId: EDITOR_A,
+    requestId: "req-pending-expire-a",
+  });
+  assert.equal(expiredStatus.status, 404);
+  assert.equal(expiredStatus.json.error, "RECEIPT_EXPIRED");
+
+  const dupAfterStatus = await env.call({
+    action: "send",
+    siteScope: SITE_A,
+    actorId: EDITOR_A,
+    conversationId: convId,
+    requestId: "req-pending-expire-a",
+    prompt: "Turn A interrupted before completion",
+    ...env.grant(),
+  });
+  assert.equal(dupAfterStatus.status, 409);
+  assert.equal(dupAfterStatus.json.error, "REQUEST_ALREADY_CONSUMED");
+  assert.equal(dupAfterStatus.json.alreadyConsumed, true);
+  assert.equal(dupAfterStatus.json.state, "uncertain");
+  assert.equal(env.requests.length, 2);
+
+  const rowA = env.db
+    .prepare("SELECT state FROM pi_conv_consumed_requests WHERE request_id = ?")
+    .get("req-pending-expire-a");
+  assert.equal(rowA.state, "uncertain");
+
+  // Path B: cold-wake EmDashPiDurableAgent.alarm() prunes expired pending receipt and reconciles consumed marker to "uncertain".
+  const alarmStore = createSqliteDoStorage(snapB);
+  try {
+    // Backdate receipt expiry in SQLite so cold alarm() prunes it.
+    alarmStore.db
+      .prepare("UPDATE pi_conv_receipts SET expires_at = ? WHERE request_id = ?")
+      .run(Date.now() - 5_000, "req-pending-expire-b");
+    const coldAgent = new EmDashPiDurableAgent(alarmStore.ctx, {});
+    await coldAgent.alarm();
+
+    assert.equal(
+      alarmStore.db.prepare("SELECT COUNT(*) AS cnt FROM pi_conv_receipts WHERE request_id = ?").get("req-pending-expire-b").cnt,
+      0,
+    );
+    assert.equal(
+      alarmStore.db.prepare("SELECT state FROM pi_conv_consumed_requests WHERE request_id = ?").get("req-pending-expire-b").state,
+      "uncertain",
+    );
+  } finally {
+    alarmStore.close();
+  }
+
+  // Reopen snapB with ConversationsManager and send duplicate requestId -> returns state "uncertain" with zero replay!
+  await env.restart(snapB);
+  env.setSteps([]);
+  const dupAfterAlarm = await env.call({
+    action: "send",
+    siteScope: SITE_A,
+    actorId: EDITOR_A,
+    conversationId: convId,
+    requestId: "req-pending-expire-b",
+    prompt: "Turn B interrupted before completion",
+    ...env.grant(),
+  });
+  assert.equal(dupAfterAlarm.status, 409);
+  assert.equal(dupAfterAlarm.json.error, "REQUEST_ALREADY_CONSUMED");
+  assert.equal(dupAfterAlarm.json.state, "uncertain");
+  assert.equal(env.requests.length, 2);
+});
+
+test("createSiteMcpAdapter normalizes site root for auxiliary endpoints across root, full MCP path, trailing slash, and subpath URLs", async t => {
+  const cases = [
+    {
+      siteUrl: "https://cms.example",
+      expectedMcp: "https://cms.example/_emdash/api/mcp",
+      expectedEffects: "https://cms.example/_emdash/api/pi/tool-effects",
+      expectedNav: "https://cms.example/_emdash/api/pi/verify-navigation",
+    },
+    {
+      siteUrl: "https://cms.example/",
+      expectedMcp: "https://cms.example/_emdash/api/mcp",
+      expectedEffects: "https://cms.example/_emdash/api/pi/tool-effects",
+      expectedNav: "https://cms.example/_emdash/api/pi/verify-navigation",
+    },
+    {
+      siteUrl: "https://cms.example/_emdash/api/mcp",
+      expectedMcp: "https://cms.example/_emdash/api/mcp",
+      expectedEffects: "https://cms.example/_emdash/api/pi/tool-effects",
+      expectedNav: "https://cms.example/_emdash/api/pi/verify-navigation",
+    },
+    {
+      siteUrl: "https://cms.example/_emdash/api/mcp/",
+      expectedMcp: "https://cms.example/_emdash/api/mcp",
+      expectedEffects: "https://cms.example/_emdash/api/pi/tool-effects",
+      expectedNav: "https://cms.example/_emdash/api/pi/verify-navigation",
+    },
+    {
+      siteUrl: "https://cms.example/store/_emdash/api/mcp/",
+      expectedMcp: "https://cms.example/store/_emdash/api/mcp",
+      expectedEffects: "https://cms.example/store/_emdash/api/pi/tool-effects",
+      expectedNav: "https://cms.example/store/_emdash/api/pi/verify-navigation",
+    },
+  ];
+
+  const seenUrls = [];
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const url = typeof input === "string" ? input : input.url;
+    seenUrls.push(url);
+    if (url.endsWith("/_emdash/api/mcp")) {
+      const rpc = JSON.parse(init.body);
+      return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { tools: [] } });
+    }
+    if (url.endsWith("/_emdash/api/pi/tool-effects")) {
+      return Response.json({ ok: true, effects: { inventory__list_items: "read" } });
+    }
+    if (url.endsWith("/_emdash/api/pi/verify-navigation")) {
+      return Response.json({ ok: true });
+    }
+    return new Response("Not Found", { status: 404 });
+  });
+
+  const identity = { siteScope: SITE_A, actorId: EDITOR_A };
+  for (const tc of cases) {
+    seenUrls.length = 0;
+    const adapter = createSiteMcpAdapter({
+      PI_WORKER_TOKEN: "worker-token",
+      EMDASH_SITE_URL: tc.siteUrl,
+      EMDASH_SITE_TOKEN: "separate-site-token",
+    });
+    assert.ok(adapter, tc.siteUrl);
+
+    await adapter.listTools(identity, {});
+    const effects = await adapter.inspectEffects(identity);
+    const nav = await adapter.verifyNavigation(identity, {
+      label: "Open Inventory",
+      plugin: "inventory",
+      path: "/_emdash/admin/inventory/items",
+      readOnly: true,
+    });
+
+    assert.deepEqual({ ...effects }, { inventory__list_items: "read" }, tc.siteUrl);
+    assert.deepEqual(nav, { ok: true }, tc.siteUrl);
+    assert.deepEqual(seenUrls, [tc.expectedMcp, tc.expectedEffects, tc.expectedNav], tc.siteUrl);
+  }
+});

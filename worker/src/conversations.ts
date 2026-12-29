@@ -569,7 +569,20 @@ export class ConversationsManager {
   pruneExpiredReceipts(): number {
     this.ensureSchema();
     const now = this.now();
-    const rows = this.exec("SELECT receipt_key FROM pi_conv_receipts WHERE expires_at <= ?", now);
+    const rows = this.exec(
+      "SELECT receipt_key, state FROM pi_conv_receipts WHERE expires_at <= ?",
+      now,
+    ) as unknown as Array<{ receipt_key: string; state: ReceiptState }>;
+    for (const row of rows) {
+      if (row.state === "pending" && !this.inFlight.has(row.receipt_key)) {
+        this.exec(
+          `UPDATE pi_conv_consumed_requests
+           SET state = 'uncertain'
+           WHERE consumed_key = ? AND state = 'pending'`,
+          row.receipt_key,
+        );
+      }
+    }
     if (rows.length > 0) {
       this.exec("DELETE FROM pi_conv_receipts WHERE expires_at <= ?", now);
     }
@@ -1126,7 +1139,19 @@ export class ConversationsManager {
       actorId,
       requestId,
     );
-    return rows[0] as unknown as ConsumedRequestRow | undefined;
+    const row = rows[0] as unknown as ConsumedRequestRow | undefined;
+    if (!row) return undefined;
+    // Reconcile any orphaned pending consumed marker when no live turn is in flight.
+    if (row.state === "pending" && !this.inFlight.has(row.consumed_key)) {
+      this.exec(
+        `UPDATE pi_conv_consumed_requests
+         SET state = 'uncertain'
+         WHERE consumed_key = ? AND state = 'pending'`,
+        row.consumed_key,
+      );
+      row.state = "uncertain";
+    }
+    return row;
   }
 
   private loadAndReconcileReceipt(
@@ -1148,6 +1173,14 @@ export class ConversationsManager {
 
     const now = this.now();
     if (now >= row.expires_at) {
+      if (row.state === "pending" && !this.inFlight.has(row.receipt_key)) {
+        this.exec(
+          `UPDATE pi_conv_consumed_requests
+           SET state = 'uncertain'
+           WHERE consumed_key = ? AND state = 'pending'`,
+          row.receipt_key,
+        );
+      }
       this.exec("DELETE FROM pi_conv_receipts WHERE receipt_key = ?", row.receipt_key);
       return { status: "expired" };
     }

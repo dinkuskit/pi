@@ -846,11 +846,13 @@ export function createSiteMcpAdapter(env: SiteMcpEnv): SiteMcpAdapter | undefine
   const envSiteToken = env.EMDASH_SITE_TOKEN?.trim();
   if (envSiteToken && workerToken && envSiteToken === workerToken) return undefined;
 
-  let baseUrl: string | undefined;
+  let siteRoot: string | undefined;
+  let mcpUrl: string | undefined;
   let fetcher: ((input: RequestInfo | URL, init?: RequestInit) => Promise<Response>) | undefined;
 
   if (env.EMDASH_SITE && typeof env.EMDASH_SITE.fetch === "function") {
-    baseUrl = "https://emdash-site.internal";
+    siteRoot = "https://emdash-site.internal";
+    mcpUrl = `${siteRoot}/_emdash/api/mcp`;
     fetcher = (input, init) => env.EMDASH_SITE!.fetch(input, init);
   } else if (env.EMDASH_SITE_URL?.trim() && envSiteToken) {
     try {
@@ -858,17 +860,26 @@ export function createSiteMcpAdapter(env: SiteMcpEnv): SiteMcpAdapter | undefine
       if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.search || parsed.hash) {
         return undefined;
       }
-      baseUrl = parsed.origin + parsed.pathname.replace(/\/+$/, "");
+      const trimmedPath = parsed.pathname.replace(/\/+$/, "");
+      if (trimmedPath.endsWith("/_emdash/api/mcp")) {
+        siteRoot = parsed.origin + trimmedPath.slice(0, -"/_emdash/api/mcp".length);
+        mcpUrl = parsed.origin + trimmedPath;
+      } else if (trimmedPath.endsWith("/mcp")) {
+        siteRoot = parsed.origin + trimmedPath.slice(0, -"/mcp".length);
+        mcpUrl = parsed.origin + trimmedPath;
+      } else {
+        siteRoot = parsed.origin + trimmedPath;
+        mcpUrl = `${siteRoot}/_emdash/api/mcp`;
+      }
       fetcher = (input, init) => fetch(input, init);
     } catch {
       return undefined;
     }
   }
-  if (!baseUrl || !fetcher) return undefined;
+  if (!siteRoot || !mcpUrl || !fetcher) return undefined;
 
-  const mcpUrl = baseUrl.endsWith("/mcp") ? baseUrl : `${baseUrl}/_emdash/api/mcp`;
-  const toolEffectsUrl = `${baseUrl}/_emdash/api/pi/tool-effects`;
-  const verifyNavUrl = `${baseUrl}/_emdash/api/pi/verify-navigation`;
+  const toolEffectsUrl = `${siteRoot}/_emdash/api/pi/tool-effects`;
+  const verifyNavUrl = `${siteRoot}/_emdash/api/pi/verify-navigation`;
   let rpcSequence = 0;
 
   function buildHeaders(identity: SiteMcpIdentity): Record<string, string> {

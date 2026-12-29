@@ -104,10 +104,22 @@ export class EmDashPiDurableAgent {
   }
 
   private pruneExpiredConversationReceipts(): void {
+    if (this.conversations) {
+      this.conversations.pruneExpiredReceipts();
+      return;
+    }
     const sql = (this.ctx.storage as unknown as {
       sql?: { exec(query: string, ...bindings: Array<string | number>): { toArray(): unknown[] } };
     })?.sql;
     if (!sql) return;
+    // Cold wake: no conversation turn is in flight in this isolate, so any
+    // pending consumed-request marker from an interrupted run is uncertain.
+    const consumedExists = sql.exec(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pi_conv_consumed_requests'",
+    ).toArray();
+    if (consumedExists.length > 0) {
+      sql.exec("UPDATE pi_conv_consumed_requests SET state = 'uncertain' WHERE state = 'pending'");
+    }
     const exists = sql.exec(
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pi_conv_receipts'",
     ).toArray();
