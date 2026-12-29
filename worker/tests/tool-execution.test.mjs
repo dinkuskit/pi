@@ -9,13 +9,14 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { createNoteTools } from "../src/tool-execution.ts";
+import { createNoteTools, permits } from "./fixtures/tool-execution/tool-execution.ts";
 
 const read = "studio-notes__read_note";
 const propose = "studio-notes__propose_title";
 const selected = { site: "local-site", actor: "local-editor", id: "note-1", revision: "r1" };
 const note = { id: "note-1", revision: "r1", title: "First light" };
 const change = { ...note, title: "Morning light" };
+const proposal = { ...change, previousTitle: note.title };
 const call = (name, args) => fauxAssistantMessage(fauxToolCall(name, args), { stopReason: "toolUse" });
 const check = () => call(read, { id: note.id });
 const suggest = () => call(propose, change);
@@ -25,25 +26,32 @@ const deadline = () => withAbortSignal(AbortSignal.timeout(3000), ctx);
 
 // Simulated transport only. Listing is deliberately not proof of permission.
 function simulatedSite() {
+  const schema = (...required) => ({
+    $schema: "http://json-schema.org/draft-07/schema#", type: "object", required, additionalProperties: false,
+    properties: Object.fromEntries(required.map(key => [key, { type: "string", minLength: 1 }])),
+  });
+  const fields = ["id", "revision", "title"];
+  const input = schema(...fields);
+  input.properties.title.maxLength = 120;
+  const tool = (name, inputSchema, outputSchema) => ({
+    name, inputSchema, outputSchema, description: "PRIVATE_DESCRIPTION", annotations: { destructiveHint: false },
+  });
   return {
-    current: { ...selected }, role: "editor", grants: new Set([read, propose]),
+    current: { ...selected }, role: "editor", grants: new Set([read, propose]), version: "1.0.0",
     effects: { [read]: "read", [propose]: "proposal" },
-    tools: [read, propose, "studio-notes__publish"].map(name => ({
-      name, description: "PRIVATE_DESCRIPTION", annotations: { destructiveHint: false },
-    })),
+    tools: [tool(read, schema("id"), schema(...fields)), tool(propose, input, schema(...fields, "previousTitle")),
+      tool("studio-notes__publish", input, schema(...fields))],
     calls: [],
-    async authorize({ action, ...selection }) {
-      if (this.role !== "editor" || !this.grants.has(action)) return false;
-      if (Object.keys(selected).some(k => this.current[k] !== selection[k])) return false;
-      return this.effects[action];
+    async inspect(scope) {
+      if (this.role !== "editor" || Object.keys(selected).some(k => this.current[k] !== scope[k])) return false;
+      const effects = Object.fromEntries([...this.grants].map(name => [name, this.effects[name]]));
+      return { version: this.version, tools: this.tools, effects };
     },
-    async rpc(scope, method, params) {
-      if (method === "tools/list") return { tools: this.tools };
-      if (method !== "tools/call" || params.name !== scope.action) throw new Error("Invalid transport");
+    async call(scope, args) {
       this.beforeDispatch?.();
-      if (!await this.authorize(scope)) return { isError: true, content: [{ type: "text", text: "PRIVATE_ERROR" }] };
-      this.calls.push({ scope, ...params });
-      const data = params.name === read ? { ...note } : { ...params.arguments, reversible: true };
+      if (!permits(scope, await this.inspect(scope))) return { isError: true, content: [{ type: "text", text: "PRIVATE_ERROR" }] };
+      this.calls.push({ scope, name: scope.action, arguments: args });
+      const data = scope.action === read ? { ...note } : { ...args, previousTitle: note.title };
       this.afterDispatch?.(data);
       return { structuredContent: data, content: [{ type: "text", text: "PRIVATE_CONTEXT" }] };
     },
@@ -91,6 +99,7 @@ function session(t, site = simulatedSite()) {
     return {
       conversation,
       resume: () => adapter.resume(current, conversation.id),
+      selectedNote: () => adapter.selectedNote(current, conversation.id),
       result: () => adapter.result(current, conversation.id),
       wait: async id => (await current.submission(id, ctx)).wait(deadline()),
     };
@@ -131,11 +140,12 @@ test("real Durable restart: reauthorize a parked proposal, never replay or apply
   assert.equal(await next.result(), undefined);
   assert.equal(await next.resume(), true);
   assert.equal((await next.wait(id)).status, "done");
-  assert.deepEqual(await next.result(), { ...change, reversible: true });
+  assert.deepEqual(await next.result(), proposal);
   const again = await open([]);
   assert.equal(await again.resume(), false);
   assert.equal((await again.conversation.submit(input, ctx)).id, id);
-  assert.deepEqual(await again.result(), { ...change, reversible: true });
+  assert.deepEqual(await again.result(), proposal);
+  assert.deepEqual(await again.selectedNote(), note);
   site.role = "viewer";
   assert.equal(await again.result(), undefined);
   assert.deepEqual(site.calls, [
@@ -157,17 +167,32 @@ async function assertRejected({ conversation, result }) {
   return last;
 }
 
-for (const [reason, revoke] of Object.entries({
+const readDrift = {
+  "unknown version": site => { site.version = "1.0.1"; },
+  "read input schema": site => { site.tools[0].inputSchema.additionalProperties = true; },
+  "read output schema": site => { delete site.tools[0].outputSchema; },
+};
+const proposalDrift = {
+  "proposal input schema": site => { site.tools[1].inputSchema.properties.title.maxLength++; },
+  "proposal output schema": site => { site.tools[1].outputSchema.required.pop(); },
+};
+const readDenied = {
+  ...readDrift,
+  actor: site => { site.current.actor = "other"; },
+  site: site => { site.current.site = "other"; },
   role: site => { site.role = "viewer"; },
-  grant: site => site.grants.delete(propose),
   "read grant": site => site.grants.delete(read),
+  "stale revision": site => { site.current.revision = "r2"; },
+  "stale selection": site => { site.current.id = "note-2"; },
+};
+for (const [reason, revoke] of Object.entries({
+  ...readDenied, ...proposalDrift,
+  grant: site => site.grants.delete(propose),
   disabled: site => site.tools.splice(1, 1),
   "unknown effect": site => { site.effects[propose] = "publish"; },
   "wrong effect": site => { site.effects[propose] = "read"; },
   destructive: site => { site.tools[1].annotations.destructiveHint = true; },
   ambiguous: site => site.tools.push(site.tools[1]),
-  "stale revision": site => { site.current.revision = "r2"; },
-  "stale selection": site => { site.current.id = "note-2"; },
 })) {
   test(`resume rechecks ${reason} after reopening, before dispatch`, async t => {
     const { site, open, park, requests } = session(t);
@@ -179,15 +204,42 @@ for (const [reason, revoke] of Object.entries({
     assert.equal(requests.length, 2);
     assert.deepEqual(site.calls.map(c => c.name), [read]);
   });
+  test(`private result rechecks ${reason}`, async t => {
+    const { site, park, open } = session(t);
+    const id = await park();
+    const next = await open([finish]);
+    assert.equal(await next.resume(), true);
+    await next.wait(id);
+    assert.deepEqual(await next.result(), proposal);
+    revoke(site);
+    assert.equal(await next.result(), undefined);
+    assert.deepEqual(await next.selectedNote(), reason in readDenied ? undefined : note);
+  });
+}
+
+for (const [reason, mutate] of Object.entries({
+  ...readDrift, ...proposalDrift,
+  "changed effect": site => { site.effects[propose] = "publish"; },
+})) {
+  test(`site rejects ${reason} at dispatch after wake`, async t => {
+    const { site, park, open } = session(t);
+    const id = await park();
+    const next = await open([finish]);
+    site.beforeDispatch = () => mutate(site);
+    assert.equal(await next.resume(), true);
+    await next.wait(id);
+    await assertRejected(next);
+    assert.deepEqual(site.calls.map(c => c.name), [read]);
+  });
 }
 
 test("the woken tool checks again even after the resume preflight passes", async t => {
   const { site, park, open } = session(t);
   const id = await park();
   const next = await open([finish]);
-  const authorize = site.authorize.bind(site);
-  site.authorize = async scope => {
-    const allowed = await authorize(scope);
+  const inspect = site.inspect.bind(site);
+  site.inspect = async scope => {
+    const allowed = await inspect(scope);
     if (scope.action === propose) site.grants.clear();
     return allowed;
   };
@@ -242,7 +294,7 @@ for (const [reason, patch] of Object.entries({
   "stale proposal": { revision: "r2" },
   "coercible title": { title: 42 },
   "control character": { title: "bad\ntitle" },
-  "oversize title": { title: "x".repeat(201) },
+  "oversize title": { title: "x".repeat(121) },
   "model confirmation": { confirm: true },
 })) {
   test(`rejects ${reason} after a successful read`, async t => {
@@ -291,7 +343,9 @@ for (const [reason, alter, expected] of [
 }
 
 for (const [reason, changeResponse] of Object.entries({
-  irreversible: data => { data.reversible = false; },
+  "missing previous title": data => { delete data.previousTitle; },
+  "wrong previous title": data => { data.previousTitle = "Another note"; },
+  "invented reversibility": data => { data.reversible = true; },
   substituted: data => { data.title = "Not requested"; },
   "lost response": () => { throw new Error("PRIVATE_FAILURE"); },
 })) {

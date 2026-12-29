@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
   defineDoc, defineExtension, defineSignal, defineTool,
@@ -10,21 +11,56 @@ const PROPOSE = "studio-notes__propose_title";
 type Action = typeof READ | typeof PROPOSE;
 type Selection = { site: string; actor: string; id: string; revision: string };
 type Scope = Readonly<Selection & { action: Action }>;
-type Proposal = { id: string; revision: string; title: string; reversible: true };
+type Note = { id: string; revision: string; title: string };
+type Proposal = Note & { previousTitle: string };
 
-// The site owns identity, grants, effect classification and current selection. It must
-// also enforce them at dispatch: a successful list/authorize is not a bearer grant.
-type Site = {
-  authorize(scope: Scope): Promise<"read" | "proposal" | false>;
-  rpc(scope: Scope, method: "tools/list", params: Record<string, never>): Promise<unknown>;
-  rpc(scope: Scope, method: "tools/call", params: { name: Action; arguments: object }): Promise<unknown>;
+// Resolve the current site, principal, selection and grants on every inspection.
+// Version and allowed effects come from site policy, never from MCP hints.
+type Access = false | {
+  version: string;
+  effects: Partial<Record<Action, string>>;
+  tools: unknown[];
 };
+type Site = {
+  inspect(scope: Scope): Promise<Access>;
+  call(scope: Scope, args: object): Promise<unknown>;
+};
+
+const titleLimit = 120;
+const text = { type: "string", minLength: 1 };
+const note = { id: text, revision: text, title: text };
+const schema = (properties: object) => ({
+  $schema: "http://json-schema.org/draft-07/schema#", type: "object", properties,
+  required: Object.keys(properties), additionalProperties: false,
+});
+const reviewed = {
+  [READ]: { effect: "read", input: schema({ id: text }), output: schema(note) },
+  [PROPOSE]: {
+    effect: "proposal", input: schema({ ...note, title: { ...text, maxLength: titleLimit } }),
+    output: schema({ ...note, previousTitle: text }),
+  },
+};
+
+// The site repeats this check at dispatch; scheduling is not a bearer grant.
+export function permits({ action }: Scope, access: Access) {
+  if (!access || access.version !== "1.0.0" || !Array.isArray(access.tools)) return false;
+  const matches = (name: Action) => {
+    const { effect, input, output } = reviewed[name];
+    const tools = access.tools.filter(t => record(t) && t.name === name);
+    const tool = tools[0];
+    return access.effects?.[name] === effect && tools.length === 1 && record(tool) &&
+      record(tool.annotations) && tool.annotations.destructiveHint === false &&
+      isDeepStrictEqual(tool.inputSchema, input) && isDeepStrictEqual(tool.outputSchema, output);
+  };
+  return matches(READ) && (action === READ || (action === PROPOSE && matches(PROPOSE)));
+}
 
 type Run = {
   selection?: Selection;
   proposalEnabled?: boolean;
   phase: "new" | "reading" | "read" | "parked" | "proposing" | "done";
   pending?: TaskId;
+  note?: Note;
   proposal?: Proposal;
 };
 const RunDoc = defineDoc<Run>({
@@ -54,41 +90,29 @@ export async function createNoteTools(site: Site, { site: siteId, actor, id, rev
     run.selection.id === id && run.selection.revision === revision;
   const scope = (action: Action) => Object.freeze({ ...selection, action });
 
-  async function eligible(action: Action) {
+  async function allowed(action: Action) {
     try {
       const request = scope(action);
-      const effect = action === READ ? "read" : "proposal";
-      const list = await site.rpc(request, "tools/list", {});
-      if (!record(list) || list.error !== undefined || list.isError || !Array.isArray(list.tools)) return false;
-      const matches = list.tools.filter(t => t?.name === action);
-      return matches.length === 1 && matches[0].annotations?.destructiveHint === false &&
-        await site.authorize(request) === effect;
+      return permits(request, await site.inspect(request));
     } catch {
       return false;
     }
   }
 
-  async function allowed(action: Action) {
-    return await eligible(READ) && (action === READ || await eligible(PROPOSE));
-  }
-
   const denied = {
     isError: true, output: [{ type: "text" as const, text: "Note tool unavailable." }], control: { terminate: true },
   };
-  const fields = ["id", "revision", "title"];
   function tool(action: Action) {
     const read = action === READ;
-    const keys = read ? ["id"] : fields;
+    const { $schema, ...parameters } = reviewed[action].input;
     function valid(args: unknown): args is Record<string, unknown> {
-      return exact(args, keys) && args.id === id && (read || (args.revision === revision && validTitle(args.title)));
+      return exact(args, parameters.required) && args.id === id && (read ||
+        (args.revision === revision && validTitle(args.title) && args.title.length <= titleLimit));
     }
     return defineTool({
       name: action, callers: ["model"], replay: "unsafe", executionMode: "sequential",
-      description: read ? "Check the selected note." : "Propose a reversible title change only. Never apply it.",
-      parameters: {
-        type: "object", additionalProperties: false, required: keys,
-        properties: Object.fromEntries(keys.map(k => [k, { type: "string" }])),
-      },
+      description: read ? "Check the selected note." : "Suggest a title only. Never apply it.",
+      parameters,
       prepareArguments(args) {
         // Check before the harness can coerce values to schema types.
         if (!valid(args)) throw new Error("Invalid note arguments");
@@ -115,18 +139,21 @@ export async function createNoteTools(site: Site, { site: siteId, actor, id, rev
         if (park) return { kind: "sleep", signals: [Continue.key("resume")] };
 
         try {
-          const response = await site.rpc(scope(action), "tools/call", { name: action, arguments: { ...args } });
+          const response = await site.call(scope(action), { ...args });
           if (!record(response) || response.error !== undefined ||
               (response.isError !== undefined && response.isError !== false)) return denied;
           const data = response.structuredContent;
-          if (!exact(data, read ? fields : [...fields, "reversible"]) || data.id !== id || data.revision !== revision ||
-              !validTitle(data.title) || (!read && (data.reversible !== true || data.title !== args.title))) return denied;
-          const value = data.title;
+          if (!exact(data, reviewed[action].output.required) || data.id !== id || data.revision !== revision ||
+              !validTitle(data.title)) return denied;
+          const value = { id, revision, title: data.title };
+          const previousTitle = run?.note?.title;
+          if (!read && (!previousTitle || data.previousTitle !== previousTitle || data.title !== args.title)) return denied;
           if (!await allowed(action)) return denied;
           await api.commit(async tx => {
             const state = await tx.doc(RunDoc, api.conversationId);
             state.phase = read ? "read" : "done";
-            if (!read) state.proposal = { id, revision, title: value, reversible: true };
+            if (read) state.note = value;
+            else if (previousTitle) state.proposal = { ...value, previousTitle };
           }, context);
           // Never copy MCP text, selected content, site errors or authority into model context.
           return { output: [{ type: "text", text: read ? "Selection checked." : "Proposed only. No change made." }] };
@@ -137,8 +164,8 @@ export async function createNoteTools(site: Site, { site: siteId, actor, id, rev
     });
   }
 
-  const canRead = await eligible(READ);
-  const canPropose = canRead && await eligible(PROPOSE);
+  const canRead = await allowed(READ);
+  const canPropose = canRead && await allowed(PROPOSE);
   const tools = canRead ? [tool(READ)] : [];
   if (canPropose) tools.push(tool(PROPOSE));
   const init: ConversationInit = async (tx, conversationId) => {
@@ -153,6 +180,10 @@ export async function createNoteTools(site: Site, { site: siteId, actor, id, rev
       const run = await harness.snapshot(RunDoc, conversation, BACKGROUND_CONTEXT);
       if (!owns(run) || run?.phase !== "parked" || !run.pending || !await allowed(PROPOSE)) return false;
       return await harness.signal(run.pending, Continue, "resume", true, BACKGROUND_CONTEXT) === "delivered";
+    },
+    async selectedNote(harness: Harness, conversation: ConversationId) {
+      const run = await harness.snapshot(RunDoc, conversation, BACKGROUND_CONTEXT);
+      if (owns(run) && run?.note && await allowed(READ)) return run.note;
     },
     async result(harness: Harness, conversation: ConversationId) {
       const run = await harness.snapshot(RunDoc, conversation, BACKGROUND_CONTEXT);
