@@ -293,3 +293,137 @@ test("model-bound system prompt keeps unavailable distinct from empty and omits 
   assert.match(unavailableSystem, /Enabled collections: \(unavailable\)\./);
   assert.doesNotMatch(unavailableSystem, /no collections|zines|pages|posts/);
 });
+
+test("discovery outage recovery requires seeing and confirming options in save_connection before enabling any collection", async () => {
+  let available = false;
+  let liveCollections = [{ slug: "zines", label: "Zines" }, { slug: "essays", label: "Essays" }];
+  const host = createHost({ role: 50 });
+  host.ctx.schema.listCollections = async () => {
+    if (!available) throw new Error("schema outage");
+    return [...liveCollections];
+  };
+
+  // 1. Admin loads setup page during outage -> no collections assumed or invented.
+  const outagePage = await piDurableAdmin(host.route({ type: "page_load" }), host.ctx);
+  assert.equal(validateBlockResponse(outagePage).valid, true);
+  assert.doesNotMatch(JSON.stringify(outagePage), /Pages \(pages\)|Posts \(posts\)/);
+
+  // 2. Discovery recovers -> stale unbound save_connection is rejected without saving or auto-enabling.
+  available = true;
+  const unconfirmed = await piDurableAdmin(
+    host.route({
+      type: "form_submit",
+      action_id: "save_connection",
+      values: { workerUrl: "https://pi.example.workers.dev", workerToken: "default", authorityMode: "read_only" },
+    }),
+    host.ctx,
+  );
+  assert.equal(validateBlockResponse(unconfirmed).valid, true);
+  assert.equal(unconfirmed.toast?.type, "error");
+  assert.equal(await host.ctx.settings.get("connection"), null);
+  const recoveryForm = findBlocks(unconfirmed.blocks, b => b.type === "form" && b.block_id === "pi-connect-form")[0];
+  assert.ok(recoveryForm.submit.action_id.startsWith("save_connection."));
+  const recoveryCheckbox = recoveryForm.fields.find(f => f.action_id === "enabledCollections");
+  assert.deepEqual(recoveryCheckbox.options.map(o => o.value), ["zines", "essays"]);
+  assert.deepEqual(recoveryCheckbox.initial_value, []);
+
+  // 3. Reloading during recovery also keeps zero collections auto-enabled.
+  const reloaded = await piDurableAdmin(host.route({ type: "page_load" }), host.ctx);
+  const reloadedForm = findBlocks(reloaded.blocks, b => b.type === "form" && b.block_id === "pi-connect-form")[0];
+  assert.deepEqual(reloadedForm.fields.find(f => f.action_id === "enabledCollections").initial_value, []);
+
+  // 4. Stale confirmation token after collection list changes is rejected without enabling.
+  liveCollections = [...liveCollections, { slug: "interviews", label: "Interviews" }];
+  const staleSubmit = await piDurableAdmin(
+    host.route({
+      type: "form_submit",
+      action_id: reloadedForm.submit.action_id,
+      values: { workerUrl: "https://pi.example.workers.dev", workerToken: "default", authorityMode: "read_only", enabledCollections: ["zines"] },
+    }),
+    host.ctx,
+  );
+  assert.equal(staleSubmit.toast?.type, "error");
+  assert.equal(await host.ctx.settings.get("connection"), null);
+  const refreshedForm = findBlocks(staleSubmit.blocks, b => b.type === "form" && b.block_id === "pi-connect-form")[0];
+  assert.deepEqual(refreshedForm.fields.find(f => f.action_id === "enabledCollections").options.map(o => o.value), ["zines", "essays", "interviews"]);
+  assert.deepEqual(refreshedForm.fields.find(f => f.action_id === "enabledCollections").initial_value, []);
+
+  // 5. Confirmed submit with omitted enabledCollections saves [] (never auto-enables).
+  const confirmedEmpty = await piDurableAdmin(
+    host.route({
+      type: "form_submit",
+      action_id: refreshedForm.submit.action_id,
+      values: { workerUrl: "https://pi.example.workers.dev", workerToken: "default", authorityMode: "read_only" },
+    }),
+    host.ctx,
+  );
+  assert.equal(confirmedEmpty.toast?.type, "success");
+  const saved = JSON.parse(await host.ctx.settings.get("connection"));
+  assert.deepEqual(saved.enabledCollections, []);
+});
+
+test("discovery outage recovery requires seeing and confirming options in save_collections before enabling any collection", async () => {
+  let available = false;
+  let liveCollections = [{ slug: "zines", label: "Zines" }, { slug: "interviews", label: "Interviews" }];
+  const host = createHost({ role: 50 });
+  host.ctx.schema.listCollections = async () => {
+    if (!available) throw new Error("schema outage");
+    return [...liveCollections];
+  };
+
+  // 1. Setup saved during outage -> enabledCollections is [].
+  const setupSaved = await piDurableAdmin(
+    host.route({
+      type: "form_submit",
+      action_id: "save_connection",
+      values: { workerUrl: "https://pi.example.workers.dev", workerToken: "default", authorityMode: "read_only" },
+    }),
+    host.ctx,
+  );
+  assert.equal(setupSaved.toast?.type, "success");
+  assert.deepEqual(JSON.parse(await host.ctx.settings.get("connection")).enabledCollections, []);
+
+  // 2. Discovery recovers -> unbound save_collections is rejected without auto-enabling.
+  available = true;
+  const rejected = await piDurableAdmin(
+    host.route({
+      type: "form_submit",
+      action_id: "save_collections",
+      values: { enabledCollections: ["zines"] },
+    }),
+    host.ctx,
+  );
+  assert.equal(validateBlockResponse(rejected).valid, true);
+  assert.equal(rejected.toast?.type, "error");
+  assert.deepEqual(JSON.parse(await host.ctx.settings.get("connection")).enabledCollections, []);
+  assert.match(JSON.stringify(rejected), /Review recovered collections/);
+  const form = findBlocks(rejected.blocks, b => b.type === "form" && b.block_id === "pi-collections-form")[0];
+  assert.ok(form.submit.action_id.startsWith("save_collections."));
+  assert.deepEqual(form.fields.find(f => f.action_id === "enabledCollections").initial_value, []);
+
+  // 3. Stale token after collection list changes is rejected.
+  liveCollections = [...liveCollections, { slug: "notes", label: "Notes" }];
+  const stale = await piDurableAdmin(
+    host.route({
+      type: "form_submit",
+      action_id: form.submit.action_id,
+      values: { enabledCollections: ["zines"] },
+    }),
+    host.ctx,
+  );
+  assert.equal(stale.toast?.type, "error");
+  assert.deepEqual(JSON.parse(await host.ctx.settings.get("connection")).enabledCollections, []);
+  const refreshedForm = findBlocks(stale.blocks, b => b.type === "form" && b.block_id === "pi-collections-form")[0];
+
+  // 4. Confirming with current token enables only the selected collection.
+  const confirmed = await piDurableAdmin(
+    host.route({
+      type: "form_submit",
+      action_id: refreshedForm.submit.action_id,
+      values: { enabledCollections: ["zines"] },
+    }),
+    host.ctx,
+  );
+  assert.equal(confirmed.toast?.type, "success");
+  assert.deepEqual(JSON.parse(await host.ctx.settings.get("connection")).enabledCollections, ["zines"]);
+});
