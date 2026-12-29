@@ -15,7 +15,7 @@ export async function liveReply({ prompt, system, deadlineAt, model, providerId 
   );
   assert.equal(
     system,
-    "You are Pi Assistant in EmDash. Answer in text. Collections: pages. Enabled panels: pages. Authority: read_only.",
+    "You are Pi Assistant in EmDash. Answer in text. Enabled collections: pages. Authority: read_only.",
   );
   const cwd = await mkdtemp(join(tmpdir(), "pi-headline-"));
   const timeout = Math.min(24000, deadlineAt - Date.now() - 300);
