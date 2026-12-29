@@ -1,9 +1,14 @@
 # Companion Cloudflare Worker
 
-Deploy one Worker per store with a private `PI_WORKER_TOKEN` secret.
-The EmDash plugin uses the matching bearer for `POST /pi`. Keep the
-SQLite object binding and enable the checked-in Node compatibility flag
-for Pi’s bundled authentication code. No local CLI or terminal is needed.
+Deploy one Worker per store. Set a unique, private `PI_WORKER_TOKEN`
+and configure the matching value in EmDash. Use a value without surrounding
+whitespace. Keep the SQLite object binding and the checked-in Node
+compatibility flag. No local CLI or terminal is needed.
+
+Every request requires `Authorization: Bearer <PI_WORKER_TOKEN>`.
+An absent, blank or placeholder (`default`) configuration returns `401`,
+as does a missing or incorrect bearer. Use authenticated `GET /health`
+to check the Worker itself. It does not contact a model or check sign-in.
 
 [NativePi](src/native.ts) registers Pi’s built-in providers and delegates
 login, model discovery, refresh, text generation and logout to `pi-ai`.
@@ -55,21 +60,21 @@ place and leaves Bedrock unavailable for chat.
 
 ## Upgrading an existing object
 
-The old `/auth/store`, `/auth/status` and `/turn` handlers remain for
-compatibility. They use separate SQLite tables and cannot create a Pi
-grant. The original provider table gains a `written_at` column. Existing
-rows start at zero and keep their data. Authenticated legacy writes need
-a newer version once a row is versioned. A legacy turn marked `running`
-only confirms storage. Update the Worker before the plugin and connect
-your provider again using the new admin page.
+Pi 0.1.0 through 0.1.2 already use `POST /pi` for provider actions and
+chat. Keep the same Worker and Durable Object namespace when upgrading.
+The Worker leaves existing SQLite records in place.
+
+The experimental `/auth/store`, `/auth/status` and `/turn` routes have
+been retired. Authenticated requests to them return `404`. If you still
+use a pre-release build, [finish outstanding work and reconnect](../docs/guide.md#reconnecting-an-experimental-installation)
+before relying on the new setup. Old provider records do not grant access.
 
 ## Opt-in durable read task (`POST /durable/read-task`)
 
 [DurableReadManager](src/durable-read.ts) runs an opt-in
 [Pi Durable](https://earendil.com/posts/pi-durable-on-cloudflare/) `Harness`
 inside `EmDashPiDurableAgent` on SQLite tables prefixed with `pi_durable_`.
-Existing `/pi`, `/auth/status`, `/auth/store`, `/turn`, and plugin
-draft/approval gates are unchanged.
+Enabling this task leaves `/pi` and the plugin’s draft approval checks unchanged.
 
 ### Prerequisites
 

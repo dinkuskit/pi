@@ -1,128 +1,145 @@
-import test from "node:test";
-import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
-import { EmDashPiDurableAgent } from "../worker/src/index.ts";
+import test from "node:test";
+import worker, { EmDashPiDurableAgent } from "../worker/src/index.ts";
 
-function createAgent(t) {
-  const db = new DatabaseSync(":memory:");
-  t.after(() => db.close());
-  const sql = {
-    exec(query, ...args) {
-      if (query.trimStart().startsWith("CREATE")) return db.exec(query);
-      const rows = db.prepare(query).all(...args);
-      return { toArray: () => rows };
+const TOKEN = "example";
+const AUTHORIZED = `Bearer ${TOKEN}`;
+const UNAVAILABLE = [
+  ["POST", "/turn"],
+  ["POST", "/auth/store"],
+  ["GET", "/auth/status"],
+  ["GET", "/"],
+  ["POST", "/"],
+  ["GET", "/unknown"],
+  ["GET", "/turn"],
+  ["GET", "/auth/store"],
+  ["POST", "/auth/status"],
+  ["GET", "/pi/"],
+  ["GET", "/health/"],
+  ["POST", "/durable/read-task/extra"],
+];
+const ACTIVE = [
+  ["GET", "/health"],
+  ["POST", "/pi"],
+  ["POST", "/durable/read-task"],
+];
+
+function send(env, method, path, authorization) {
+  return worker.fetch(new Request(`https://worker.test${path}`, {
+    method,
+    headers: authorization === undefined ? {} : { authorization },
+    ...(method === "POST" ? { body: "{}" } : {}),
+  }), env);
+}
+
+// Any use of the Durable Object binding fails the test.
+function withoutObject(settings = {}) {
+  return {
+    PI_WORKER_TOKEN: TOKEN,
+    PI_DURABLE_READ_TASK_ENABLED: "true",
+    ...settings,
+    get PI_AGENT() { return assert.fail("Durable Object must not be used"); },
+  };
+}
+
+async function assertUnauthorized(response, label) {
+  assert.equal(response.status, 401, label);
+  assert.equal(response.headers.get("cache-control"), "no-store", label);
+  assert.equal(response.headers.get("www-authenticate"), "Bearer", label);
+  assert.deepEqual(await response.json(), { ok: false, error: "UNAUTHORIZED" }, label);
+}
+
+test("every route refuses an unusable configured token before object access", async () => {
+  for (const configured of [undefined, 123, "", " ", "\t\n", " example", "example ", "example\n", "default", " default "]) {
+    const env = withoutObject({ PI_WORKER_TOKEN: configured });
+    for (const [method, path] of [...ACTIVE, ...UNAVAILABLE]) {
+      for (const presented of [undefined, "Bearer", AUTHORIZED, `Bearer ${configured}`]) {
+        const label = JSON.stringify({ configured, method, path, presented });
+        await assertUnauthorized(await send(env, method, path, presented), label);
+      }
+    }
+  }
+});
+
+test("every route refuses a missing, wrong or malformed bearer before object access", async () => {
+  const env = withoutObject();
+  for (const [method, path] of [...ACTIVE, ...UNAVAILABLE]) {
+    for (const presented of [
+      undefined, "", "Bearer", TOKEN, "Basic example", "Bearer other", "Bearer exampl", "Bearer examples",
+      "Bearer EXAMPLE", "Bearer  example", "Bearer\texample", "Bearer example extra", "Bearer example, Bearer example",
+    ]) {
+      const label = JSON.stringify({ method, path, presented });
+      await assertUnauthorized(await send(env, method, path, presented), label);
+    }
+  }
+});
+
+test("authenticated health answers GET without a Durable Object", async () => {
+  const env = withoutObject();
+  const response = await send(env, "GET", "/health", AUTHORIZED);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { ok: true, service: "dinkus-pi-worker" });
+  assert.equal((await send(env, "POST", "/health", AUTHORIZED)).status, 405);
+});
+
+test("authenticated retired and unknown routes are 404 without a Durable Object", async () => {
+  const env = withoutObject();
+  for (const [method, path] of UNAVAILABLE) {
+    const response = await send(env, method, path, AUTHORIZED);
+    assert.equal(response.status, 404, `${method} ${path}`);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await response.json(), { ok: false, error: "NOT_FOUND" });
+  }
+});
+
+test("the durable read stays off unless explicitly enabled", async () => {
+  for (const enabled of [undefined, "", "false", "TRUE", "1"]) {
+    const env = withoutObject({ PI_DURABLE_READ_TASK_ENABLED: enabled });
+    const response = await send(env, "POST", "/durable/read-task", AUTHORIZED);
+    assert.equal(response.status, 404);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await response.json(), { ok: false, error: "DISABLED" });
+  }
+});
+
+test("authenticated active routes forward the original request to the default object", async () => {
+  const forwarded = [];
+  const env = {
+    PI_WORKER_TOKEN: TOKEN,
+    PI_DURABLE_READ_TASK_ENABLED: "true",
+    PI_AGENT: {
+      idFromName: name => `id:${name}`,
+      get: id => ({
+        fetch: async request => {
+          forwarded.push([id, request.method, new URL(request.url).pathname, await request.text()]);
+          return Response.json({ ok: true, forwarded: true }, { status: 202 });
+        },
+      }),
     },
   };
-  return { agent: new EmDashPiDurableAgent({ storage: { sql } }, {}), db };
-}
-
-async function store(agent, body) {
-  return agent.fetch(
-    new Request("https://worker.test/auth/store", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    }),
-  );
-}
-
-test("rejects a stale credential write and keeps the newer stored credential", async t => {
-  const { agent, db } = createAgent(t);
-  const first = await store(agent, {
-    providerId: "openai-codex",
-    authType: "oauth",
-    credential: { access: "newer" },
-    writtenAt: 20,
-  });
-  assert.equal(first.status, 200);
-  const stale = await store(agent, {
-    providerId: "openai-codex",
-    authType: "oauth",
-    credential: { access: "older" },
-    writtenAt: 10,
-  });
-  assert.equal(stale.status, 409);
-  const body = await stale.json();
-  assert.equal(body.error, "STALE_CREDENTIAL");
-  const row = db.prepare("SELECT credential_json FROM subscription_auth WHERE provider_id = ?").get("openai-codex");
-  assert.deepEqual(JSON.parse(row.credential_json), { access: "newer" });
-});
-
-test("only an omitted provider defaults to the legacy Codex row", async t => {
-  const { agent, db } = createAgent(t);
-  assert.equal((await store(agent, { credential: { access: "original" }, writtenAt: 1 })).status, 200);
-  for (const providerId of ["", "  ", null, false, 7, {}]) {
-    assert.equal((await store(agent, { providerId, writtenAt: 2 })).status, 400);
+  for (const path of ["/pi", "/durable/read-task"]) {
+    const response = await send(env, "POST", path, AUTHORIZED);
+    assert.equal(response.status, 202);
+    assert.deepEqual(await response.json(), { ok: true, forwarded: true });
   }
-  const rows = db.prepare("SELECT provider_id, credential_json FROM subscription_auth").all();
-  assert.equal(rows.length, 1);
-  assert.equal(rows[0].provider_id, "openai-codex");
-  assert.deepEqual(JSON.parse(rows[0].credential_json), { access: "original" });
+  assert.deepEqual(forwarded, [
+    ["id:default", "POST", "/pi", "{}"],
+    ["id:default", "POST", "/durable/read-task", "{}"],
+  ]);
 });
 
-test("returns a client error for an unreadable auth body instead of throwing", async t => {
-  const { agent } = createAgent(t);
-  const response = await agent.fetch(
-    new Request("https://worker.test/auth/store", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: "not-json",
-    }),
-  );
-  assert.equal(response.status, 400);
-  const body = await response.json();
-  assert.equal(body.ok, false);
-  assert.equal(body.error, "INVALID_BODY");
-});
-
-test("returns a client error for an unreadable turn body instead of throwing", async t => {
-  const { agent } = createAgent(t);
-  const response = await agent.fetch(
-    new Request("https://worker.test/turn", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: "not-json",
-    }),
-  );
-  assert.equal(response.status, 400);
-  const body = await response.json();
-  assert.equal(body.ok, false);
-  assert.equal(body.error, "INVALID_BODY");
-});
-
-test("legacy clients can still replace unversioned data and invalid versions are refused", async t => {
-  const { agent, db } = createAgent(t);
-  for (const access of ["before", "after"]) {
-    assert.equal((await store(agent, { credential: { access } })).status, 200);
+test("the object keeps its method and body checks and has no retired handlers", async () => {
+  const ctx = { get storage() { return assert.fail("storage must not be used"); } };
+  const agent = new EmDashPiDurableAgent(ctx, {});
+  const call = (method, path, body) => agent.fetch(new Request(`https://worker.test${path}`, { method, body }));
+  for (const path of ["/pi", "/durable/read-task"]) {
+    assert.equal((await call("GET", path)).status, 405);
+    for (const body of ["not-json", "[]", "null"]) {
+      assert.equal((await call("POST", path, body)).status, 400);
+    }
   }
-  for (const writtenAt of [null, -1, 1.5, "invalid", Number.MAX_SAFE_INTEGER + 1]) {
-    assert.equal((await store(agent, { writtenAt })).status, 400);
+  for (const [method, path] of UNAVAILABLE) {
+    const response = await call(method, path, method === "POST" ? "{}" : undefined);
+    assert.equal(response.status, 404, `${method} ${path}`);
   }
-  const row = db.prepare("SELECT credential_json FROM subscription_auth").get();
-  assert.deepEqual(JSON.parse(row.credential_json), { access: "after" });
-});
-
-test("only a configured authenticated writer can send a credential version", async () => {
-  const { default: worker } = await import("../worker/src/index.ts");
-  let calls = 0;
-  const namespace = {
-    idFromName: name => name,
-    get: () => ({ fetch: async () => { calls++; return Response.json({ ok: true }); } }),
-  };
-  const send = (configured, presented) => worker.fetch(new Request("https://worker.test/auth/store", {
-    method: "POST",
-    headers: presented ? { authorization: "Bearer " + presented } : {},
-    body: JSON.stringify({ writtenAt: 42 }),
-  }), { PI_WORKER_TOKEN: configured, PI_AGENT: namespace });
-  assert.equal((await send(undefined, undefined)).status, 401);
-  assert.equal((await send("example", "other")).status, 401);
-  assert.equal(calls, 0);
-  assert.equal((await send("example", "example")).status, 200);
-  assert.equal(calls, 1);
-});
-
-test("a far future timestamp cannot prevent the next credential copy", async t => {
-  const { agent } = createAgent(t);
-  assert.equal((await store(agent, { writtenAt: Number.MAX_SAFE_INTEGER })).status, 400);
-  assert.equal((await store(agent, { writtenAt: Date.now() })).status, 200);
 });

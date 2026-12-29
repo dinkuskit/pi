@@ -215,15 +215,16 @@ plugin starts in setup. Settings, pending approvals and active turns in
 the old plugin do not transfer automatically. Finish any outstanding
 work in the old plugin first.
 
-To keep the existing Worker data, keep the original Worker and its Durable
-Object namespace. Open the new Pi setup page as an administrator, enter the
-original Worker URL, configure access again and choose the collections. Start in read-only mode. Reload the page and verify the
-endpoint before retiring the old plugin. Connect your provider again. Old credential fields are never reinterpreted as Pi login records.
+Keep the same Worker and Durable Object namespace to preserve stored data.
+Deploying under the new name `dinkus-pi-worker` creates a separate, empty
+installation if your previous Worker used another name.
 
-The new deployment name `dinkus-pi-worker` creates a separate installation.
-It starts empty even though the SQLite migration and object class are
-unchanged. If the new setup fails, keep the original Worker and reopen the
-old plugin with its original settings. No data migration runs during setup.
+The upgraded Worker no longer supports the experimental plugin’s provider
+sync. Update the Worker and plugin together. In the new plugin’s setup page,
+enter the original Worker URL as an administrator, configure access again
+and select collections. Start in read-only mode. Reload the page, verify
+the endpoint and reconnect your provider before retiring the old plugin.
+A provider connection requires a fresh sign-in.
 
 ## Optional clients
 
