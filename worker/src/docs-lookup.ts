@@ -208,10 +208,10 @@ const CANONICAL_VOCABULARY: readonly VocabularyEntry[] = [
 
 const CANONICAL_TERM_SET: ReadonlySet<string> = new Set(CANONICAL_VOCABULARY.map(entry => entry.term));
 
-// Keep direct writing commands local. The same words inside a question are
-// ordinary context; “draft patch” is itself a public workflow.
+// Keep unanchored bare-domain writing commands local. Anchored topics (phrase,
+// product, branded, or docs-word) remain verb-invariant; “draft patch” is a
+// public workflow.
 const WRITING_COMMAND = /^(?:please )?(?:can you (?:please )?)?(?:write|rewrite|compose|brainstorm|summari[sz]e|translate|proofread|draft(?! patch(?:es)?(?: |$)))(?: |$)/;
-const SUMMARIZE_COMMAND = /^(?:please )?(?:can you (?:please )?)?summari[sz]e(?: |$)/;
 const OTHER_WORKSPACES = ["google", "physical", "desk", "office", "workbench", "craft", "garage", "sewing", "woodworking", "ergonomic"];
 const OTHER_CANVASES = ["html", "html5", "javascript", "getcontext", "art", "artist", "paint", "painting", "easel", "fabric"];
 const DOCS_WORDS = ["doc", "docs", "documentation", "reference", "guide", "manual", "article", "articles", "handbook", "readme"];
@@ -317,15 +317,15 @@ export function planPublicDocsQuery(prompt: string): DocsQueryPlan {
   const padded = ` ${words} `;
   const has = (phrase: string) => padded.includes(` ${phrase} `);
   const branded = has("dinkuskit") || has("dinkus") || has("emdash");
+  const hasDocsWord = DOCS_WORDS.some(has);
   const trimmedWords = words.trim();
-  const isDocsSummary = SUMMARIZE_COMMAND.test(trimmedWords) && branded && DOCS_WORDS.some(has);
-  if ((!isDocsSummary && WRITING_COMMAND.test(trimmedWords)) || (!branded && has("raspberry pi"))) {
-    return { kind: "skip" };
-  }
+  if (!branded && has("raspberry pi")) return { kind: "skip" };
 
   // Workflows precede product-only searches. Generic words may refine a
   // recognized topic, but cannot initiate a lookup by themselves.
   const terms: string[] = [];
+  let hasPhrase = false;
+  let hasProduct = false;
   for (const entry of CANONICAL_VOCABULARY) {
     if (!entry.aliases.some(has)) {
       if (!has(entry.term) || !entry.pairedWith?.some(has)) continue;
@@ -337,15 +337,22 @@ export function planPublicDocsQuery(prompt: string): DocsQueryPlan {
     }
     if (entry.specificity === "product") {
       if (terms.length || (entry.term === "pi" && has("pi durable"))) continue;
-      return buildCanonicalSearchPlan([entry.term]);
+      hasProduct = true;
+      terms.push(entry.term);
+      break;
     }
     if (entry.specificity === "generic" && !branded && !terms.length) continue;
     if (entry.suppressedBy?.some(term => terms.includes(term))) continue;
+    if (entry.specificity === "phrase") hasPhrase = true;
     terms.push(entry.term);
     if (terms.length >= MAX_QUERY_TERMS) break;
   }
-  if (terms.length) return buildCanonicalSearchPlan(terms);
-  return branded && DOCS_WORDS.some(has) ? { kind: "unmatched_docs_request" } : { kind: "skip" };
+  if (!terms.length) {
+    return branded && hasDocsWord ? { kind: "unmatched_docs_request" } : { kind: "skip" };
+  }
+  const anchored = hasPhrase || hasProduct || branded || hasDocsWord;
+  if (WRITING_COMMAND.test(trimmedWords) && !anchored) return { kind: "skip" };
+  return buildCanonicalSearchPlan(terms);
 }
 
 function buildCanonicalSearchPlan(terms: readonly string[]): DocsQueryPlan {

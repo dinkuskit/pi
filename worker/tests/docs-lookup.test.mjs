@@ -393,7 +393,11 @@ test("admin docs discovery: specific workflows keep their existing queries", asy
     ["How do I verify a test order from Google Workspace?", "test order"],
     ["Set up my shop with DinkusKit Pi", "store setup"],
     ["Summarize the DinkusKit Pi guide to the approval queue", "approval queue"],
+    ["Summarize the approval queue guide", "approval queue"],
+    ["Translate the DinkusKit Pi approval queue guide into Spanish", "approval queue"],
+    ["Can you rewrite the DinkusKit Canvas guide as a blog post?", "canvas"],
     ["Please summarize the EmDash upgrade guide", "emdash upgrade"],
+    ["Translate the shipping guide into Spanish", "shipping"],
   ]) {
     const { calls, fetchImpl } = discoverySpy();
     await lookupPublicDocs(prompt, { fetchImpl });
@@ -409,7 +413,6 @@ test("admin docs discovery: unrelated uses do not call MCP or add citations", as
     "How do I organize my workspace?",
     "How do I use pi to find the area of a circle?",
     "Show me the Raspberry Pi manual",
-    "Write a headline about comparing designs in Canvas",
     "How do I start a Google Workspace project?",
     "How do I organize my desk workspace for a sewing project?",
     "How do I set up a physical workspace for my next project?",
@@ -418,11 +421,6 @@ test("admin docs discovery: unrelated uses do not call MCP or add citations", as
     "Export a design to an HTML5 canvas",
     "Can I draw this design on the HTML canvas?",
     "How do I deploy a Raspberry Pi worker?",
-    "Write a tagline for my new Workspace project",
-    "Can you rewrite the DinkusKit Canvas guide as a blog post?",
-    "Draft a newsletter about DinkusKit Pi and shipping",
-    "Please write a headline about the approval queue",
-    "Can you please compose a newsletter about Canvas designs?",
     "Summarize this paragraph",
     "Summarize this refund email for an order",
     "Write a refund email for an order",
@@ -430,6 +428,9 @@ test("admin docs discovery: unrelated uses do not call MCP or add citations", as
     "Rewrite our shipping policy",
     "Draft a product description",
     "Translate this heading",
+    "Summarize this guide",
+    "Where is my order?",
+    "How do I set up a raspberry pi?",
     "Project notes for https://workspace.example/design and payments@example.invalid",
     "What is the order of the planets?",
     "My workspaces contain projectors, not projects.",
@@ -439,6 +440,79 @@ test("admin docs discovery: unrelated uses do not call MCP or add citations", as
     assert.equal(calls.length, 0, prompt);
     assert.equal(formatDocsSystemContext(result), "", prompt);
     assert.equal(appendDocsNotice("Answer", result), "Answer", prompt);
+  }
+});
+
+test("admin docs discovery: anchored contract matrix and verb invariance", async () => {
+  const lookupCases = [
+    ["Summarize the DinkusKit Pi guide to the approval queue", ["approval queue"]],
+    ["Summarize the approval queue guide", ["approval queue"]],
+    ["Translate the DinkusKit Pi approval queue guide into Spanish", ["approval queue"]],
+    ["How do I create a project in Workspace?", ["workspace"]],
+    ["Can you rewrite the DinkusKit Canvas guide as a blog post?", ["canvas"]],
+    ["How do webhooks work?", ["webhooks"]],
+    ["Why is my Stripe checkout failing?", ["payments", "checkout"]],
+    ["Explain webhooks", ["webhooks"]],
+    ["Checkout is failing", ["checkout"]],
+    ["Translate the shipping guide into Spanish", ["shipping"]],
+    ["Write a headline about comparing designs in Canvas", ["canvas"]],
+    ["Write a tagline for my new Workspace project", ["workspace"]],
+    ["Draft a newsletter about DinkusKit Pi and shipping", ["pi"]],
+    ["Please write a headline about the approval queue", ["approval queue"]],
+    ["Can you please compose a newsletter about Canvas designs?", ["canvas"]],
+  ];
+  for (const [prompt, expectedTerms] of lookupCases) {
+    assert.deepEqual(planPublicDocsQuery(prompt), {
+      kind: "search",
+      query: expectedTerms.join(" "),
+      terms: expectedTerms,
+    }, prompt);
+  }
+
+  const skipCases = [
+    "Summarize this paragraph",
+    "Write a refund email for an order",
+    "Rewrite our shipping policy",
+    "Draft a product description",
+    "Translate this heading",
+    "Summarize this guide",
+    "Where is my order?",
+    "How do I set up a raspberry pi?",
+  ];
+  for (const prompt of skipCases) {
+    const { calls, fetchImpl } = discoverySpy();
+    const result = await lookupPublicDocs(prompt, { fetchImpl });
+    assert.deepEqual(planPublicDocsQuery(prompt), { kind: "skip" }, prompt);
+    assert.equal(calls.length, 0, prompt);
+    assert.equal(result.status, "skipped", prompt);
+  }
+
+  // Verb-invariance property: prepending any WRITING_COMMAND verb or polite prefix
+  // to an anchored topic preserves lookup and produces the exact same canonical terms.
+  const prefixes = [
+    "",
+    "Write ",
+    "Please rewrite ",
+    "Can you compose ",
+    "Can you please brainstorm ",
+    "Summarize ",
+    "Summarise ",
+    "Translate ",
+    "Proofread ",
+    "Draft ",
+  ];
+  const anchoredTopics = [
+    ["the approval queue", ["approval queue"]],
+    ["the DinkusKit Workspace docs", ["workspace"]],
+    ["the DinkusKit Canvas guide", ["canvas"]],
+    ["the shipping guide", ["shipping"]],
+    ["DinkusKit Pi", ["pi"]],
+  ];
+  for (const [topic, expectedTerms] of anchoredTopics) {
+    const expected = { kind: "search", query: expectedTerms.join(" "), terms: expectedTerms };
+    for (const prefix of prefixes) {
+      assert.deepEqual(planPublicDocsQuery(`${prefix}${topic}`), expected, `${prefix}${topic}`);
+    }
   }
 });
 
