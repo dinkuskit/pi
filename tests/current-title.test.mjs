@@ -9,6 +9,14 @@ const panel = plugin.routes["editor/assistant"].handler;
 const instruction = "Keep the season but shorten this.";
 const title = "The longest day of Spring";
 const reply = "Spring’s longest day";
+const formOf = blocks => blocks.find(b => b.type === "form");
+const base = row => btoa(`${row.version}:${row.updatedAt}`);
+function autosave({ row, entry, draft }) {
+  row.version = ++entry.version;
+  row.updatedAt = `2026-01-01T00:00:0${row.version}.000Z`;
+  row.draftRevisionId = `saved-${row.version}`;
+  draft.baseRevision = base(row);
+}
 
 function fixture() {
   const connection = {
@@ -30,10 +38,10 @@ function fixture() {
   const field = { slug: "title", type: "string", label: "Title", required: true };
   const schema = { slug: "pages", titleField: "title", fields: [field] };
   const row = { id: entry.id, type: "pages", locale: "en", version: 5, liveRevisionId: "live", draftRevisionId: "saved",
-    data: { title: "Public name", summary: "Not selected" } };
+    updatedAt: "2026-01-01T00:00:05.000Z", data: { title: "Public name", summary: "Not selected" } };
   ctx.schema.getCollection = async () => schema;
   ctx.content = { get: async () => { state.reads++; return row; } };
-  const draft = { collection: "pages", entryId: entry.id, locale: "en", baseRevision: "base", fields: { title },
+  const draft = { collection: "pages", entryId: entry.id, locale: "en", baseRevision: base(row), fields: { title },
     fieldDefinitions: [{ ...field }] };
   const route = host.route({}, entry);
   route.ui.surface = "content-editor-panel";
@@ -51,9 +59,10 @@ function fixture() {
     const { action_id, value } = blocks.at(-1).elements[0];
     return invoke({ type: "block_action", action_id, value });
   };
-  const select = () => invoke({ type: "block_action", action_id: "select_title" });
-  const send = blocks => invoke({ type: "form_submit", action_id: blocks.find(b => b.type === "form").submit.action_id,
-    values: { instruction } });
+  const select = blocks => invoke({ type: "block_action", action_id: "select_title",
+    value: blocks?.flatMap(b => b.elements ?? []).find(b => b.action_id === "select_title")?.value });
+  const send = (blocks, text = instruction) => invoke({ type: "form_submit", action_id: formOf(blocks).submit.action_id,
+    block_id: formOf(blocks).block_id, values: { instruction: text } });
   const configure = patch => ctx.settings.compareAndSet("connection", "1", JSON.stringify({ ...connection, ...patch }));
   const switchModel = () => configure({ choices: connection.choices.map(c => ({ ...c, model: "fixture/other" })) });
   return { state, host, ctx, schema, row, draft, route, entry, invoke, load, click, select, send, configure, switchModel };
@@ -123,7 +132,10 @@ const changes = {
   type: fx => { fx.schema.fields[0].type = "portableText"; },
   saved: fx => { fx.row.draftRevisionId = "superseded"; },
   access: fx => { fx.ctx.content.get = async () => null; },
-  replacement: async fx => fx.click(await fx.load()),
+  replacement: async fx => fx.select(await fx.load()),
+  ambiguous: fx => { fx.schema.fields.push({ ...fx.schema.fields[0] }); },
+  rollback: fx => { fx.row.version = --fx.entry.version; fx.draft.baseRevision = base(fx.row); },
+  publication: fx => { autosave(fx); fx.row.liveRevisionId = "new-publication"; },
   expiry: fx => { [...fx.host.kv.values()][0].value.expires = 1; },
   storage: fx => { fx.ctx.kv.compareAndSet = async () => ({ applied: false }); },
 };
@@ -183,20 +195,108 @@ test("failed and uncertain title requests retain safe guidance without exposing 
   }
 });
 
-test("autosave explains an unsent reset and requires explicit fresh selection", async () => {
+test("autosaves re-render the same empty form shell; only an exact fresh snapshot can send once", async () => {
   const fx = fixture();
   const first = await fx.select();
-  await changes.version(fx);
-  const reset = await fx.load();
-  assert.match(JSON.stringify(reset), /Unsent form reset.*re-enter/);
-  assert.doesNotMatch(JSON.stringify(reset), /send_title|longest/);
-  const fresh = await fx.click(reset);
-  await fx.click(reset); // stale competing reselect
+  const shell = structuredClone(formOf(first));
+  delete shell.fields[0].initial_value;
+  const text = "  café 🌱  春 e\u0301   ";
+  for (let i = 0; i < 3; i++) {
+    autosave(fx);
+    const blocks = await fx.load();
+    assert.deepEqual(formOf(blocks), shell);
+    assert.ok(blocks[0].text.includes(`v${fx.row.version}`));
+    assert.doesNotMatch(JSON.stringify(blocks), /longest|clearer|initial_value/);
+  }
+  assert.equal(fx.state.calls.length, 0);
+  const other = await fx.load();
+  await Promise.all([fx.send(first, text), fx.send(other, text)]);
+  assert.deepEqual(fx.state.calls.map(c => JSON.parse(c.prompt)), [{ title, instruction: text }]);
+  assert.doesNotMatch(JSON.stringify([...fx.host.kv]), /longest|café|春/);
+});
+
+test("changed title requires fresh selection; review and reselection keep the form but rotate Send", async () => {
+  const fx = fixture();
+  const first = await fx.select();
+  fx.draft.fields.title += "!";
+  autosave(fx);
+  const review = await fx.send(first);
+  assert.match(JSON.stringify(review), /Title changed/);
+  assert.doesNotMatch(JSON.stringify(review), /longest|season|initial_value/);
+  assert.deepEqual(formOf(review), formOf(await fx.load()));
+  fx.draft.fields.title = title;
+  await fx.send(first); // undo cannot bypass review
+  fx.draft.fields.title = "A different day";
+  const fresh = await fx.select(review);
+  assert.ok(fresh.some(b => b.text === fx.draft.fields.title));
+  assert.equal(formOf(fresh).block_id, formOf(first).block_id);
+  assert.notEqual(formOf(fresh).submit.action_id, formOf(first).submit.action_id);
+  assert.ok(!("initial_value" in formOf(fresh).fields[0]));
+  await fx.select(review); // stale competing reselect
   await fx.click(first); // stale Discard
   await fx.send(first);
   assert.equal(fx.state.calls.length, 0);
   await fx.send(fresh);
-  assert.equal(fx.state.calls.length, 1);
+  assert.deepEqual(fx.state.calls.map(c => JSON.parse(c.prompt)), [{ title: "A different day", instruction }]);
+});
+
+test("loads and reselection fail closed on lost context; a new context cannot inherit a form key", async () => {
+  for (const name of ["site", "actor", "entry", "locale", "role", "promotion", "scope", "permission", "model", "schema", "access", "saved", "publication"]) {
+    const fx = fixture();
+    const form = await fx.select();
+    await changes[name](fx);
+    assert.ok(!formOf(await fx.load()), name);
+    assert.ok(!formOf(await fx.select(form)), name);
+    if (["site", "actor", "entry", "locale", "model"].includes(name)) {
+      const fresh = await fx.select();
+      assert.notEqual(formOf(fresh).block_id, formOf(form).block_id);
+      await fx.send(form);
+    }
+    assert.equal(fx.state.calls.length, 0, name);
+  }
+});
+
+test("reselection itself rechecks access and base; a further edit still needs another review", async () => {
+  for (const name of ["role", "permission", "model", "access", "revision", "publication", "schema"]) {
+    const fx = fixture();
+    const first = await fx.select();
+    await changes[name](fx);
+    assert.ok(!formOf(await fx.select(first)), name);
+    assert.equal(fx.state.calls.length, 0, name);
+  }
+  const fx = fixture();
+  const first = await fx.select();
+  fx.draft.fields.title += "!";
+  const next = await fx.select(first);
+  fx.draft.fields.title += "?";
+  assert.match(JSON.stringify(await fx.send(next)), /Title changed/);
+  assert.equal(fx.state.calls.length, 0);
+});
+
+test("invalid instructions keep an empty shell without echo or persistence", async () => {
+  const fx = fixture();
+  const first = await fx.select();
+  for (const text of ["", "   ", "Canary\nsecond line", "Canary".repeat(26)]) {
+    const view = await fx.send(first, text);
+    assert.equal(formOf(view).block_id, formOf(first).block_id);
+    assert.doesNotMatch(JSON.stringify([view, ...fx.host.kv]), /initial_value|Canary|longest/);
+  }
+  assert.equal(fx.state.calls.length, 0);
+});
+
+test("a stale base, wrong form, changed definition or extra value cannot ride a version bump", async () => {
+  for (const change of ["base", "block", "field", "extra"]) {
+    const fx = fixture();
+    const form = formOf(await fx.select());
+    const old = fx.draft.baseRevision;
+    autosave(fx);
+    if (change === "base") fx.draft.baseRevision = old;
+    if (change === "field") fx.draft.fieldDefinitions[0].required = false;
+    await fx.invoke({ type: "form_submit", action_id: form.submit.action_id,
+      block_id: change === "block" ? "other" : form.block_id,
+      values: { instruction, ...(change === "extra" ? { sibling: "unexpected" } : {}) } });
+    assert.equal(fx.state.calls.length, 0, change);
+  }
 });
 
 test("pending survives a competing panel; only the matching acknowledgment clears stale or uncertain delivery", async () => {
@@ -209,7 +309,7 @@ test("pending survives a competing panel; only the matching acknowledgment clear
     fx.state.during = () => { waiting.resolve(); return release.promise; };
     const sending = fx.send(form);
     await waiting.promise;
-    await changes.version(fx);
+    autosave(fx);
     for (const view of [await fx.load(), await fx.select(), await fx.click(form), await fx.send(form)]) {
       assert.match(JSON.stringify(view), /Request pending/);
       assert.doesNotMatch(JSON.stringify(view), /select_title|send_title|ack_title|longest/);

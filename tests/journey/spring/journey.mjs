@@ -88,7 +88,7 @@ await withStore(offline, async store => {
   assert.ok(!runtime.getPluginEditorExtension(store.pluginId, "panel", "pi-draft-assistant", key));
   assert.ok(!runtime.getPluginEditorExtension(store.pluginId, "panel", "pi-assistant", key).extension.draft);
   await versions(titles.saved);
-  const browser = await chromium.launch();
+  const browser = await chromium.launch({ args: ["--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND"] });
   const open = async user => {
     const page = await browser.newPage({ viewport: { width: 1366, height: 960 }, hasTouch: true });
     page.setDefaultTimeout(5000);
@@ -139,7 +139,9 @@ await withStore(offline, async store => {
     await title(page).fill("A changed title");
     await ask.fill(instruction);
     await send.tap();
-    await page.getByText(/Title or access changed/).waitFor();
+    await page.getByText(/Title changed/).waitFor();
+    assert.equal(await ask.inputValue(), instruction);
+    assert.equal(turns, 1);
     await shot(page, "05-stale-value", select);
     await title(page).fill(titles.typing);
     await select.tap();
@@ -148,6 +150,7 @@ await withStore(offline, async store => {
     await send.tap();
     await refused.waitFor();
     assert.equal(statuses.at(-1), 403);
+    assert.equal(await ask.count(), 0);
     await shot(page, "06-revoked", action("Retry"));
     actor.role = Role.EDITOR;
     await page.reload();
@@ -163,6 +166,7 @@ await withStore(offline, async store => {
     await send.click();
     await refused.waitFor();
     assert.equal(statuses.at(-1), 409);
+    assert.equal(await ask.count(), 0);
     await shot(page, "07-stale-version", action("Retry"));
     await other.close();
     await page.close();

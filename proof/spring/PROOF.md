@@ -3,10 +3,11 @@
 This is a **suggestion**, not an edit. In the editor sidebar for a saved
 Page, choose **Use current title**, review the snapshot and edit the
 instruction, then **Send**. Discard dismisses the result; it does not undo
-your typing. A refresh can reset an unsent form: select the current title
-again and re-enter the instruction. Another tab can replace an unsent form
-by explicitly reselecting. The panel needs an editor with a model selected, Pages enabled and
-site authority set to propose with approval. It accepts a nonblank,
+your typing. Keep typing during autosave. If the title changes, choose
+**Use current title** again and review the new snapshot. Reselecting keeps
+your words but does not send them. A full reload, closing the editor or
+losing access can clear the form. The panel needs an editor with a model
+selected, Pages enabled and site authority set to propose with approval. It accepts a nonblank,
 single-line `pages.title` string (up to 300 characters, no custom widget).
 It does not add a control to the title input itself.
 
@@ -20,7 +21,13 @@ The site needs a configured URL so Pi can bind a selection to that site.
   collection, entry ID, locale, base revision, invocation ID, entry version
   and authenticated caller context. Pi also uses existing schema and saved
   entry reads for checks. These reads are not field-projected by the host.
-- Send adds the instruction. The Worker receives the normal actor, binding,
+- An autosave refresh sends `panel_load`, not the form. Pi returns the
+  current version and model with the same Block Kit form key and field ID,
+  **no** initial value and **no** previous title. Stock EmDash 1.8.0 keeps
+  the mounted input in memory. There is no remote recovery or transfer of
+  words to a new tab. The first selection alone offers a preset.
+- Send adds the instruction, including spaces. Only a validated Send reaches
+  the model. The Worker receives the normal actor, binding,
   provider/model and request routing data. Model content is a fixed formatting
   instruction and JSON with only `title` and `instruction` (150-character
   instruction limit, 500 total serialized). No saved entry, other field,
@@ -29,7 +36,10 @@ The site needs a configured URL so Pi can bind a selection to that site.
 - The new path writes no raw draft, prompt or suggestion to logs, task history
   or the proposal ledger. Site-local KV holds one receipt per site URL,
   editor, Page and locale, keyed by a digest. A random ID, expiry and status
-  identify the request. Only an unsent selection also has a fingerprint.
+  identify the request. An unsent selection also has a form ID, version,
+  review flag when needed, and fingerprints for authority, revision and
+  selected field/value. Tabs share the selection, not the instruction.
+  Reselecting rotates the Send ID; a stale action cannot claim a newer one.
   Send conditionally replaces that selection with **pending** before dispatch.
   Only the matching pending revision can record an outcome. A reload checks
   current access and entry metadata before showing status, never an answer.
@@ -47,14 +57,15 @@ The site needs a configured URL so Pi can bind a selection to that site.
 
 Use Node 24.22.1, locked dependencies and the matching Playwright Chromium
 already installed. Run from the repository root. No live mode or provider
-setup is needed for this fixture.
+setup is needed for this fixture. Use a short local `TMPDIR` if the workerd
+socket path would exceed the platform limit.
 
 ```sh
 npm ci --offline --ignore-scripts --no-audit --no-fund
 bin/verify-pi quick
-(cd tests/journey && npm ci --offline --ignore-scripts --no-audit --no-fund && node spring/journey.mjs && node spring/autosave.mjs)
-(cd worker && npm ci --offline --ignore-scripts --no-audit --no-fund && node --test tests/tool-discovery.test.mjs tests/tool-execution.test.mjs)
-node tests/journey/tool-confirmation/journey.mjs
+(cd worker && npm ci --offline --ignore-scripts --no-audit --no-fund && npm test)
+(cd tests/journey && npm ci --offline --ignore-scripts --no-audit --no-fund && \
+  node spring/journey.mjs && node spring/continuity.mjs && node spring/autosave.mjs)
 ```
 
 The [journey](../../tests/journey/spring/journey.mjs) builds the packaged
@@ -68,8 +79,11 @@ independence remains a separate check.
 
 By default, masked screenshots, `result.json` and `first-publication.json` go to
 `tests/journey/runs/spring/`; the [autosave regression](../../tests/journey/spring/autosave.mjs)
-writes screenshots under `tests/journey/runs/spring-autosave/`. Each accepts
-an alternate output directory as its first argument. Keep screenshots local.
+writes screenshots under `tests/journey/runs/spring-autosave/`. The
+[continuity check](../../tests/journey/spring/continuity.mjs) writes masked
+screenshots and a filtered event trace under `tests/journey/runs/spring-continuity/`.
+Each accepts an alternate output directory as its first argument. Keep
+these files local.
 For a joint disposable replay, the optional callback to `seed(runtime,
 onFirstPublication)` in [site.mjs](../../tests/journey/spring/site.mjs)
 receives the exact collection, entry ID, locale and first publication revision
@@ -94,8 +108,8 @@ integration or edit authority comes from this reference.
   unsaved text and “Make this title clearer and more concise.” The response was **Spring
   in the city**. Replay made no second call. **Touch Discard**
   left the editor value unchanged. There was no patch, save or publish by Pi.
-- Native autosave PUTs started about **2,024 ms** and **2,019 ms** after the
-  two editors began filling the title, respectively. The first saved the
+- Native autosave PUTs started about **2 seconds** after the
+  two editors began filling the title. The first saved the
   editor’s text, not the suggestion. This fast control uses the preset and
   finishes the comparison before the first autosave.
 - **Changing the selected value** stopped Send. Downgrading
@@ -120,12 +134,26 @@ integration or edit authority comes from this reference.
 
 ## Autosave and reload regression
 
-In a separate installed AdminApp run, the editor selected the title by
-keyboard, typed a custom instruction and paused. At about 2 seconds EmDash
-autosaved and replaced the form. The host does not send unsent instructions
-on panel load. The panel explained the reset and offered **Use current
-title**. There were zero turns. Touch reselection captured the latest title;
-the editor had to re-enter the instruction.
+In Chromium, one title edit and two summary edits triggered three native
+autosaves. For each refresh the test typed into the focused input while the
+real panel response was in transit, then delivered it unchanged. The same
+visible DOM node, exact spaces, accented and decomposed text, emoji, focus
+and mid-string caret survived all three. The panel showed the current
+version without a stale title. No model call occurred until Send. The
+first Send gave the offline fixture exactly the selected title and words.
+
+A fourth save changed the title. Send stopped for review with the words
+still present. Reselection captured the changed title; only a separate
+Send dispatched it. A French Page, an actor switch and a new tab did not
+inherit the question. Two simultaneous tab submissions for one selection
+produced one turn and one answer. Across the run there were five explicit
+submissions and three turns. The browser request scan checked URLs, bodies
+and browser-exposed headers in memory. Only explicit submissions contained
+question markers; no raw requests were saved. The published data and live
+pointer stayed unchanged and the summary ended at its original value.
+
+The delayed-response run also checked a pause through autosave and touch
+Discard without sending. It then exercised these four deliveries:
 
 | 3.2-second fixture reply | Autosave during Send | Same request after autosave settled |
 | --- | --- | --- |
@@ -133,16 +161,15 @@ the editor had to re-enter the instruction.
 | Delivery uncertain | Provider warning survived the queued panel load | Same warning without a version change |
 
 All four notices survived a full reload. While each stable turn was
-pending, a second panel for the same editor used **Check status** by touch
-and then keyboard to see the outcome. Acknowledgment by touch or keyboard
-returned to selection. Four explicit Sends made exactly four fixture calls;
+pending, a second panel for the same editor reloaded and used **Check
+status** by touch and then keyboard to see the outcome. Acknowledgment by
+touch or keyboard returned to selection. Four explicit Sends made exactly four fixture calls;
 no automatic retries. The only three saves were the editor’s title changes.
 The editor value, saved title, untouched summary, live pointer and published
 data were checked after each turn and reload. No patch was returned.
 
-Quick passed 114 tests (74,812-byte backend). The independent discovery and
-execution suites passed 76 tests; the owner-confirmation browser journey
-passed ten cases. [Panel tests](../../tests/current-title.test.mjs) include
+Quick passed 121 tests (75,971-byte backend). The Worker suite passed
+167 tests. [Panel tests](../../tests/current-title.test.mjs) include
 concurrent Send, switched actor/site, stale schema, scope, revision, value,
 model and in-flight changes. Switching the selected model invalidated the
 old selection; a fresh Send went to the new fixture model. Tests also cover
@@ -158,11 +185,16 @@ file on GitHub because the proof directory is excluded from the package.
 
 In EmDash 1.8.0, `plugins/http-route-dispatch.ts` and `plugins/editor-draft.ts`
 validate editor requests against permissions, the canonical entry and field
-schema. Base revision checks are relaxed for open collaboration rooms. The
-plugin compares the host identity, site, actor, settings revision, collection
-slug, entry ID, locale, version, revision pointers, field definition and exact
-selected value. The sandbox schema projection lacks the immutable collection
-ID. The host supplies a request-time actor, not a live permission callback.
+schema. Pi checks the host snapshot’s base against the current row using
+1.8.0’s `encodeRev` format even when room dispatch relaxes that check.
+The plugin checks site, actor, role, settings revision, collection slug,
+entry ID, locale, field, author and publication identity. A newer version
+can pass **before** dispatch only when the fresh authorized snapshot has
+the exact selected definition and value. A saved row can contain the live
+title, so it is not a substitute for this snapshot. After dispatch any
+observed revision change withholds the answer.
+
+The sandbox schema projection lacks the immutable collection ID. The host supplies a request-time actor, not a live permission callback.
 Pi cannot re-read unsaved edits after dispatch or learn about a denied
 request that never reached it. The output is labeled **at Send**.
 

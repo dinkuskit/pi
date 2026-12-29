@@ -33,7 +33,9 @@ async function observe({ params, method, request, response, status }) {
       loads++;
       assert.ok(!input.draft);
     } else assert.deepEqual(Object.keys(input.draft.fields), ["title"]);
-    assert.ok(!(await response.json()).data.patch);
+    const { data } = await response.json();
+    assert.ok(!data.patch);
+    if (input.type === "panel_load" && expected) assert.ok(!JSON.stringify(data.blocks).includes(expected));
     trace(input.type);
   } else if (params.id && method === "PUT") {
     const body = await request.json();
@@ -45,7 +47,7 @@ async function observe({ params, method, request, response, status }) {
 }
 
 await withStore(turn, async ({ runtime }) => {
-  const browser = await chromium.launch();
+  const browser = await chromium.launch({ args: ["--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND"] });
   const open = async () => {
     const page = await browser.newPage({ viewport: { width: 1366, height: 1040 }, hasTouch: true });
     page.setDefaultTimeout(8000);
@@ -89,10 +91,13 @@ await withStore(turn, async ({ runtime }) => {
     await ask.fill(instruction);
     assert.equal(await ask.inputValue(), instruction);
     await shot(page, "typed", send);
-    await page.getByText(/Unsent form reset.*re-enter/).waitFor();
+    await page.getByText(/If the title changed/).waitFor();
     assert.equal(saves, 1);
+    assert.equal(await ask.inputValue(), instruction);
+    await shot(page, "retained", send);
+    await button(page, "Discard").tap();
+    await page.getByText("Discarded", { exact: true }).waitFor();
     assert.equal(await ask.count(), 0);
-    await shot(page, "reset", select);
     await check();
 
     for (uncertain of [false, true]) {
@@ -115,6 +120,9 @@ await withStore(turn, async ({ runtime }) => {
         let other;
         if (!race) {
           other = await open();
+          await other.getByText(/Request pending/).waitFor();
+          await other.reload();
+          await panel(other).press("Enter");
           await other.getByText(/Request pending/).waitFor();
           const refresh = button(other, "Check status");
           assert.equal(await button(other, "Use current title").count(), 0);

@@ -34,9 +34,10 @@ using it. Sending a prompt leaves the page untouched.
 In a saved Page’s editor sidebar, open **Change this… · Page title** and
 choose **Use current title**. Review the title and instruction, then **Send**.
 Compare the suggestion or **Discard** it. This panel cannot apply, save or
-publish. If EmDash autosave resets the form, select again and re-enter your
-instruction. If delivery is uncertain, check your provider before you
-acknowledge the warning and send another request. See [access, data shared and the offline
+publish. Keep typing while EmDash autosaves. Your instruction stays in this
+tab until Send; a reload loses it. If the title changes, choose **Use current
+title** again, review it, then **Send**. If delivery is uncertain, check your
+provider before you acknowledge the warning and send another request. See [access, data shared and the offline
 walkthrough](https://github.com/dinkuskit/pi/blob/main/proof/spring/PROOF.md).
 
 ## Review and execution
