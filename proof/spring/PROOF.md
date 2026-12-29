@@ -9,9 +9,7 @@ site authority set to propose with approval. It accepts a nonblank,
 single-line `pages.title` string (up to 300 characters, no custom widget).
 It does not add a control to the title input itself.
 
-| Before Send | One suggestion |
-| --- | --- |
-| ![Current title, disclosure and editable instruction](02-before.png) | ![Full comparison, no Apply button](03-after.png) |
+The site needs a configured URL so Pi can bind a selection to that site.
 
 ## What leaves the editor
 
@@ -60,7 +58,7 @@ provider, subscription or physical touchscreen was tested.** Provider
 independence remains a separate check.
 
 Full masked screenshots, `result.json` and `first-publication.json` go to
-`tests/journey/runs/spring/`. The screenshots here are crops from one run.
+`tests/journey/runs/spring/`. Keep the synthetic screenshots local.
 For a joint disposable replay, the optional callback to `seed(runtime,
 onFirstPublication)` in [site.mjs](../../tests/journey/spring/site.mjs)
 receives the exact collection, entry ID, locale and first publication revision
@@ -83,7 +81,7 @@ integration or edit authority comes from this reference.
   selection and Send produced one offline turn. At that instant the private
   draft was still **Spring: Studio proof**; the fixture required the exact
   unsaved text and “Shorten this for the cover”. The response was **Spring
-  in the city**. Replay made no second call. [Touch Discard](04-discard.png)
+  in the city**. Replay made no second call. **Touch Discard**
   left the editor value unchanged. There was no patch, save or publish by Pi.
 - Native autosave PUTs started about **2,021 ms** and **2,019 ms** after the
   two editors began filling the title, respectively. The first saved the
@@ -92,20 +90,22 @@ integration or edit authority comes from this reference.
   The test uses the preset and completes the unsaved comparison before the
   first autosave. Re-select after a refresh; the panel does not distinguish
   already-autosaved text from text still in the browser.
-- [Changing the selected value](05-stale-value.png) stopped Send. Downgrading
-  the fixture caller returned 403 and showed [read-only](06-read-only.png)
-  and [panel unavailable](06-revoked.png). After restoration and reload,
+- **Changing the selected value** stopped Send. Downgrading
+  the fixture caller returned 403 and showed **read-only**
+  and **panel unavailable**. After restoration and reload,
   a second Chromium editor used **Take over** and autosaved a different
   title. Sending the first editor’s old selection returned 409, displayed as
-  [panel unavailable](07-stale-version.png). Replaying the original old
+  **panel unavailable**. Replaying the original old
   request after restarting the runtime and workerd against the same store
   also returned 409. This last rejection was the host revision check, not
   evidence of a fresh permission check on an already-rendered suggestion.
 - Exhibitions was added **after** install. Real site MCP
   `schema_list_collections`, `schema_get_collection` and `content_list`
   distinguished the collections and their IDs; a list without content scope
-  was denied. A [fixture-only chooser](08-which.png) asked which cover,
-  including the Page and Gallery cover sharing `spring-issue`, plus Poster.
+  was denied. A **fixture-only chooser** offered two Exhibition entries,
+  Gallery cover and Poster. The Page and Gallery cover shared the slug
+  `spring-issue`. This checks entry navigation only. It does not test
+  choosing between two image fields on the same Exhibition.
   Explicit selection opened Gallery cover in the normal collection/ID editor.
   The general Pi panel reported the disabled collection. Neither draft panel
   mounted there. This is not a new MCP client or chooser in the plugin.
