@@ -651,15 +651,11 @@ test("restarts actual Worker after completed read and completes same submission 
   assert.deepEqual(fetchedResult.body.target, site.baseTarget);
   await assertDeniedMatrix(resultPayload);
 
-  // Separated from shared /pi and /auth/status surfaces.
+  // The shared /pi surface must not expose a private read task.
   const piList = await instance.piCall({ action: "list" });
   assert.equal(piList.status, 200);
   assert.equal(piList.body.ok, true);
   assert.doesNotMatch(JSON.stringify(piList.body), /2020-02-14|predates|rt_/);
-  const authStatus = await (await instance.mf.dispatchFetch("https://worker.invalid/auth/status", {
-    headers: { authorization: `Bearer ${WORKER_TOKEN}` },
-  })).json();
-  assert.equal(authStatus.ok, true);
 
   assert.equal((await instance.piCall({ action: "logout", revision: grant.revision })).body.ok, true);
   for (const payload of [repeatStart, resumeBase, resultPayload, { ...resultPayload, action: "status" }]) {

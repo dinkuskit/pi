@@ -65,6 +65,31 @@ test("the bundled Worker refuses missing and wrong site authentication", async t
   }
 });
 
+test("the bundled Worker checks the site bearer before health and retired routes", async t => {
+  const { mf } = worker(t, () => assert.fail("no provider call expected"));
+  for (const [method, path, expected] of [
+    ["GET", "/health", 200],
+    ["GET", "/auth/status", 404],
+    ["POST", "/auth/store", 404],
+    ["POST", "/turn", 404],
+    ["GET", "/unknown", 404],
+  ]) {
+    const url = "https://example.test" + path;
+    const anonymous = await mf.dispatchFetch(url, { method });
+    assert.equal(anonymous.status, 401, path);
+    await anonymous.body?.cancel();
+    const authorized = await mf.dispatchFetch(url, {
+      method, headers: { authorization: "Bearer sample" },
+    });
+    assert.equal(authorized.status, expected, path);
+    if (path === "/health") {
+      assert.deepEqual(await authorized.json(), { ok: true, service: config.name });
+    } else {
+      await authorized.body?.cancel();
+    }
+  }
+});
+
 test("native xAI login, scoped status, restart and logout use only synthetic transport", async t => {
   const phases = [];
   const transport = req => {
