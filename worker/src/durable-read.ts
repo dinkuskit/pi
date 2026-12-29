@@ -119,9 +119,10 @@ type ActiveInvocation = {
   signal: AbortSignal;
 };
 
-type SiteReadResult =
-  | { ok: true; value: string }
-  | { ok: false; status: 403 | 409; code: "FORBIDDEN" | "STALE_TARGET" };
+type SiteErrorCode = "FORBIDDEN" | "STALE_TARGET" | "MISSING_FIELD";
+type SiteErrorResult = { ok: false; status: 403 | 409 | 422; code: SiteErrorCode };
+type SiteAuthResult = { ok: true } | SiteErrorResult;
+type SiteReadResult = { ok: true; value: string } | SiteErrorResult;
 
 const ReadTaskIndexDoc = defineDoc<ReadTaskIndex>({
   kind: "emdash.read_task_index",
@@ -305,14 +306,17 @@ function createSiteAuthority(env: DurableReadEnv) {
         target: ReadTarget;
       },
       signal?: AbortSignal,
-    ): Promise<boolean> {
+    ): Promise<SiteAuthResult> {
       try {
         const res = await post("/authorize", input, signal);
-        if (res.status !== 200) return false;
+        if (res.status === 409) return { ok: false, status: 409, code: "STALE_TARGET" };
+        if (res.status === 422) return { ok: false, status: 422, code: "MISSING_FIELD" };
+        if (res.status !== 200) return { ok: false, status: 403, code: "FORBIDDEN" };
         const body = (await res.json()) as unknown;
-        return isPlainRecord(body) && body.ok === true;
+        if (isPlainRecord(body) && body.ok === true) return { ok: true };
+        return { ok: false, status: 403, code: "FORBIDDEN" };
       } catch {
-        return false;
+        return { ok: false, status: 403, code: "FORBIDDEN" };
       }
     },
 
@@ -328,6 +332,7 @@ function createSiteAuthority(env: DurableReadEnv) {
       try {
         const res = await post("/read-field", input, signal);
         if (res.status === 409) return { ok: false, status: 409, code: "STALE_TARGET" };
+        if (res.status === 422) return { ok: false, status: 422, code: "MISSING_FIELD" };
         if (res.status !== 200) return { ok: false, status: 403, code: "FORBIDDEN" };
         const body = (await res.json()) as unknown;
         if (!isPlainRecord(body) || body.ok !== true) {
@@ -469,7 +474,7 @@ export class DurableReadManager {
             await api.commit(async tx => {
               const state = await tx.doc(ReadTaskDoc, api.conversationId);
               state.errorCode = result.code;
-              state.status = result.code === "STALE_TARGET" ? "stale" : "denied";
+              state.status = result.code === "STALE_TARGET" ? "stale" : result.code === "MISSING_FIELD" ? "failed" : "denied";
             }, context);
             return {
               isError: true,
@@ -544,25 +549,24 @@ export class DurableReadManager {
               return;
             }
             const current = this.activeFor(doc, runtime.conversationId);
-            const authorized =
-              !!site &&
-              !!doc &&
-              !!current &&
-              (await site.authorize(
-                {
-                  site: doc.site,
-                  actor: doc.actor,
-                  phase: "after_tool",
-                  selectionToken: current.selectionToken,
-                  target: doc.target,
-                },
-                current.signal,
-              ));
-            if (!authorized) {
+            const auth: SiteAuthResult =
+              site && doc && current
+                ? await site.authorize(
+                    {
+                      site: doc.site,
+                      actor: doc.actor,
+                      phase: "after_tool",
+                      selectionToken: current.selectionToken,
+                      target: doc.target,
+                    },
+                    current.signal,
+                  )
+                : { ok: false, status: 403, code: "FORBIDDEN" };
+            if (!auth.ok) {
               await runtime.commit(async tx => {
                 const state = await tx.doc(ReadTaskDoc, runtime.conversationId);
-                state.errorCode = "FORBIDDEN";
-                state.status = "denied";
+                state.errorCode = auth.code;
+                state.status = auth.code === "STALE_TARGET" ? "stale" : auth.code === "MISSING_FIELD" ? "failed" : "denied";
                 return {
                   status: "terminal",
                   outcome: { status: "completed", result: { terminate: true } },
@@ -627,7 +631,16 @@ export class DurableReadManager {
                 },
                 current.signal,
               );
-              if (!allowed) return { block: "Authorization denied." };
+              if (!allowed.ok) {
+                if (allowed.code !== "FORBIDDEN") {
+                  await api.commit(async tx => {
+                    const state = await tx.doc(ReadTaskDoc, api.conversationId);
+                    state.errorCode = allowed.code;
+                    state.status = allowed.code === "STALE_TARGET" ? "stale" : "failed";
+                  }, context);
+                }
+                return { block: "Authorization denied." };
+              }
               return undefined;
             },
           }),
@@ -792,9 +805,15 @@ export class DurableReadManager {
       { site: doc.site, actor: doc.actor, phase, selectionToken, target: doc.target },
       signal,
     );
-    if (!(await authorize(phase)) ||
-        (phase === "resume" && doc.status === "done" && !(await authorize("result")))) {
-      return jsonResponse({ ok: false, error: "FORBIDDEN" }, 403);
+    const auth = await authorize(phase);
+    if (!auth.ok) {
+      return jsonResponse({ ok: false, error: auth.code }, auth.status);
+    }
+    if (phase === "resume" && doc.status === "done") {
+      const resultAuth = await authorize("result");
+      if (!resultAuth.ok) {
+        return jsonResponse({ ok: false, error: resultAuth.code }, resultAuth.status);
+      }
     }
     const native = await this.getNative();
     const resolved = await native.resolveGrant({ binding: doc.binding, actor: doc.actor, ...doc.grant, signal });
@@ -917,7 +936,7 @@ export class DurableReadManager {
       },
       signal,
     );
-    if (!authorized) return jsonResponse({ ok: false, error: "FORBIDDEN" }, 403);
+    if (!authorized.ok) return jsonResponse({ ok: false, error: authorized.code }, authorized.status);
 
     return this.enqueue(async waited => {
       if (signal.aborted) return jsonResponse({ ok: false, error: "TIMEOUT" }, 408);
@@ -964,7 +983,7 @@ export class DurableReadManager {
           },
           signal,
         );
-        if (!stillAuthorized) return jsonResponse({ ok: false, error: "FORBIDDEN" }, 403);
+        if (!stillAuthorized.ok) return jsonResponse({ ok: false, error: stillAuthorized.code }, stillAuthorized.status);
       }
 
       const native = await this.getNative();
@@ -1154,6 +1173,7 @@ export class DurableReadManager {
 
       if (doc.status === "denied") return jsonResponse({ ok: false, error: "FORBIDDEN" }, 403);
       if (doc.status === "stale") return jsonResponse({ ok: false, error: "STALE_TARGET" }, 409);
+      if (doc.errorCode === "MISSING_FIELD") return jsonResponse({ ok: false, error: "MISSING_FIELD" }, 422);
       if (doc.status === "failed") return jsonResponse({ ok: false, error: "TASK_FAILED" }, 502);
 
       const submission = await harness.submission(doc.submissionId, BACKGROUND_CONTEXT);
@@ -1228,6 +1248,9 @@ export class DurableReadManager {
     if (doc.errorCode === "STALE_TARGET") {
       return jsonResponse({ ok: false, error: "STALE_TARGET" }, 409);
     }
+    if (doc.errorCode === "MISSING_FIELD") {
+      return jsonResponse({ ok: false, error: "MISSING_FIELD" }, 422);
+    }
     if (doc.errorCode === "EXPIRED") {
       return jsonResponse({ ok: false, error: "EXPIRED" }, 403);
     }
@@ -1267,10 +1290,26 @@ export class DurableReadManager {
     const access = await this.checkTaskAccess(doc, identity.selectionToken, "result", signal);
     if (access instanceof Response) {
       const expired = Date.now() >= doc.expiresAt;
+      const status =
+        access.status === 409
+          ? "stale"
+          : access.status === 422
+            ? "failed"
+            : expired
+              ? "expired"
+              : "denied";
+      const errorCode =
+        access.status === 409
+          ? "STALE_TARGET"
+          : access.status === 422
+            ? "MISSING_FIELD"
+            : expired
+              ? "EXPIRED"
+              : "FORBIDDEN";
       await conversation.commit(async tx => {
         const state = await tx.doc(ReadTaskDoc, conversationId);
-        state.status = expired ? "expired" : "denied";
-        state.errorCode = expired ? "EXPIRED" : "FORBIDDEN";
+        state.status = status;
+        state.errorCode = errorCode;
       }, BACKGROUND_CONTEXT);
       return access;
     }
