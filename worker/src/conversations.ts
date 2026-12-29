@@ -165,6 +165,7 @@ export interface ConversationsOptions {
   resolveModels?: (input: GrantResolveInput) => Promise<GrantResolveResult>;
   docsFetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   now?: () => number;
+  scheduleAlarm?: () => Promise<void>;
   onAfterPendingReceipt?: (info: { requestId: string; conversationId: string }) => void | Promise<void>;
 }
 
@@ -212,6 +213,16 @@ type ReceiptRow = {
   created_at: number;
   updated_at: number;
   expires_at: number;
+};
+
+type ConsumedRequestRow = {
+  consumed_key: string;
+  request_id: string;
+  site_scope: string;
+  actor_id: string;
+  conversation_id: string;
+  state: ReceiptState;
+  consumed_at: number;
 };
 
 type MessageRow = {
@@ -365,6 +376,7 @@ export class ConversationsManager {
   private readonly resolveModelsFn?: (input: GrantResolveInput) => Promise<GrantResolveResult>;
   private readonly docsFetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   private readonly now: () => number;
+  private readonly scheduleAlarm?: () => Promise<void>;
   private readonly onAfterPendingReceipt?: (info: { requestId: string; conversationId: string }) => void | Promise<void>;
 
   private readonly emptyModels: Models;
@@ -389,6 +401,7 @@ export class ConversationsManager {
     this.resolveModelsFn = options.resolveModels;
     this.docsFetch = options.docsFetch;
     this.now = options.now ?? (() => Date.now());
+    this.scheduleAlarm = options.scheduleAlarm;
     this.onAfterPendingReceipt = options.onAfterPendingReceipt;
     this.emptyModels = createModels();
     this.registry = createRegistry();
@@ -467,6 +480,25 @@ export class ConversationsManager {
     this.exec(`
       CREATE INDEX IF NOT EXISTS pi_conv_receipts_expires_idx
       ON pi_conv_receipts (expires_at)
+    `);
+    // Durable consumed-request markers retained independently of receipt TTL
+    // expiry and conversation deletion so consumed requestIds can NEVER replay
+    // across expiry, status pruning, conversation deletion, or another thread.
+    // Strictly metadata only — NEVER stores prompt, draft, or reply text.
+    this.exec(`
+      CREATE TABLE IF NOT EXISTS pi_conv_consumed_requests (
+        consumed_key TEXT PRIMARY KEY,
+        request_id TEXT NOT NULL,
+        site_scope TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('pending', 'completed', 'failed', 'uncertain')),
+        consumed_at INTEGER NOT NULL
+      )
+    `);
+    this.exec(`
+      CREATE INDEX IF NOT EXISTS pi_conv_consumed_owner_idx
+      ON pi_conv_consumed_requests (site_scope, actor_id, request_id)
     `);
     this.exec(`
       CREATE TABLE IF NOT EXISTS pi_conv_policies (
@@ -811,8 +843,9 @@ export class ConversationsManager {
                 current.identity.siteScope,
                 current.identity.actorId,
               );
-              // Re-discover live tools from the site to verify the tool is still
-              // installed, enabled, consented, and unchanged in safety annotations.
+              // Re-discover live tools AND site-owned effect grants from the site
+              // to verify the tool is still installed, enabled, and explicitly
+              // authorized by the site effect contract under current policy.
               let liveToolEntry:
                 | { tool: import("./tool-discovery").Tool; plugin: string; effect: "read" | "suggest" }
                 | undefined;
@@ -845,8 +878,10 @@ export class ConversationsManager {
                 return { isError: true, output: [{ type: "text", text: "Tool unavailable or denied." }] };
               }
 
-              // Re-evaluate policy explicitly against the freshly discovered tool.
-              const decision = evaluateToolPolicy(liveToolEntry.tool, livePolicy);
+              // Re-evaluate policy explicitly against the site-verified effect.
+              const decision = evaluateToolPolicy(liveToolEntry.tool, livePolicy, {
+                [liveToolEntry.tool.name]: liveToolEntry.effect,
+              });
               if (!decision.allowed) {
                 current.toolCalls.push({
                   tool: toolName,
@@ -944,7 +979,9 @@ export class ConversationsManager {
             if (!liveEntry) {
               return { block: "Tool not permitted." };
             }
-            const decision = evaluateToolPolicy(liveEntry.tool, livePolicy);
+            const decision = evaluateToolPolicy(liveEntry.tool, livePolicy, {
+              [liveEntry.tool.name]: liveEntry.effect,
+            });
             if (!decision.allowed) {
               return { block: "Tool blocked by policy." };
             }
@@ -1037,6 +1074,61 @@ export class ConversationsManager {
     };
   }
 
+  private async syncReceiptAlarm(): Promise<void> {
+    if (this.scheduleAlarm) {
+      await this.scheduleAlarm();
+      return;
+    }
+    const storage = this.ctx.storage as unknown as {
+      getAlarm?: () => Promise<number | null>;
+      setAlarm?: (scheduledTime: number) => Promise<void>;
+      deleteAlarm?: () => Promise<void>;
+    };
+    if (typeof storage.setAlarm !== "function" || typeof storage.deleteAlarm !== "function") return;
+    const rows = this.exec("SELECT MIN(expires_at) AS next_at FROM pi_conv_receipts");
+    const nextAt = rows[0]?.next_at;
+    let target = typeof nextAt === "number" && Number.isFinite(nextAt) ? nextAt : undefined;
+    if (typeof storage.getAlarm === "function") {
+      const existing = await storage.getAlarm();
+      if (typeof existing === "number" && Number.isFinite(existing) && existing > this.now()) {
+        target = target === undefined ? existing : Math.min(existing, target);
+      }
+    }
+    if (target === undefined) await storage.deleteAlarm();
+    else await storage.setAlarm(target);
+  }
+
+  private async loadDiscoveredPluginsForNavigation(
+    identity: SiteMcpIdentity,
+    hasHints: boolean,
+    signal: AbortSignal,
+  ): Promise<ReadonlySet<string> | undefined> {
+    if (!hasHints || !this.siteMcp) return undefined;
+    try {
+      const { effective: policy } = this.getPolicies(identity.siteScope, identity.actorId);
+      const discovery = await discoverScopedTools(this.siteMcp, identity, policy, signal);
+      return discovery.discoveredPluginSlugs;
+    } catch {
+      return new Set<string>();
+    }
+  }
+
+  private lookupConsumedRequest(
+    siteScope: string,
+    actorId: string,
+    requestId: string,
+  ): ConsumedRequestRow | undefined {
+    const rows = this.exec(
+      `SELECT consumed_key, request_id, site_scope, actor_id, conversation_id, state, consumed_at
+       FROM pi_conv_consumed_requests
+       WHERE site_scope = ? AND actor_id = ? AND request_id = ?`,
+      siteScope,
+      actorId,
+      requestId,
+    );
+    return rows[0] as unknown as ConsumedRequestRow | undefined;
+  }
+
   private loadAndReconcileReceipt(
     siteScope: string,
     actorId: string,
@@ -1069,6 +1161,12 @@ export class ConversationsManager {
          SET state = 'uncertain', error_code = 'INTERRUPTED', updated_at = ?
          WHERE receipt_key = ? AND state = 'pending'`,
         now,
+        row.receipt_key,
+      );
+      this.exec(
+        `UPDATE pi_conv_consumed_requests
+         SET state = 'uncertain'
+         WHERE consumed_key = ? AND state = 'pending'`,
         row.receipt_key,
       );
       row.state = "uncertain";
@@ -1241,18 +1339,9 @@ export class ConversationsManager {
     ) as unknown as MessageRow[];
 
     // Only run live discovery for re-verifying navigation hints if any stored message has hints.
-    const hasHints = msgRows.some(m => m.navigation_json && m.navigation_json !== "[]");
-    let discoveredPluginSlugs: ReadonlySet<string> | undefined;
+    const hasHints = msgRows.some(m => Boolean(m.navigation_json && m.navigation_json !== "[]"));
     const signal = AbortSignal.timeout(10_000);
-    if (hasHints && this.siteMcp) {
-      try {
-        const { effective: policy } = this.getPolicies(identity.siteScope, identity.actorId);
-        const discovery = await discoverScopedTools(this.siteMcp, identity, policy, signal);
-        discoveredPluginSlugs = discovery.discoveredPluginSlugs;
-      } catch {
-        discoveredPluginSlugs = new Set<string>();
-      }
-    }
+    const discoveredPluginSlugs = await this.loadDiscoveredPluginsForNavigation(identity, hasHints, signal);
 
     const messages: ConversationMessageView[] = [];
     for (const msgRow of msgRows) {
@@ -1431,6 +1520,7 @@ export class ConversationsManager {
         grantsExecution: false,
         policy,
         plugins: [],
+        discoveredTools: [],
       });
     }
 
@@ -1444,6 +1534,7 @@ export class ConversationsManager {
         grantsExecution: false,
         policy,
         plugins: discovery.plugins,
+        discoveredTools: discovery.discoveredTools,
       });
     } catch {
       return jsonResponse({ ok: false, error: "DISCOVERY_FAILED" }, 502);
@@ -1457,9 +1548,13 @@ export class ConversationsManager {
     }
     const found = this.loadAndReconcileReceipt(identity.siteScope, identity.actorId, requestId);
     if (found.status === "missing") {
+      if (this.lookupConsumedRequest(identity.siteScope, identity.actorId, requestId)) {
+        return jsonResponse({ ok: false, error: "RECEIPT_EXPIRED" }, 404);
+      }
       return jsonResponse({ ok: false, error: "RECEIPT_NOT_FOUND" }, 404);
     }
     if (found.status === "expired") {
+      await this.syncReceiptAlarm();
       return jsonResponse({ ok: false, error: "RECEIPT_EXPIRED" }, 404);
     }
     // Status returns ONLY status metadata — never prompt, draft, or reply text.
@@ -1482,9 +1577,13 @@ export class ConversationsManager {
 
     const found = this.loadAndReconcileReceipt(identity.siteScope, identity.actorId, requestId);
     if (found.status === "missing") {
+      if (this.lookupConsumedRequest(identity.siteScope, identity.actorId, requestId)) {
+        return jsonResponse({ ok: false, error: "RECEIPT_EXPIRED" }, 404);
+      }
       return jsonResponse({ ok: false, error: "RECEIPT_NOT_FOUND" }, 404);
     }
     if (found.status === "expired") {
+      await this.syncReceiptAlarm();
       return jsonResponse({ ok: false, error: "RECEIPT_EXPIRED" }, 404);
     }
     if (body.conversationId !== undefined && found.row.conversation_id !== body.conversationId) {
@@ -1506,17 +1605,9 @@ export class ConversationsManager {
       ) as unknown as MessageRow[];
       const msgRow = msgRows[0];
       if (msgRow) {
-        let discoveredPluginSlugs: ReadonlySet<string> | undefined;
         const signal = AbortSignal.timeout(10_000);
-        if (msgRow.navigation_json && msgRow.navigation_json !== "[]" && this.siteMcp) {
-          try {
-            const { effective: policy } = this.getPolicies(identity.siteScope, identity.actorId);
-            const discovery = await discoverScopedTools(this.siteMcp, identity, policy, signal);
-            discoveredPluginSlugs = discovery.discoveredPluginSlugs;
-          } catch {
-            discoveredPluginSlugs = new Set<string>();
-          }
-        }
+        const hasHints = Boolean(msgRow.navigation_json && msgRow.navigation_json !== "[]");
+        const discoveredPluginSlugs = await this.loadDiscoveredPluginsForNavigation(identity, hasHints, signal);
         message = await this.formatMessageRow(msgRow, identity, discoveredPluginSlugs, signal);
       }
     }
@@ -1601,25 +1692,6 @@ export class ConversationsManager {
 
       // Idempotency check BEFORE any model call, tool call, or write.
       const existing = this.loadAndReconcileReceipt(identity.siteScope, identity.actorId, requestId);
-      if (existing.status === "expired") {
-        // Belt-and-suspenders: never replay even if receipt TTL expired.
-        const existingMsg = this.exec(
-          `SELECT message_id FROM pi_conv_messages
-           WHERE conversation_id = ? AND site_scope = ? AND actor_id = ? AND request_id = ? AND role = 'assistant'
-           LIMIT 1`,
-          conversationId,
-          identity.siteScope,
-          identity.actorId,
-          requestId,
-        );
-        return jsonResponse(
-          {
-            ok: false,
-            error: existingMsg.length > 0 ? "REQUEST_ALREADY_COMPLETED" : "RECEIPT_EXPIRED",
-          },
-          409,
-        );
-      }
 
       if (existing.status === "active") {
         if (existing.row.conversation_id !== conversationId) {
@@ -1639,7 +1711,13 @@ export class ConversationsManager {
             identity.actorId,
           ) as unknown as MessageRow[];
           if (msgRows[0]) {
-            message = await this.formatMessageRow(msgRows[0], identity, undefined, deadline.signal);
+            const hasHints = Boolean(msgRows[0].navigation_json && msgRows[0].navigation_json !== "[]");
+            const discoveredPluginSlugs = await this.loadDiscoveredPluginsForNavigation(
+              identity,
+              hasHints,
+              deadline.signal,
+            );
+            message = await this.formatMessageRow(msgRows[0], identity, discoveredPluginSlugs, deadline.signal);
           }
         }
         return jsonResponse({
@@ -1650,18 +1728,35 @@ export class ConversationsManager {
         });
       }
 
-      // Also check message history in case an older expired receipt was pruned earlier.
-      const completedMsg = this.exec(
-        `SELECT message_id FROM pi_conv_messages
-         WHERE conversation_id = ? AND site_scope = ? AND actor_id = ? AND request_id = ? AND role = 'assistant'
-         LIMIT 1`,
-        conversationId,
-        identity.siteScope,
-        identity.actorId,
-        requestId,
-      );
-      if (completedMsg.length > 0) {
-        return jsonResponse({ ok: false, error: "REQUEST_ALREADY_COMPLETED" }, 409);
+      // Durable consumed-request check (retained independently of receipt TTL
+      // expiry, status pruning, and conversation deletion): guarantees a
+      // consumed requestId can NEVER replay in this or any other conversation.
+      const consumed = this.lookupConsumedRequest(identity.siteScope, identity.actorId, requestId);
+      if (consumed) {
+        if (consumed.conversation_id !== conversationId) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: "CONVERSATION_MISMATCH",
+              alreadyConsumed: true,
+              state: consumed.state,
+            },
+            409,
+          );
+        }
+        return jsonResponse(
+          {
+            ok: false,
+            error: consumed.state === "completed" ? "REQUEST_ALREADY_COMPLETED" : "REQUEST_ALREADY_CONSUMED",
+            alreadyConsumed: true,
+            state: consumed.state,
+          },
+          409,
+        );
+      }
+
+      if (existing.status === "expired") {
+        return jsonResponse({ ok: false, error: "RECEIPT_EXPIRED" }, 409);
       }
 
       if (deadline.signal.aborted) {
@@ -1687,8 +1782,9 @@ export class ConversationsManager {
       const now = this.now();
       const expiresAt = now + receiptTtlMs;
 
-      // Persist short-lived status receipt BEFORE crossing model or tool boundary.
-      // Contains ZERO prompt, draft, or reply text.
+      // Persist short-lived status receipt AND durable consumed-request marker
+      // BEFORE crossing model or tool boundary. Contains ZERO prompt, draft, or
+      // reply text.
       this.exec(
         `INSERT INTO pi_conv_receipts
           (receipt_key, request_id, conversation_id, site_scope, actor_id,
@@ -1703,6 +1799,18 @@ export class ConversationsManager {
         now,
         expiresAt,
       );
+      this.exec(
+        `INSERT INTO pi_conv_consumed_requests
+          (consumed_key, request_id, site_scope, actor_id, conversation_id, state, consumed_at)
+         VALUES (?, ?, ?, ?, ?, 'pending', ?)`,
+        receiptKey,
+        requestId,
+        identity.siteScope,
+        identity.actorId,
+        conversationId,
+        now,
+      );
+      await this.syncReceiptAlarm();
       this.inFlight.add(receiptKey);
 
       try {
@@ -1884,6 +1992,12 @@ export class ConversationsManager {
           completedAt,
           receiptKey,
         );
+        this.exec(
+          `UPDATE pi_conv_consumed_requests
+           SET state = 'completed'
+           WHERE consumed_key = ?`,
+          receiptKey,
+        );
 
         const receipt: RecoveryReceiptView = {
           requestId,
@@ -1946,6 +2060,12 @@ export class ConversationsManager {
       now,
       receiptKey,
     );
+    this.exec(
+      `UPDATE pi_conv_consumed_requests
+       SET state = 'failed'
+       WHERE consumed_key = ?`,
+      receiptKey,
+    );
     const rows = this.exec(
       `SELECT receipt_key, request_id, conversation_id, site_scope, actor_id,
               state, error_code, assistant_message_id, created_at, updated_at, expires_at
@@ -1963,6 +2083,12 @@ export class ConversationsManager {
        WHERE receipt_key = ?`,
       errorCode,
       now,
+      receiptKey,
+    );
+    this.exec(
+      `UPDATE pi_conv_consumed_requests
+       SET state = 'uncertain'
+       WHERE consumed_key = ?`,
       receiptKey,
     );
     const rows = this.exec(

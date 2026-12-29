@@ -200,15 +200,27 @@ test("bundled Miniflare SQLite DO: live stock EmDash 1.8.0 MCP tools, progressiv
   const modelCalls = [];
   const mcpCalls = [];
   let modelRound = 0;
+  let currentNoteRevision = "r1";
 
   // Bridge Miniflare EMDASH_SITE Service Binding directly to real stock EmDash 1.8.0 MCP.
   const siteFetch = async request => {
     const url = new URL(request.url);
     const siteScope = request.headers.get("x-emdash-site-scope");
     const actorId = request.headers.get("x-emdash-actor-id");
+    if (url.pathname === "/_emdash/api/pi/tool-effects") {
+      if (siteScope !== SITE_A || actorId !== ACTOR_A) {
+        return Response.json({ ok: false, error: "FORBIDDEN" }, { status: 403 });
+      }
+      // Site-owned effect contract (independent of plugin MCP hints).
+      return Response.json({ ok: true, effects: { "studio-notes__read_note": "read" } });
+    }
     if (url.pathname === "/_emdash/api/pi/verify-navigation") {
       if (siteScope !== SITE_A || actorId !== ACTOR_A) {
         return Response.json({ ok: false, reason: "access_denied" }, { status: 403 });
+      }
+      const body = await request.json();
+      if (body?.hint?.target?.revision && body.hint.target.revision !== currentNoteRevision) {
+        return Response.json({ ok: false, reason: "revision_changed" }, { status: 409 });
       }
       return Response.json({ ok: true });
     }
@@ -406,7 +418,21 @@ test("bundled Miniflare SQLite DO: live stock EmDash 1.8.0 MCP tools, progressiv
       404,
     );
 
-    // Short TTL receipt expires cleanly in real Miniflare DO.
+    // When the live record revision advances (r1 -> r2), get/recover downgrades the stored navigation hint to a plain-text fallback!
+    currentNoteRevision = "r2";
+    const staleGet = await w.post("/conversations", {
+      action: "get",
+      siteScope: SITE_A,
+      actorId: ACTOR_A,
+      conversationId: convId,
+    });
+    assert.equal(staleGet.status, 200);
+    const staleAssistant = staleGet.json.messages.find(m => m.role === "assistant");
+    assert.equal(staleAssistant.navigationHints, undefined);
+    assert.ok(staleAssistant.navigationFallbacks.some(f => f.supported === false && f.reason === "revision_changed"));
+    currentNoteRevision = "r1";
+
+    // Short TTL receipt expires cleanly in real Miniflare DO, and consumed requestId STILL cannot replay in a second conversation!
     await w.mf.dispose();
     w = startWorker({
       dataDir,
@@ -434,6 +460,27 @@ test("bundled Miniflare SQLite DO: live stock EmDash 1.8.0 MCP tools, progressiv
     });
     assert.equal(expired.status, 404);
     assert.equal(expired.json.error, "RECEIPT_EXPIRED");
+
+    // Create a second conversation B and attempt to reuse expired+pruned req-short-ttl -> MUST NOT replay!
+    const convB = await w.post("/conversations", {
+      action: "create",
+      siteScope: SITE_A,
+      actorId: ACTOR_A,
+      title: "Second Conv",
+    });
+    const replayInB = await w.post("/conversations", {
+      action: "send",
+      siteScope: SITE_A,
+      actorId: ACTOR_A,
+      conversationId: convB.json.conversation.id,
+      requestId: "req-short-ttl",
+      binding: BINDING,
+      grant,
+      prompt: "Attempt cross-conversation replay after receipt expiry",
+    });
+    assert.equal(replayInB.status, 409);
+    assert.equal(replayInB.json.error, "CONVERSATION_MISMATCH");
+    assert.equal(replayInB.json.alreadyConsumed, true);
 
     // Deleting the conversation removes it cleanly without modifying the EmDash note.
     const deleted = await w.post("/conversations", {

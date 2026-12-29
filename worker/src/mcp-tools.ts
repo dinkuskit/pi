@@ -1,18 +1,25 @@
 /**
- * Live MCP tool discovery, per-plugin merchant access controls, progressive
- * disclosure summaries, and read-only view-navigation hint verification.
+ * Live MCP tool discovery, site-owned effect verification, per-plugin merchant
+ * access controls, progressive disclosure summaries, and fail-closed read-only
+ * view-navigation hint verification.
  *
  * Architectural invariants:
  * - Zero plugin-specific code or hardcoded plugin names. All plugins are
  *   discovered dynamically from the site's permissioned MCP endpoint via
  *   `discoverTools()`.
- * - Discovery alone grants ZERO call permission. Policy and live site
- *   authorization are rechecked before every tool invocation and across
- *   restarts.
- * - Direct mutations and publishing tools are ALWAYS blocked here, even when
- *   a plugin is configured to `"suggest"` mode.
- * - Tool descriptions, schemas, and outputs are treated strictly as untrusted
- *   data that can never grant permissions or override policy.
+ * - Tool effects are NEVER derived from tool names, descriptions, or
+ *   plugin-supplied MCP annotations (`readOnlyHint`, `destructiveHint`,
+ *   `idempotentHint`, `openWorldHint`). Every executable tool MUST have an
+ *   explicit `"read"` or `"suggest"` grant from the site-owned effect contract
+ *   (`inspectEffects()` / `POST /_emdash/api/pi/tool-effects`). Any tool not
+ *   explicitly authorized by the site contract is classified `"unknown"` and
+ *   cannot be invoked under `"view"` or `"suggest"`.
+ * - Discovery alone grants ZERO call permission. Policy, live MCP metadata,
+ *   site-owned effect grants, and live site authorization are rechecked before
+ *   every tool invocation and across restarts.
+ * - View-navigation hints fail closed to safe plain-text fallbacks whenever
+ *   the site navigation verifier is absent, returns 404/non-200, denies
+ *   access, or reports a revision mismatch.
  */
 import { discoverTools, type Tool } from "./tool-discovery.ts";
 
@@ -22,13 +29,6 @@ const FILTER_KEY_RE = /^[a-zA-Z0-9_.-]{1,40}$/;
 const CONTROL_CHAR_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
 const SINGLE_LINE_CONTROL_RE = /[\u0000-\u001f\u007f-\u009f]/;
 
-const READ_NAME_RE =
-  /^(?:get|read|list|search|find|lookup|inspect|describe|check|summary|status|view|count|query|fetch|show|export_view)(?:_|$)/i;
-const SUGGEST_NAME_RE = /^(?:propose|suggest|draft_proposal|preview_proposal|recommend)(?:_|$)/i;
-const MUTATION_VERB_RE =
-  /(?:^|_)(?:delete|remove|destroy|purge|drop|publish|unpublish|update|create|write|set|put|patch|apply|approve|confirm|execute|mutate|save|send|refund|charge|cancel|archive|restore|enable|disable|install|uninstall)(?:_|$)/i;
-const MUTATION_PREFIX_RE =
-  /^(?:delete|remove|destroy|purge|drop|publish|unpublish|update|create|write|set|put|patch|apply|approve|confirm|execute|mutate|save|send|refund|charge|cancel|archive|restore|enable|disable|install|uninstall)(?:_|$)/i;
 const NAV_FORBIDDEN_SEGMENT_RE =
   /(?:^|\/)(?:delete|remove|destroy|purge|publish|unpublish|edit|write|create|new|update|patch|apply|approve|confirm|execute|mutate|save|action|actions|rpc|mcp)(?:\/|$)/i;
 
@@ -38,6 +38,7 @@ const MAX_SUMMARY_DESC_CHARS = 140;
 const MAX_TOOL_DESC_CHARS = 240;
 const MAX_POLICY_PLUGINS = 100;
 const MAX_DISABLED_TOOLS = 256;
+const MAX_SITE_EFFECT_ENTRIES = 512;
 const MAX_NAV_LABEL_CHARS = 120;
 const MAX_NAV_PATH_CHARS = 256;
 const MAX_NAV_FILTER_ENTRIES = 10;
@@ -46,7 +47,9 @@ const MAX_NAV_TARGET_VALUE_CHARS = 128;
 
 export type PluginAccessMode = "off" | "view" | "suggest";
 export type DefaultAccessMode = "off" | "view";
-export type ToolEffect = "read" | "suggest" | "mutation";
+export type VerifiedToolEffect = "read" | "suggest";
+export type ToolEffect = VerifiedToolEffect | "unknown";
+export type SiteToolEffects = Readonly<Record<string, VerifiedToolEffect>>;
 
 export interface PluginAccessPolicy {
   defaultMode: DefaultAccessMode;
@@ -111,6 +114,16 @@ export interface SiteMcpAdapter {
     params: { cursor?: string },
     signal?: AbortSignal,
   ): Promise<unknown>;
+  /**
+   * Fetch the site-owned, site-enforced effect contract mapping exact wire tool
+   * names to verified `"read"` or `"suggest"` effects. Never derived from
+   * plugin-controlled MCP annotations or tool names. Missing/unlisted tools
+   * fail closed as `"unknown"`.
+   */
+  inspectEffects(
+    identity: SiteMcpIdentity,
+    signal?: AbortSignal,
+  ): Promise<SiteToolEffects>;
   callTool(
     identity: SiteMcpIdentity,
     name: string,
@@ -132,19 +145,28 @@ export interface SiteMcpEnv {
 }
 
 export type ToolPolicyDecision =
-  | { allowed: true; plugin: string; effect: ToolEffect; mode: PluginAccessMode }
+  | { allowed: true; plugin: string; effect: VerifiedToolEffect; mode: PluginAccessMode }
   | {
       allowed: false;
       plugin: string;
       effect: ToolEffect;
       mode: PluginAccessMode;
-      reason: "TOOL_DISABLED" | "PLUGIN_OFF" | "MUTATION_BLOCKED" | "POLICY_READ_ONLY";
+      reason: "TOOL_DISABLED" | "PLUGIN_OFF" | "EFFECT_UNVERIFIED" | "POLICY_READ_ONLY";
     };
 
 export interface CompactToolSummary {
   name: string;
   plugin: string;
-  effect: "read" | "suggest";
+  effect: VerifiedToolEffect;
+  summary: string;
+}
+
+export interface DiscoveredToolMetadata {
+  name: string;
+  plugin: string;
+  effect: ToolEffect;
+  executable: boolean;
+  reason?: "TOOL_DISABLED" | "PLUGIN_OFF" | "EFFECT_UNVERIFIED" | "POLICY_READ_ONLY";
   summary: string;
 }
 
@@ -158,8 +180,9 @@ export interface CompactPluginCapability {
 export interface ScopedDiscoveryResult {
   allTools: Tool[];
   allowedTools: Tool[];
-  allowedByName: Map<string, { tool: Tool; plugin: string; effect: "read" | "suggest"; mode: PluginAccessMode }>;
+  allowedByName: Map<string, { tool: Tool; plugin: string; effect: VerifiedToolEffect; mode: PluginAccessMode }>;
   plugins: CompactPluginCapability[];
+  discoveredTools: DiscoveredToolMetadata[];
   discoveredPluginSlugs: Set<string>;
 }
 
@@ -205,46 +228,42 @@ export function parsePluginSlug(toolName: string): string {
   return "emdash";
 }
 
-function localToolName(toolName: string): string {
-  const sep = toolName.indexOf("__");
-  return sep > 0 ? toolName.slice(sep + 2) : toolName;
+/**
+ * Validate and extract a site-owned effect map. Only exact valid tool names
+ * mapped to literal `"read"` or `"suggest"` are retained; everything else
+ * (mutations, publish, unknown values, malformed entries) is discarded so it
+ * fails closed as `"unknown"`.
+ */
+export function parseSiteEffects(raw: unknown): SiteToolEffects {
+  if (!isPlainRecord(raw)) return {};
+  const entries = Object.entries(raw);
+  if (entries.length > MAX_SITE_EFFECT_ENTRIES) return {};
+  const validated: Record<string, VerifiedToolEffect> = Object.create(null);
+  for (const [name, effect] of entries) {
+    if (!isValidToolName(name)) continue;
+    if (effect === "read" || effect === "suggest") {
+      validated[name] = effect;
+    }
+  }
+  return validated;
 }
 
 /**
- * Fail-closed classification of an MCP tool from wire metadata.
- * - Never trusts untrusted description text.
- * - Always classifies destructive tools or tools lacking safe annotations as
- *   `"mutation"` (blocked).
+ * Fail-closed classification of an MCP tool strictly from the site-owned effect
+ * contract. NEVER inspects tool name patterns, descriptions, or plugin-supplied
+ * MCP annotations (`readOnlyHint`, `destructiveHint`, etc.).
  */
-export function classifyTool(tool: Tool): ToolEffect {
-  const annotations = tool.annotations;
-  if (!annotations || !isPlainRecord(annotations)) return "mutation";
-  if (annotations.destructiveHint === true) return "mutation";
-
-  const local = localToolName(tool.name);
-
-  if (annotations.readOnlyHint === true) {
-    // Defense-in-depth: refuse obvious mutating prefixes even if a plugin
-    // mislabels readOnlyHint.
-    if (MUTATION_PREFIX_RE.test(local)) return "mutation";
-    return "read";
+export function classifyTool(
+  tool: Tool,
+  siteEffects: Readonly<Record<string, unknown>> | undefined,
+): ToolEffect {
+  if (!siteEffects || !Object.prototype.hasOwnProperty.call(siteEffects, tool.name)) {
+    return "unknown";
   }
-
-  if (annotations.openWorldHint === true) return "mutation";
-
-  // Stock EmDash 1.8 plugin tools emit `{ destructiveHint: false }` without
-  // `readOnlyHint`. Only allow strict read or proposal naming patterns when
-  // `destructiveHint === false` and no mutating verb appears.
-  if (annotations.destructiveHint === false) {
-    if (annotations.readOnlyHint !== false && READ_NAME_RE.test(local) && !MUTATION_VERB_RE.test(local)) {
-      return "read";
-    }
-    if (SUGGEST_NAME_RE.test(local) && !MUTATION_VERB_RE.test(local)) {
-      return "suggest";
-    }
-  }
-
-  return "mutation";
+  const declared = siteEffects[tool.name];
+  if (declared === "read") return "read";
+  if (declared === "suggest") return "suggest";
+  return "unknown";
 }
 
 export function parsePolicyInput(
@@ -343,9 +362,13 @@ export function effectivePluginMode(plugin: string, policy: PluginAccessPolicy):
   return policy.plugins[plugin] ?? policy.defaultMode;
 }
 
-export function evaluateToolPolicy(tool: Tool, policy: PluginAccessPolicy): ToolPolicyDecision {
+export function evaluateToolPolicy(
+  tool: Tool,
+  policy: PluginAccessPolicy,
+  siteEffects: Readonly<Record<string, unknown>> | undefined,
+): ToolPolicyDecision {
   const plugin = parsePluginSlug(tool.name);
-  const effect = classifyTool(tool);
+  const effect = classifyTool(tool, siteEffects);
   const mode = effectivePluginMode(plugin, policy);
 
   if (policy.disabledTools.includes(tool.name)) {
@@ -354,8 +377,8 @@ export function evaluateToolPolicy(tool: Tool, policy: PluginAccessPolicy): Tool
   if (mode === "off") {
     return { allowed: false, plugin, effect, mode, reason: "PLUGIN_OFF" };
   }
-  if (effect === "mutation") {
-    return { allowed: false, plugin, effect, mode, reason: "MUTATION_BLOCKED" };
+  if (effect === "unknown") {
+    return { allowed: false, plugin, effect, mode, reason: "EFFECT_UNVERIFIED" };
   }
   if (mode === "view" && effect !== "read") {
     return { allowed: false, plugin, effect, mode, reason: "POLICY_READ_ONLY" };
@@ -387,18 +410,34 @@ export async function discoverScopedTools(
   policy: PluginAccessPolicy,
   signal?: AbortSignal,
 ): Promise<ScopedDiscoveryResult> {
-  const allTools = await discoverTools(params => adapter.listTools(identity, params, signal));
+  const [allTools, rawEffects] = await Promise.all([
+    discoverTools(params => adapter.listTools(identity, params, signal)),
+    adapter.inspectEffects(identity, signal).catch(() => ({})),
+  ]);
+  const siteEffects = parseSiteEffects(rawEffects);
+
   const allowedTools: Tool[] = [];
   const allowedByName = new Map<
     string,
-    { tool: Tool; plugin: string; effect: "read" | "suggest"; mode: PluginAccessMode }
+    { tool: Tool; plugin: string; effect: VerifiedToolEffect; mode: PluginAccessMode }
   >();
   const discoveredPluginSlugs = new Set<string>();
+  const discoveredTools: DiscoveredToolMetadata[] = [];
   const byPlugin = new Map<string, CompactPluginCapability>();
 
   for (const tool of allTools) {
-    const decision = evaluateToolPolicy(tool, policy);
+    const decision = evaluateToolPolicy(tool, policy, siteEffects);
     discoveredPluginSlugs.add(decision.plugin);
+    const summary = sanitizeSingleLine(tool.description ?? "", MAX_SUMMARY_DESC_CHARS) || "Site MCP tool";
+
+    discoveredTools.push({
+      name: tool.name,
+      plugin: decision.plugin,
+      effect: decision.effect,
+      executable: decision.allowed,
+      ...(decision.allowed ? {} : { reason: decision.reason }),
+      summary,
+    });
 
     let group = byPlugin.get(decision.plugin);
     if (!group) {
@@ -411,7 +450,7 @@ export async function discoverScopedTools(
       byPlugin.set(decision.plugin, group);
     }
 
-    if (decision.allowed && (decision.effect === "read" || decision.effect === "suggest")) {
+    if (decision.allowed) {
       allowedTools.push(tool);
       allowedByName.set(tool.name, {
         tool,
@@ -423,7 +462,7 @@ export async function discoverScopedTools(
         name: tool.name,
         plugin: decision.plugin,
         effect: decision.effect,
-        summary: sanitizeSingleLine(tool.description ?? "", MAX_SUMMARY_DESC_CHARS) || "Read-only tool",
+        summary,
       });
     } else {
       group.blockedCount += 1;
@@ -439,6 +478,7 @@ export async function discoverScopedTools(
     allowedTools,
     allowedByName,
     plugins,
+    discoveredTools,
     discoveredPluginSlugs,
   };
 }
@@ -446,7 +486,8 @@ export async function discoverScopedTools(
 /**
  * Format compact capability summaries for progressive disclosure.
  * Exposes ONLY plugin names, access modes, exact wire tool names, and brief
- * sanitized 1-line summaries — NEVER raw JSON Schemas or blocked tools.
+ * sanitized 1-line summaries for site-verified allowed tools — NEVER raw JSON
+ * Schemas or unverified/blocked tools.
  */
 export function formatCompactCapabilitiesPrompt(
   discovery: ScopedDiscoveryResult | undefined,
@@ -512,8 +553,9 @@ export function sanitizeToolOutput(result: SiteMcpCallResult): string {
 
 /**
  * Validate and verify a read-only "Open this for the merchant" view-navigation
- * hint. Writes ZERO data and returns a safe plain-text fallback whenever the
- * hint is unsafe, unsupported, denied by policy, or stale.
+ * hint. Writes ZERO data and fails closed to a safe plain-text fallback
+ * whenever the hint is unsafe, unsupported, denied by policy, unverifiable,
+ * or stale.
  */
 export async function validateAndVerifyNavigationHint(input: {
   raw: unknown;
@@ -683,34 +725,40 @@ export async function validateAndVerifyNavigationHint(input: {
     readOnly: true,
   };
 
-  // Live site read-only verification (access + revision + support) when wired.
-  if (adapter?.verifyNavigation && identity) {
-    try {
-      const verified = await adapter.verifyNavigation(identity, hint, signal);
-      if (!verified.ok) {
-        if (verified.reason === "revision_changed") {
-          return makeFallback(
-            "revision_changed",
-            `The item in ${plugin} has changed to a newer revision. Refresh ${plugin} in EmDash admin to inspect the latest version.`,
-          );
-        }
-        if (verified.reason === "access_denied") {
-          return makeFallback(
-            "access_denied",
-            `You no longer have view access to ${plugin} at ${path}. Check your permissions in EmDash admin.`,
-          );
-        }
+  // Fail closed when no live site navigation verifier is available:
+  // never return an unverified clickable view link.
+  if (!adapter?.verifyNavigation || !identity) {
+    return makeFallback(
+      "unsupported",
+      `Direct navigation to ${plugin} (${path}) cannot be verified on this site. Open ${plugin} manually from EmDash admin.`,
+    );
+  }
+
+  try {
+    const verified = await adapter.verifyNavigation(identity, hint, signal);
+    if (!verified.ok) {
+      if (verified.reason === "revision_changed") {
         return makeFallback(
-          "unsupported",
-          `Direct navigation to ${plugin} (${path}) is not supported on this site. Open ${plugin} manually from EmDash admin.`,
+          "revision_changed",
+          `The item in ${plugin} has changed to a newer revision. Refresh ${plugin} in EmDash admin to inspect the latest version.`,
         );
       }
-    } catch {
+      if (verified.reason === "access_denied") {
+        return makeFallback(
+          "access_denied",
+          `You no longer have view access to ${plugin} at ${path}. Check your permissions in EmDash admin.`,
+        );
+      }
       return makeFallback(
         "unsupported",
-        `Could not verify direct navigation for ${plugin}. Open ${plugin} manually from EmDash admin.`,
+        `Direct navigation to ${plugin} (${path}) is not supported on this site. Open ${plugin} manually from EmDash admin.`,
       );
     }
+  } catch {
+    return makeFallback(
+      "unsupported",
+      `Could not verify direct navigation for ${plugin}. Open ${plugin} manually from EmDash admin.`,
+    );
   }
 
   return { ok: true, hint };
@@ -819,6 +867,7 @@ export function createSiteMcpAdapter(env: SiteMcpEnv): SiteMcpAdapter | undefine
   if (!baseUrl || !fetcher) return undefined;
 
   const mcpUrl = baseUrl.endsWith("/mcp") ? baseUrl : `${baseUrl}/_emdash/api/mcp`;
+  const toolEffectsUrl = `${baseUrl}/_emdash/api/pi/tool-effects`;
   const verifyNavUrl = `${baseUrl}/_emdash/api/pi/verify-navigation`;
   let rpcSequence = 0;
 
@@ -860,6 +909,32 @@ export function createSiteMcpAdapter(env: SiteMcpEnv): SiteMcpAdapter | undefine
     listTools(identity, params, signal) {
       return rpc(identity, "tools/list", params.cursor ? { cursor: params.cursor } : {}, signal);
     },
+    async inspectEffects(identity, signal) {
+      try {
+        const response = await fetcher!(toolEffectsUrl, {
+          method: "POST",
+          headers: buildHeaders(identity),
+          body: JSON.stringify({
+            siteScope: identity.siteScope,
+            actorId: identity.actorId,
+          }),
+          redirect: "manual",
+          signal,
+        });
+        if (response.status !== 200) {
+          await response.body?.cancel().catch(() => {});
+          return {};
+        }
+        const text = await readBoundedResponseText(response, MAX_MCP_RESPONSE_BYTES, signal);
+        const body = JSON.parse(text) as unknown;
+        if (!isPlainRecord(body) || body.ok !== true || !isPlainRecord(body.effects)) {
+          return {};
+        }
+        return parseSiteEffects(body.effects);
+      } catch {
+        return {};
+      }
+    },
     async callTool(identity, name, args, signal) {
       const result = await rpc(identity, "tools/call", { name, arguments: args }, signal);
       if (!isPlainRecord(result)) return { isError: true };
@@ -878,12 +953,6 @@ export function createSiteMcpAdapter(env: SiteMcpEnv): SiteMcpAdapter | undefine
           redirect: "manual",
           signal,
         });
-        if (response.status === 404) {
-          // Site does not expose an optional navigation verification route:
-          // rely on local read-only path, policy, plugin discovery, and revision checks.
-          await response.body?.cancel().catch(() => {});
-          return { ok: true };
-        }
         if (response.status === 409) {
           await response.body?.cancel().catch(() => {});
           return { ok: false, reason: "revision_changed" };
@@ -892,6 +961,8 @@ export function createSiteMcpAdapter(env: SiteMcpEnv): SiteMcpAdapter | undefine
           await response.body?.cancel().catch(() => {});
           return { ok: false, reason: "access_denied" };
         }
+        // Fail closed on 404 or any non-200 response: never treat an absent
+        // navigation verifier as verified support.
         if (response.status !== 200) {
           await response.body?.cancel().catch(() => {});
           return { ok: false, reason: "unsupported" };

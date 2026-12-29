@@ -178,15 +178,18 @@ All requests use `POST /conversations` with `action`, `siteScope`, and `actorId`
   external records.
 - `send` — Runs a turn bound to a caller-supplied `requestId` using a verified
   personal or store Pi grant (`POST /pi`). Persists a short-lived TTL-bounded
-  status receipt (`pi_conv_receipts`, default 5 minutes) containing only status
-  metadata (`requestId`, `conversationId`, `state`, timestamps, safe
-  `errorCode`) and never stores prompts, drafts, or reply text in the receipt.
+  status receipt (`pi_conv_receipts`, default 5 minutes, pruned via the shared
+  Durable Object alarm) and a durable consumed-request marker
+  (`pi_conv_consumed_requests`, retained across receipt expiry and conversation
+  deletion) containing only status metadata (`requestId`, `conversationId`,
+  `state`, timestamps, safe `errorCode`) and never storing prompts, drafts, or
+  reply text.
 - `status` / `recover` — Recheck `(siteScope, actorId)` and receipt TTL before
   returning status metadata or recovering an existing completed private reply.
   Re-sending or recovering the same `requestId` (including across Durable Object
-  or SQLite restarts) never replays a model call, tool call, or write; an
-  interrupted in-flight turn transitions to `state: "uncertain"`
-  (`errorCode: "INTERRUPTED"`).
+  or SQLite restarts, receipt expiry, or conversation deletion) never replays a
+  model call, tool call, or write; an interrupted in-flight turn transitions to
+  `state: "uncertain"` (`errorCode: "INTERRUPTED"`).
 - `set_policy` / `get_policy` / `discover_tools` — Configure and inspect
   per-plugin merchant access controls (`off`, `view`, `suggest`) plus
   `disabledTools` scoped per actor or per site (site-wide policy changes require
@@ -196,19 +199,27 @@ All requests use `POST /conversations` with `action`, `siteScope`, and `actorId`
 
 ### Live MCP tool & navigation invariants
 
-- **Read-only start & fail-closed policy:** Plugins default to `view`
-  (read-only tools only). `suggest` adds non-destructive suggestion tools while
-  direct mutations and publishing tools remain blocked. Discovery grants zero
-  call permission; policy and live site authorization are rechecked before every
-  tool invocation and across restarts.
+- **Site-owned effect contract & read-only start:** Tool effects are NEVER
+  derived from tool names, descriptions, or plugin-supplied MCP annotations
+  (`readOnlyHint` / `destructiveHint`). Only tools explicitly granted `"read"`
+  or `"suggest"` by the site-owned effect contract
+  (`POST /_emdash/api/pi/tool-effects`) are executable; any unlisted or
+  unverified tool is classified `"unknown"` and blocked under both `view` and
+  `suggest`. Plugins default to `view` (read-only tools only). Discovery grants
+  zero call permission; policy, live tool metadata, site-owned effects, and live
+  site authorization are rechecked before every tool invocation and across
+  restarts.
 - **Progressive disclosure:** Compact capability summaries are shown first;
   full tool schemas are loaded on demand via `pi_inspect_tool` (`deferred: true`
   with `control.addTools`), and public docs are loaded on demand via
   `pi_lookup_docs` ([docs-lookup.ts](src/docs-lookup.ts)).
-- **Read-only view navigation hints:** `pi_suggest_navigation` attaches verified
-  read-only `{ label, plugin, path, filter?, target?, readOnly: true }` hints
-  with zero writes, downgrading to safe plain-text fallbacks when a hint is
-  unsafe, unsupported, turned off, revoked, or stale on revision.
+- **Fail-closed read-only view navigation hints:** `pi_suggest_navigation`
+  attaches verified read-only `{ label, plugin, path, filter?, target?, readOnly: true }`
+  hints with zero writes only when `POST /_emdash/api/pi/verify-navigation`
+  explicitly confirms `200 { "ok": true }`. If the verifier is absent, returns
+  `404` or any non-200 status, revokes access, or reports a revision change (at
+  creation or on later `get`/`recover`), the hint downgrades to a safe
+  plain-text fallback.
 
 ## Verification
 
