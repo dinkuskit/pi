@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+  <head><meta name="viewport" content="width=device-width, initial-scale=1"></head>
+  <body>
+    <div id="root"></div>
+    <script type="module">
+      import React from "react";
+      import { createRoot } from "react-dom/client";
+      import { AdminApp } from "@emdash-cms/admin";
+      import "@emdash-cms/admin/styles.css";
+      createRoot(document.getElementById("root")).render(React.createElement(AdminApp));
+    </script>
+  </body>
+</html>
