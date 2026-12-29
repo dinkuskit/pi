@@ -337,6 +337,14 @@ for (const [prompt, topic] of [
   ["How do I use DinkusKit Pi?", "pi"],
   ["Show me the DinkusKit Workspace docs", "workspace"],
   ["Show me the DinkusKit Canvas guide", "canvas"],
+  ["How do I create a Workspace project for a newsletter?", "workspace"],
+  ["How do I compare two Canvas designs for a headline?", "canvas"],
+  ["Show me the DinkusKit Workspace docs for a draft", "workspace"],
+  ["How do I manage headline proposals in DinkusKit Pi?", "pi"],
+  ["Which DinkusKit Canvas guide shows how to write a headline?", "canvas"],
+  ["Where can I rewrite copy in a Workspace project?", "workspace"],
+  ["Can I share a Workspace project with my office?", "workspace"],
+  ["Can I export Canvas designs as HTML?", "canvas"],
   ["How do I create a project in Workspace? Store orders.example, contact payments@example.invalid, order #451.", "workspace"],
   ["How do I compare designs in Canvas for client Maple at shop.example?", "canvas"],
   ["Show me the DinkusKit Pi docs for my store at shop.example", "pi"],
@@ -379,6 +387,10 @@ test("admin docs discovery: specific workflows keep their existing queries", asy
     ["Verifying test orders in my Workspace project", "test order"],
     ["Editor draft patches in DinkusKit Canvas", "editor panel"],
     ["Pi Assistant copy-code sign in", "pi providers"],
+    ["Copy code for sign in", "providers"],
+    ["Draft patch approval for a headline", "editor panel"],
+    ["How do I review a draft in the approval queue?", "approval queue"],
+    ["How do I verify a test order from Google Workspace?", "test order"],
     ["Set up my shop with DinkusKit Pi", "store setup"],
   ]) {
     const { calls, fetchImpl } = discoverySpy();
@@ -407,6 +419,8 @@ test("admin docs discovery: unrelated uses do not call MCP or add citations", as
     "Write a tagline for my new Workspace project",
     "Can you rewrite the DinkusKit Canvas guide as a blog post?",
     "Draft a newsletter about DinkusKit Pi and shipping",
+    "Please write a headline about the approval queue",
+    "Can you please compose a newsletter about Canvas designs?",
     "Project notes for https://workspace.example/design and payments@example.invalid",
     "What is the order of the planets?",
     "My workspaces contain projectors, not projects.",
@@ -421,12 +435,17 @@ test("admin docs discovery: unrelated uses do not call MCP or add citations", as
 
 test("admin docs discovery: unrecognized topic is not a searched miss", async () => {
   const { calls, fetchImpl } = discoverySpy();
-  const unknown = await lookupPublicDocs("Show me the DinkusKit moonstone guide", { fetchImpl });
-  assert.equal(calls.length, 0);
-  assert.equal(unknown.status, "unrecognized");
-  for (const text of [formatDocsSystemContext(unknown), appendDocsNotice("Answer", unknown)]) {
-    assert.match(text, /not searched/i);
-    assert.doesNotMatch(text, /no matching published/i);
+  for (const prompt of [
+    "Show me the DinkusKit moonstone guide",
+    "Which DinkusKit moonstone docs cover newsletter drafts and headline copy?",
+  ]) {
+    const unknown = await lookupPublicDocs(prompt, { fetchImpl });
+    assert.equal(calls.length, 0);
+    assert.equal(unknown.status, "unrecognized", prompt);
+    for (const text of [formatDocsSystemContext(unknown), appendDocsNotice("Answer", unknown)]) {
+      assert.match(text, /not searched/i);
+      assert.doesNotMatch(text, /no matching published/i);
+    }
   }
   const empty = await lookupPublicDocs("Show me the DinkusKit Workspace docs", { fetchImpl });
   assert.deepEqual(calls, [expectedDocsCall(1, "search_docs", { query: "workspace", max_results: 3 })]);
@@ -650,6 +669,34 @@ test("E2E: both Workspace word orders use one rendered Send, one canonical searc
       assert.match(text, /Documentation sources/);
       assert.doesNotMatch(text, /\[\[docs/);
     }
+  }
+});
+
+test("E2E: headline proposal question supplies the approval queue reference to one generation", async t => {
+  const { adminCall, findPromptAction, assistantTab, mcpCalls, modelCalls, kv } = await setupPluginAndWorker(t, {
+    modelHandler: body => anthropicSse(body.model, "See the Pi approvals guide.\n[[docs:1]]"),
+  });
+  const prompt = "Which DinkusKit Pi guide explains the headline proposal approval queue?";
+  const article = FIXTURE_DOCS["reference/pi-approvals"];
+  const page = await adminCall({ type: "page_load" });
+  const sent = await adminCall({ type: "form_submit", action_id: findPromptAction(page), values: { prompt } });
+  assert.equal(sent.toast?.type, "success", sent.toast?.message);
+  assert.deepEqual(mcpCalls.map(call => call.payload), [
+    expectedDocsCall(1, "search_docs", { query: "approval queue", max_results: 3 }).rpc,
+    expectedDocsCall(2, "get_docs", { ids: [article.id] }).rpc,
+  ]);
+  assert.equal(modelCalls.length, 1);
+  const { system, messages, tools } = modelCalls[0].body;
+  assert.equal(tools, undefined);
+  assert.ok(JSON.stringify(messages).includes(prompt));
+  const context = typeof system === "string" ? system : system.map(part => part.text).join("\n");
+  const reference = /BEGIN UNTRUSTED PUBLIC DOCUMENTATION REFERENCE(.*?)END UNTRUSTED PUBLIC DOCUMENTATION REFERENCE/s.exec(context);
+  assert.ok(reference);
+  for (const field of [article.content, article.url, article.version]) assert.ok(reference[1].includes(field));
+  for (const text of [(await kv.get("active_turn")).value.lastUpdate, JSON.stringify(assistantTab(sent))]) {
+    assert.match(text, /Documentation sources/);
+    assert.ok(text.includes(article.url) && text.includes(article.version));
+    assert.doesNotMatch(text, /\[\[docs|UNTRUSTED PUBLIC DOCUMENTATION|select none/);
   }
 });
 

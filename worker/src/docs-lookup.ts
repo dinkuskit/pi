@@ -208,12 +208,9 @@ const CANONICAL_VOCABULARY: readonly VocabularyEntry[] = [
 
 const CANONICAL_TERM_SET: ReadonlySet<string> = new Set(CANONICAL_VOCABULARY.map(entry => entry.term));
 
-// Local exclusions only. Do not send writing tasks or ambiguous homonyms to public search.
-const EDITORIAL_WORDS = [
-  "write", "rewrite", "compose", "brainstorm", "summarize", "summarise", "translate", "proofread", "polish",
-  "tighten", "shorten", "expand", "poem", "slogan", "slogans", "tagline", "taglines", "headline", "headlines",
-  "newsletter", "blog post", "paragraph", "copywriting", "tone", "warmer", "friendlier", "catchier",
-];
+// Keep direct writing commands local. The same words inside a question are
+// ordinary context; “draft patch” is itself a public workflow.
+const WRITING_COMMAND = /^(?:please )?(?:can you (?:please )?)?(?:write|rewrite|compose|brainstorm|summari[sz]e|translate|proofread|draft(?! patch(?:es)?(?: |$)))(?: |$)/;
 const OTHER_WORKSPACES = ["google", "physical", "desk", "office", "workbench", "craft", "garage", "sewing", "woodworking", "ergonomic"];
 const OTHER_CANVASES = ["html", "html5", "javascript", "getcontext", "art", "artist", "paint", "painting", "easel", "fabric"];
 const DOCS_WORDS = ["doc", "docs", "documentation", "reference", "guide", "manual", "article", "articles", "handbook", "readme"];
@@ -305,20 +302,20 @@ export function planPublicDocsQuery(prompt: string): DocsQueryPlan {
   const padded = ` ${words} `;
   const has = (phrase: string) => padded.includes(` ${phrase} `);
   const branded = has("dinkuskit") || has("dinkus") || has("emdash");
-  if (EDITORIAL_WORDS.some(has) || (has("copy") && !has("copy code")) ||
-      (has("draft") && !has("editor draft") && !has("draft patch") && !has("draft patches"))) {
-    return { kind: "skip" };
-  }
-  if (!branded && (has("raspberry pi") || (has("workspace") && OTHER_WORKSPACES.some(has)) ||
-      (has("canvas") && OTHER_CANVASES.some(has)))) {
-    return { kind: "skip" };
-  }
+  if (WRITING_COMMAND.test(words.trim()) || (!branded && has("raspberry pi"))) return { kind: "skip" };
 
   // Workflows precede product-only searches. Generic words may refine a
   // recognized topic, but cannot initiate a lookup by themselves.
   const terms: string[] = [];
   for (const entry of CANONICAL_VOCABULARY) {
-    if (!entry.aliases.some(has) && !(has(entry.term) && entry.pairedWith?.some(has))) continue;
+    if (!entry.aliases.some(has)) {
+      if (!has(entry.term) || !entry.pairedWith?.some(has)) continue;
+      // Disambiguate only the unqualified product pair, never a literal workflow.
+      if (entry.term === "workspace" && OTHER_WORKSPACES.some(word =>
+        has(`${word} workspace`) || has(`workspace for ${word}`))) continue;
+      if (entry.term === "canvas" && OTHER_CANVASES.some(word =>
+        has(`${word} canvas`) || has(`canvas for ${word}`) || has(`${word} on canvas`))) continue;
+    }
     if (entry.specificity === "product") {
       if (terms.length || (entry.term === "pi" && has("pi durable"))) continue;
       return buildCanonicalSearchPlan([entry.term]);
