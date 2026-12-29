@@ -1,38 +1,44 @@
 # DinkusKit Pi
 
-Ask for a better headline or review a proposed edit inside [EmDash](https://github.com/emdash-cms/emdash).
-You can use Pi on a site without a store, Workspace or Canvas.
+Review suggested edits or ask for a better headline in [EmDash](https://github.com/emdash-cms/emdash).
+Pi is experimental. You can use it without a store, Workspace or Canvas.
+
+## Get Pi
+
+In EmDash **Plugins**, an administrator can install **DinkusKit Pi**
+(`dinkus-pi`) from the Registry. The [0.1.2 setup guide](https://dinkuskit.com/docs/developers/pi)
+covers installation, a first headline and a local test with a simulated reply.
+
+- **Review proposals** with the plugin alone. The shared queue works without a model.
+- **Ask Pi for wording** after an administrator connects a dedicated
+  [Cloudflare Worker](https://github.com/dinkuskit/pi/blob/main/worker/README.md)
+  and you [select a provider and model](https://github.com/dinkuskit/pi/blob/main/docs/guide.md#connect-a-provider).
+  The Worker stores provider credentials. Your provider may charge for requests.
+
+Pin both `emdash` and `@emdash-cms/cloudflare` to **1.8.0** and keep the
+[30-subrequest sandbox limit](https://github.com/dinkuskit/pi/blob/main/docs/guide.md#host-requirements).
 
 ## Try a headline
 
-With a model connected, open **Pi Assistant** and try this request.
+Open **Pi Assistant → Assistant & Live Steer**. Other editors can see your
+prompt and the reply. Use sample text.
 
 > Shorten “Learn to photograph autumn landscapes in one weekend” to five words.
 > Keep the focus on beginners.
 
-Check the suggestion before adding it to your page. Sending a prompt leaves
-the page untouched. Other editors can see the shared task, including your
-prompt and the reply. Keep sensitive details out of it.
-
-[Walk through the example](https://dinkuskit.com/docs/developers/pi)
+With a personal connection, choose **Send to Pi**. Check the reply before
+using it. Sending a prompt leaves the page untouched.
 
 ## Review and execution
 
-The experimental `@dinkuskit/pi` plugin’s review queue works on its own.
-[Approving a suggestion](https://github.com/dinkuskit/pi/blob/main/docs/guide.md#review-and-execution) records a
-decision. Saving a draft and publishing are separate actions.
+[Approving a suggestion](https://github.com/dinkuskit/pi/blob/main/docs/guide.md#review-and-execution)
+records a decision. Saving a draft and publishing are separate actions.
 
 ## How the provider list works
 
-To ask a model, connect a [companion Worker](https://github.com/dinkuskit/pi/blob/main/worker/README.md). Its
-[provider catalog](https://github.com/dinkuskit/pi/blob/main/docs/guide.md#how-the-provider-list-works) determines
-which connections appear. In **Providers → Personal connection**, sign in,
-pick a model and choose **Use this model**. Use a site you trust. The Worker
-stores provider credentials and your provider’s billing terms apply.
-
-Pin both `emdash` and `@emdash-cms/cloudflare` to **1.8.0** and keep the
-30-subrequest sandbox limit. See [host requirements](https://github.com/dinkuskit/pi/blob/main/docs/guide.md#host-requirements)
-and [provider setup](https://github.com/dinkuskit/pi/blob/main/docs/guide.md#connect-a-provider).
+The Worker’s [provider catalog](https://github.com/dinkuskit/pi/blob/main/docs/guide.md#how-the-provider-list-works)
+determines which connections appear. In **Providers → Personal connection**,
+sign in on a site you trust, pick a model and choose **Use this model**.
 
 ## Reconnecting an experimental installation
 
@@ -42,7 +48,8 @@ before switching an existing site. Downgrading in place can disconnect other use
 ## Verification
 
 A regular prompt gets one text reply. The separate [Pi Durable experiment](https://github.com/dinkuskit/pi/blob/main/worker/README.md#opt-in-durable-read-task-post-durableread-task)
-can read a selected field through a trusted site integration. Persistent chat
-sessions remain planned.
+can read a selected field through a trusted site integration.
 
-[Integration guide](https://github.com/dinkuskit/pi/blob/main/docs/guide.md) · [Run the checks](https://github.com/dinkuskit/pi/blob/main/docs/guide.md#verification) · [MIT license](LICENSE)
+Repository guides follow `main`. For an installed release, use its [matching tag](https://github.com/dinkuskit/pi/tags).
+
+[Integration guide](https://github.com/dinkuskit/pi/blob/main/docs/guide.md) · [Try `@dinkuskit/pi` locally](https://github.com/dinkuskit/pi/blob/main/docs/guide.md#try-the-npm-package-locally) · [Run the checks](https://github.com/dinkuskit/pi/blob/main/docs/guide.md#verification) · [MIT license](LICENSE)
