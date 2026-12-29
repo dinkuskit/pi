@@ -392,6 +392,8 @@ test("admin docs discovery: specific workflows keep their existing queries", asy
     ["How do I review a draft in the approval queue?", "approval queue"],
     ["How do I verify a test order from Google Workspace?", "test order"],
     ["Set up my shop with DinkusKit Pi", "store setup"],
+    ["Summarize the DinkusKit Pi guide to the approval queue", "approval queue"],
+    ["Please summarize the EmDash upgrade guide", "emdash upgrade"],
   ]) {
     const { calls, fetchImpl } = discoverySpy();
     await lookupPublicDocs(prompt, { fetchImpl });
@@ -421,6 +423,13 @@ test("admin docs discovery: unrelated uses do not call MCP or add citations", as
     "Draft a newsletter about DinkusKit Pi and shipping",
     "Please write a headline about the approval queue",
     "Can you please compose a newsletter about Canvas designs?",
+    "Summarize this paragraph",
+    "Summarize this refund email for an order",
+    "Write a refund email for an order",
+    "Write a checkout message",
+    "Rewrite our shipping policy",
+    "Draft a product description",
+    "Translate this heading",
     "Project notes for https://workspace.example/design and payments@example.invalid",
     "What is the order of the planets?",
     "My workspaces contain projectors, not projects.",
@@ -555,6 +564,54 @@ test("version scope evaluator distinguishes matched, mismatched, and unknown sco
 
   const extraComponent = evaluateVersionScope("Pi 0.1.2; CustomPlugin 2.0.0", { pi: "0.1.2" });
   assert.equal(extraComponent.versionStatus, "unknown_scope");
+  assert.match(extraComponent.versionNote, /CustomPlugin 2\.0\.0/);
+
+  // Multi-component matched cases.
+  const multiMatched = evaluateVersionScope("Pi 0.1.2, EmDash 1.8.0; Commerce 0.9.0 (stable Registry)", {
+    pi: "0.1.2",
+    emdash: "1.8.0",
+    commerce: "0.9.0",
+  });
+  assert.equal(multiMatched.versionStatus, "matched");
+
+  const parenMatched = evaluateVersionScope("Pi 0.1.2 (EmDash 1.8.0)", { pi: "0.1.2", emdash: "1.8.0" });
+  assert.equal(parenMatched.versionStatus, "matched");
+
+  // Mixed matched component + unverified component (versioned and unversioned) across separators.
+  for (const rawVersion of [
+    "Pi 0.1.0, Workspace 0.1.0",
+    "Pi 0.1.0, Workspace",
+    "Pi 0.1.0 (Workspace 0.1.0)",
+    "Pi 0.1.0 (with Workspace)",
+    "Pi 0.1.0; Workspace 0.1.0",
+    "Pi 0.1.0; Workspace",
+    "Pi 0.1.0 and Workspace",
+    "Pi 0.1.0 / Workspace 0.1.0",
+    "Pi 0.1.0 Workspace 0.1.0",
+    "Pi 0.1.0 Workspace",
+  ]) {
+    const res = evaluateVersionScope(rawVersion, { pi: "0.1.0" });
+    assert.equal(res.versionStatus, "unknown_scope", rawVersion);
+    assert.match(res.versionNote, /Workspace/, rawVersion);
+  }
+
+  // Known unversioned component must not claim a match.
+  const unversionedKnown = evaluateVersionScope("Pi 0.1.0, EmDash", { pi: "0.1.0", emdash: "1.8.0" });
+  assert.equal(unversionedKnown.versionStatus, "unknown_scope");
+  assert.match(unversionedKnown.versionNote, /EmDash/);
+
+  // Mismatch precedence holds alongside unverified components and across commas/parentheses/semicolons.
+  const mixedMismatch = evaluateVersionScope("Pi 0.1.0, Workspace 0.1.0 (EmDash 1.7.0)", {
+    pi: "0.1.0",
+    emdash: "1.8.0",
+  });
+  assert.equal(mixedMismatch.versionStatus, "mismatch");
+  assert.match(mixedMismatch.versionNote, /doc EmDash 1\.7\.0 vs installed EmDash 1\.8\.0/);
+  assert.match(mixedMismatch.versionNote, /Workspace 0\.1\.0/);
+
+  const duplicateMismatch = evaluateVersionScope("Pi 0.1.0; Pi 0.2.0", { pi: "0.1.0" });
+  assert.equal(duplicateMismatch.versionStatus, "mismatch");
+  assert.match(duplicateMismatch.versionNote, /doc Pi 0\.2\.0 vs installed Pi 0\.1\.0/);
 });
 
 test("lookupPublicDocs enforces fixed origin, no redirects, no retries, byte caps, result caps, and unsolicited ID rejection", async () => {
@@ -694,6 +751,28 @@ test("E2E: headline proposal question supplies the approval queue reference to o
   assert.ok(reference);
   for (const field of [article.content, article.url, article.version]) assert.ok(reference[1].includes(field));
   for (const text of [(await kv.get("active_turn")).value.lastUpdate, JSON.stringify(assistantTab(sent))]) {
+    assert.match(text, /Documentation sources/);
+    assert.ok(text.includes(article.url) && text.includes(article.version));
+    assert.doesNotMatch(text, /\[\[docs|UNTRUSTED PUBLIC DOCUMENTATION|select none/);
+  }
+});
+
+test("E2E: Summarize the DinkusKit Pi guide to the approval queue retrieves approval queue through admin Send", async t => {
+  const { adminCall, findPromptAction, assistantTab, mcpCalls, modelCalls, kv } = await setupPluginAndWorker(t, {
+    modelHandler: body => anthropicSse(body.model, "Summary of the approval queue guide.\n[[docs:1]]"),
+  });
+  const prompt = "Summarize the DinkusKit Pi guide to the approval queue";
+  const article = FIXTURE_DOCS["reference/pi-approvals"];
+  const page = await adminCall({ type: "page_load" });
+  const sent = await adminCall({ type: "form_submit", action_id: findPromptAction(page), values: { prompt } });
+  assert.equal(sent.toast?.type, "success", sent.toast?.message);
+  assert.deepEqual(mcpCalls.map(call => call.payload), [
+    expectedDocsCall(1, "search_docs", { query: "approval queue", max_results: 3 }).rpc,
+    expectedDocsCall(2, "get_docs", { ids: [article.id] }).rpc,
+  ]);
+  assert.equal(modelCalls.length, 1);
+  for (const text of [(await kv.get("active_turn")).value.lastUpdate, JSON.stringify(assistantTab(sent))]) {
+    assert.ok(text.includes("Summary of the approval queue guide."));
     assert.match(text, /Documentation sources/);
     assert.ok(text.includes(article.url) && text.includes(article.version));
     assert.doesNotMatch(text, /\[\[docs|UNTRUSTED PUBLIC DOCUMENTATION|select none/);

@@ -306,13 +306,13 @@ async function executeModelTurn(
   ctx: PluginContext, connection: PiDurableConnection, actor: string, prompt: string,
   collections: Array<{ slug: string; label: string }>, deadlineAt: number,
   systemOverride?: string,
-  options?: { docsLookup?: boolean },
+  options?: { docsLookup?: boolean; discoveryStatus?: "ok" | "empty" | "unavailable" },
 ): Promise<TurnResult> {
   const provider = connection.provider;
   if (!provider) return { status: "running", reply: "Saved locally. Connect a provider to send a prompt." };
   const model = connection.model.slice(provider.providerId.length + 1);
   const system = systemOverride ?? `You are Pi Assistant in EmDash. Answer in text. Collections: ${collections.map(c => c.slug).join(", ")}. Enabled panels: ${connection.enabledCollections.join(", ")}. Authority: ${connection.authorityMode}.`;
-  const pluginVersion = typeof ctx.plugin?.version === "string" &&
+  const pluginVersion = options?.docsLookup && typeof ctx.plugin?.version === "string" &&
     /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(ctx.plugin.version) ? ctx.plugin.version : undefined;
   try {
     const result = await callPi(ctx, connection, actor, {

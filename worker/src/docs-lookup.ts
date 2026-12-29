@@ -211,6 +211,7 @@ const CANONICAL_TERM_SET: ReadonlySet<string> = new Set(CANONICAL_VOCABULARY.map
 // Keep direct writing commands local. The same words inside a question are
 // ordinary context; “draft patch” is itself a public workflow.
 const WRITING_COMMAND = /^(?:please )?(?:can you (?:please )?)?(?:write|rewrite|compose|brainstorm|summari[sz]e|translate|proofread|draft(?! patch(?:es)?(?: |$)))(?: |$)/;
+const SUMMARIZE_COMMAND = /^(?:please )?(?:can you (?:please )?)?summari[sz]e(?: |$)/;
 const OTHER_WORKSPACES = ["google", "physical", "desk", "office", "workbench", "craft", "garage", "sewing", "woodworking", "ergonomic"];
 const OTHER_CANVASES = ["html", "html5", "javascript", "getcontext", "art", "artist", "paint", "painting", "easel", "fabric"];
 const DOCS_WORDS = ["doc", "docs", "documentation", "reference", "guide", "manual", "article", "articles", "handbook", "readme"];
@@ -223,30 +224,44 @@ const KNOWN_COMPONENTS: readonly KnownComponent[] = ["emdash", "pi", "commerce",
 const COMPONENT_SPECS: ReadonlyArray<{
   readonly key: KnownComponent;
   readonly label: string;
+  readonly namePattern: RegExp;
   readonly pattern: RegExp;
 }> = [
-  { key: "emdash", label: "EmDash", pattern: /\bemdash\s+v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/i },
+  {
+    key: "emdash",
+    label: "EmDash",
+    namePattern: /\bemdash\b/i,
+    pattern: /\bemdash\s+v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/i,
+  },
   {
     key: "pi",
     label: "Pi",
+    namePattern: /(?:@dinkuskit\/pi|\bdinkus[\s-]+pi\b|\bdinkuskit\s+pi\b|\bpi\b)/i,
     pattern: /(?:@dinkuskit\/pi|\bdinkus[\s-]+pi\b|\bdinkuskit\s+pi\b|\bpi\b)\s+v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/i,
   },
   {
     key: "commerce",
     label: "Commerce",
+    namePattern: /(?:@dinkuskit\/commerce|\bdinkus(?:kit)?\s+commerce\b|\bcommerce\b)/i,
     pattern: /(?:@dinkuskit\/commerce|\bdinkus(?:kit)?\s+commerce\b|\bcommerce\b)\s+v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/i,
   },
   {
     key: "payments",
     label: "Payments",
+    namePattern: /(?:@dinkuskit\/payments|\bdinkus(?:kit)?\s+payments\b|\bpayments\b)/i,
     pattern: /(?:@dinkuskit\/payments|\bdinkus(?:kit)?\s+payments\b|\bpayments\b)\s+v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/i,
   },
   {
     key: "ship",
     label: "Ship",
+    namePattern: /(?:@dinkuskit\/ship|\bdinkus(?:kit)?\s+ship\b|\bship\b)/i,
     pattern: /(?:@dinkuskit\/ship|\bdinkus(?:kit)?\s+ship\b|\bship\b)\s+v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/i,
   },
 ];
+
+const RELEASE_QUALIFIER_RE = /^(?:stable(?:\s+registry)?|registry|beta|alpha|canary|rc|preview|draft|latest|current|experimental|public|hosted|self-hosted|optional|unreleased)(?:\s+(?:release|channel|build|registry|only|docs?))?$/i;
+const LEADING_CONNECTOR_RE = /^(?:(?:with|on|for|via|using|requires|requiring|and|plus|including)\s+|w\/\s*)+/i;
+const CLAUSE_SPLIT_RE = /[;,()&]|\s+\+\s+|\s+\/\s+|\s+\band\b\s+/i;
 
 export function isValidCanonicalDocId(id: unknown): id is string {
   return typeof id === "string" && id.length > 0 && id.length <= 160 && CANONICAL_DOC_ID_RE.test(id);
@@ -302,7 +317,11 @@ export function planPublicDocsQuery(prompt: string): DocsQueryPlan {
   const padded = ` ${words} `;
   const has = (phrase: string) => padded.includes(` ${phrase} `);
   const branded = has("dinkuskit") || has("dinkus") || has("emdash");
-  if (WRITING_COMMAND.test(words.trim()) || (!branded && has("raspberry pi"))) return { kind: "skip" };
+  const trimmedWords = words.trim();
+  const isDocsSummary = SUMMARIZE_COMMAND.test(trimmedWords) && branded && DOCS_WORDS.some(has);
+  if ((!isDocsSummary && WRITING_COMMAND.test(trimmedWords)) || (!branded && has("raspberry pi"))) {
+    return { kind: "skip" };
+  }
 
   // Workflows precede product-only searches. Generic words may refine a
   // recognized topic, but cannot initiate a lookup by themselves.
@@ -388,24 +407,48 @@ export function evaluateVersionScope(
   }
 
   const parsed: Array<{ key: KnownComponent; label: string; docVersion: string }> = [];
-  for (const spec of COMPONENT_SPECS) {
-    const match = spec.pattern.exec(version);
-    if (match?.[1] && SEMVER_RE.test(match[1])) {
-      parsed.push({ key: spec.key, label: spec.label, docVersion: match[1] });
-    }
-  }
+  const unverified: string[] = [];
+  const addUnverified = (label: string) => {
+    if (!unverified.includes(label)) unverified.push(label);
+  };
 
-  // Detect any unrecognized versioned component segments so we never claim a full match.
-  const unrecognizedSegments: string[] = [];
-  for (const rawSegment of version.split(";")) {
-    const segment = rawSegment.replace(/\([^)]*\)/g, "").trim();
-    if (!segment) continue;
-    const hasSemver = /\b\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\b/.test(segment);
-    if (!hasSemver) continue;
-    const matchedKnown = COMPONENT_SPECS.some(spec => spec.pattern.test(segment));
-    if (!matchedKnown) {
-      unrecognizedSegments.push(segment.slice(0, 60));
+  for (const rawClause of version.split(CLAUSE_SPLIT_RE)) {
+    let remaining = rawClause.replace(LEADING_CONNECTOR_RE, "").trim();
+    if (!remaining || RELEASE_QUALIFIER_RE.test(remaining)) continue;
+
+    let matchedKnownInClause = false;
+    for (const spec of COMPONENT_SPECS) {
+      let match = spec.pattern.exec(remaining);
+      while (match?.[1] && SEMVER_RE.test(match[1])) {
+        matchedKnownInClause = true;
+        parsed.push({ key: spec.key, label: spec.label, docVersion: match[1] });
+        remaining = `${remaining.slice(0, match.index)} ${remaining.slice(match.index + match[0].length)}`
+          .replace(/\s+/g, " ")
+          .replace(/^[:\s-]+|[:\s-]+$/g, "")
+          .replace(LEADING_CONNECTOR_RE, "")
+          .trim();
+        match = spec.pattern.exec(remaining);
+      }
     }
+
+    if (!remaining || RELEASE_QUALIFIER_RE.test(remaining)) continue;
+    if (!matchedKnownInClause) {
+      const matchedName = COMPONENT_SPECS.find(spec => spec.namePattern.test(remaining));
+      if (matchedName) {
+        const rest = remaining
+          .replace(matchedName.namePattern, " ")
+          .replace(/\s+/g, " ")
+          .replace(/^[:\s-]+|[:\s-]+$/g, "")
+          .replace(LEADING_CONNECTOR_RE, "")
+          .trim();
+        addUnverified(matchedName.label);
+        if (rest && !RELEASE_QUALIFIER_RE.test(rest)) {
+          addUnverified(rest.slice(0, 60));
+        }
+        continue;
+      }
+    }
+    addUnverified(remaining.slice(0, 60));
   }
 
   if (parsed.length === 0) {
@@ -416,18 +459,14 @@ export function evaluateVersionScope(
   }
 
   const mismatches: Array<{ label: string; docVersion: string; installedVersion: string }> = [];
-  const unverified: string[] = [];
 
   for (const entry of parsed) {
     const installed = knownVersions[entry.key];
     if (!installed) {
-      unverified.push(entry.label);
+      addUnverified(entry.label);
     } else if (installed !== entry.docVersion) {
       mismatches.push({ label: entry.label, docVersion: entry.docVersion, installedVersion: installed });
     }
-  }
-  for (const seg of unrecognizedSegments) {
-    unverified.push(seg);
   }
 
   if (mismatches.length > 0) {
