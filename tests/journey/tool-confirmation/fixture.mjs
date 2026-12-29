@@ -74,7 +74,7 @@ export async function start({ principal, request, confirm, providerVersion }) {
     if (op === "ask") return show("answer", note);
     if (op !== "suggest" || note.title === title) fail(409);
     const suggestion = await call(propose, { id, revision, title });
-    if (suggestion.revision !== revision || suggestion.title !== title) fail(409);
+    if (suggestion.revision !== revision || suggestion.title !== title || suggestion.previousTitle !== note.title) fail(409);
     show("review", note);
   }
 

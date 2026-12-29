@@ -10,5 +10,7 @@
   "outputLimit": "Pi reached its output limit. Ask for a shorter response.",
   "unconfirmed": "The provider may have received this prompt. Check before retrying to avoid sending it twice.",
   "chooseProvider": "Choose a provider for this editor first",
+  "collectionMissing": "This collection could not be found on the site. Check enabled collections in Pi Assistant settings.",
+  "schemaUnavailable": "Could not verify access to this collection right now. Check schema permissions and try again.",
   "incomplete": "No complete alternative available"
 }

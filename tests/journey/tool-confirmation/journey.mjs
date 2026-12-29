@@ -35,7 +35,7 @@ function double() {
       assert.equal(name, names[1]);
       assert.deepEqual(args, { ...note, title: "Morning light" });
       calls.push("propose");
-      return { structuredContent: args };
+      return { structuredContent: { ...args, previousTitle: fixture.previousTitle ?? note.title } };
     },
     confirm(who, change) {
       // Recheck at the actual write, with no await between comparison and update.
@@ -103,6 +103,14 @@ async function exercise(label, test) {
 }
 
 try {
+  await exercise("a proposal for a different previous title cannot reach owner review", async ({ site, key, reject }) => {
+    site.previousTitle = "Another title";
+    const ticket = await key();
+    await reject("suggest", ticket, 409);
+    await reject("handoff", ticket, 409);
+    assert.equal(site.calls.includes("confirm"), false);
+  });
+
   await exercise("read, private preview, dismiss and ordinary cancel; no owner call", async ({ site, page, click, button, shot, key, review, reject }) => {
     await click("What’s the title?", "What’s the title?");
     await expect(page.locator("#message")).toContainText("First light");
