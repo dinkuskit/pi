@@ -337,3 +337,306 @@ test("project links are never authority; actor switches, revocations, TOCTOU, an
   });
   assert.equal(revokedRead.status, 403);
 });
+
+test("constructor rejects non-function permission callbacks", () => {
+  const selections = createSelectionStore();
+  const base = {
+    siteId: SITE_ID,
+    resolveActor: () => null,
+    selections,
+    callContentGet: async () => ({ ok: false, status: 403, code: "FORBIDDEN" }),
+  };
+
+  for (const invalid of [null, "yes", 1, {}]) {
+    assert.throws(() => createSelectedTitleAuthority({ ...base, canReadTitle: invalid }), TypeError);
+    assert.throws(() => createSelectedTitleAuthority({ ...base, checkSelection: invalid }), TypeError);
+  }
+});
+
+test("async, non-boolean, and throwing permission checks fail closed at issuance, authorize, and read-field", async () => {
+  const target = { collection: "pages", id: "page_1", locale: "en", rev: "rev_1", field: "title" };
+  const validActor = { id: "editor-a", role: Role.EDITOR, scopes: ["content:read"], active: true };
+  const validData = { _rev: "rev_1", item: { id: "page_1", locale: "en", data: { title: "Saved Title" } } };
+
+  const makePost = (authority) => async (path, body) => {
+    const res = await authority.handleRequest(new Request(`https://emdash-site.internal${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }));
+    const text = await res.text();
+    assert.doesNotMatch(text, /boom|secret|sel_/i);
+    return { status: res.status, body: JSON.parse(text) };
+  };
+
+  for (const [label, canReadImpl] of [
+    ["async false", async () => false],
+    ["truthy string", async () => "yes"],
+    ["truthy number", async () => 1],
+    ["truthy object", async () => ({})],
+    ["sync truthy string", () => "yes"],
+    ["rejecting promise", async () => { throw new Error("boom secret canRead"); }],
+    ["sync throw", () => { throw new Error("boom secret sync"); }],
+  ]) {
+    let reads = 0;
+    let stored = 0;
+    const baseStore = createSelectionStore();
+    const selections = {
+      get: (t) => baseStore.get(t),
+      set: (t, r) => { stored += 1; return baseStore.set(t, r); },
+      delete: (t) => baseStore.delete(t),
+    };
+    let allowCanRead = false;
+    const authority = createSelectedTitleAuthority({
+      siteId: SITE_ID,
+      resolveActor: () => validActor,
+      selections,
+      canReadTitle: (actor) => (allowCanRead ? Promise.resolve(true) : canReadImpl(actor)),
+      callContentGet: async () => {
+        reads += 1;
+        return { ok: true, data: validData };
+      },
+    });
+    const postJson = makePost(authority);
+
+    const deniedIssue = await authority.issueSelection({ actorId: "editor-a", target });
+    assert.deepEqual(deniedIssue, { ok: false, status: 403, code: "FORBIDDEN", reason: "restricted" }, `issue ${label}`);
+    assert.equal(reads, 0, `issue zero reads ${label}`);
+    assert.equal(stored, 0, `issue zero store ${label}`);
+
+    allowCanRead = true;
+    const issued = await authority.issueSelection({ actorId: "editor-a", target });
+    assert.equal(issued.ok, true, `allow issue ${label}`);
+    allowCanRead = false;
+
+    for (const phase of ["start", "before_tool", "after_tool", "resume", "status", "result"]) {
+      const deniedAuth = await postJson("/authorize", {
+        site: SITE_ID,
+        actor: "editor-a",
+        phase,
+        selectionToken: issued.selectionToken,
+        target,
+      });
+      assert.equal(deniedAuth.status, 403, `authorize ${phase} ${label}`);
+      assert.equal(deniedAuth.body.error, "FORBIDDEN", `authorize code ${phase} ${label}`);
+    }
+    const deniedRead = await postJson("/read-field", {
+      site: SITE_ID,
+      actor: "editor-a",
+      selectionToken: issued.selectionToken,
+      target,
+    });
+    assert.equal(deniedRead.status, 403, `read-field ${label}`);
+    assert.equal(deniedRead.body.error, "FORBIDDEN", `read-field code ${label}`);
+    assert.equal(deniedRead.body.value, undefined, `read-field no leak ${label}`);
+  }
+
+  for (const [label, checkImpl] of [
+    ["async false", async () => false],
+    ["truthy string", async () => "yes"],
+    ["truthy number", () => 1],
+    ["truthy object", async () => ({})],
+    ["rejecting promise", async () => { throw new Error("boom secret check"); }],
+    ["sync throw", () => { throw new Error("boom secret check sync"); }],
+  ]) {
+    let reads = 0;
+    let stored = 0;
+    const seen = [];
+    const baseStore = createSelectionStore();
+    const selections = {
+      get: (t) => baseStore.get(t),
+      set: (t, r) => { stored += 1; return baseStore.set(t, r); },
+      delete: (t) => baseStore.delete(t),
+    };
+    let allowCheck = false;
+    const authority = createSelectedTitleAuthority({
+      siteId: SITE_ID,
+      resolveActor: () => validActor,
+      selections,
+      canReadTitle: async () => true,
+      checkSelection: (input) => {
+        seen.push(input);
+        return allowCheck ? Promise.resolve(true) : checkImpl(input);
+      },
+      callContentGet: async () => {
+        reads += 1;
+        return { ok: true, data: validData };
+      },
+    });
+    const postJson = makePost(authority);
+
+    const deniedIssue = await authority.issueSelection({ actorId: "editor-a", target });
+    assert.deepEqual(deniedIssue, { ok: false, status: 403, code: "FORBIDDEN", reason: "restricted" }, `check issue ${label}`);
+    assert.equal(reads, 0, `check issue zero reads ${label}`);
+    assert.equal(stored, 0, `check issue zero store ${label}`);
+    assert.equal(seen[0].phase, "start", `check issue phase ${label}`);
+    assert.equal(seen[0].selectionToken, null, `check issue token ${label}`);
+
+    allowCheck = true;
+    const issued = await authority.issueSelection({ actorId: "editor-a", target });
+    assert.equal(issued.ok, true, `check allow issue ${label}`);
+    allowCheck = false;
+
+    for (const phase of ["start", "before_tool", "after_tool", "resume", "status", "result"]) {
+      const deniedAuth = await postJson("/authorize", {
+        site: SITE_ID,
+        actor: "editor-a",
+        phase,
+        selectionToken: issued.selectionToken,
+        target,
+      });
+      assert.equal(deniedAuth.status, 403, `check authorize ${phase} ${label}`);
+      assert.equal(deniedAuth.body.error, "FORBIDDEN", `check authorize code ${phase} ${label}`);
+    }
+    const deniedRead = await postJson("/read-field", {
+      site: SITE_ID,
+      actor: "editor-a",
+      selectionToken: issued.selectionToken,
+      target,
+    });
+    assert.equal(deniedRead.status, 403, `check read-field ${label}`);
+    assert.equal(deniedRead.body.error, "FORBIDDEN", `check read-field code ${label}`);
+  }
+
+  // Throwing resolveActor, selections.get, and callContentGet fail closed with no error leak.
+  let throwActor = true;
+  let throwGet = false;
+  let throwRead = false;
+  let actorOverride = validActor;
+  const backing = createSelectionStore();
+  const guarded = createSelectedTitleAuthority({
+    siteId: SITE_ID,
+    resolveActor: async () => {
+      if (throwActor) throw new Error("boom secret actor");
+      return actorOverride;
+    },
+    selections: {
+      get: async (t) => {
+        if (throwGet) throw new Error("boom secret store");
+        return backing.get(t);
+      },
+      set: (t, r) => backing.set(t, r),
+      delete: (t) => backing.delete(t),
+    },
+    callContentGet: async () => {
+      if (throwRead) throw new Error("boom secret mcp");
+      return { ok: true, data: validData };
+    },
+    canReadTitle: async () => true,
+  });
+  const postGuarded = makePost(guarded);
+
+  assert.equal((await guarded.issueSelection({ actorId: "editor-a", target })).status, 403);
+  throwActor = false;
+
+  // Missing scopes array fails closed instead of throwing during spread.
+  actorOverride = { id: "editor-a", role: Role.EDITOR };
+  assert.equal((await guarded.issueSelection({ actorId: "editor-a", target })).status, 403);
+  actorOverride = validActor;
+
+  const okSel = await guarded.issueSelection({ actorId: "editor-a", target });
+  assert.equal(okSel.ok, true);
+
+  throwGet = true;
+  assert.equal((await postGuarded("/authorize", { site: SITE_ID, actor: "editor-a", phase: "resume", selectionToken: okSel.selectionToken, target })).status, 403);
+  throwGet = false;
+
+  throwRead = true;
+  assert.equal((await postGuarded("/authorize", { site: SITE_ID, actor: "editor-a", phase: "resume", selectionToken: okSel.selectionToken, target })).status, 403);
+  assert.equal((await postGuarded("/read-field", { site: SITE_ID, actor: "editor-a", selectionToken: okSel.selectionToken, target })).status, 403);
+});
+
+test("post-read authorize phases revalidate live role, selection, revision, locale, and field", async () => {
+  const target = { collection: "pages", id: "page_1", locale: "en", rev: "rev_1", field: "title" };
+  let actor = { id: "editor-a", role: Role.EDITOR, scopes: ["content:read"], active: true };
+  let mcpResponse = { ok: true, data: { _rev: "rev_1", item: { id: "page_1", locale: "en", data: { title: "Saved" } } } };
+  let revokeAfterCall = false;
+  let calls = 0;
+
+  const selections = createSelectionStore();
+  const authority = createSelectedTitleAuthority({
+    siteId: SITE_ID,
+    resolveActor: async (id) => (actor && actor.id === id ? actor : null),
+    selections,
+    callContentGet: async () => {
+      calls += 1;
+      const result = mcpResponse;
+      if (revokeAfterCall) {
+        actor = { id: "editor-a", role: Role.EDITOR, scopes: [], active: true };
+      }
+      return result;
+    },
+  });
+
+  const postJson = async (path, body) => {
+    const res = await authority.handleRequest(new Request(`https://emdash-site.internal${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }));
+    return { status: res.status, body: await res.json() };
+  };
+
+  const issued = await authority.issueSelection({ actorId: "editor-a", target });
+  assert.equal(issued.ok, true);
+
+  // Allow path across all authorize phases and read-field.
+  for (const phase of ["start", "before_tool", "after_tool", "resume", "status", "result"]) {
+    const ok = await postJson("/authorize", { site: SITE_ID, actor: "editor-a", phase, selectionToken: issued.selectionToken, target });
+    assert.equal(ok.status, 200, `allow ${phase}`);
+  }
+  const readOk = await postJson("/read-field", { site: SITE_ID, actor: "editor-a", selectionToken: issued.selectionToken, target });
+  assert.equal(readOk.status, 200);
+  assert.equal(readOk.body.value, "Saved");
+
+  // Edit during pause (_rev changed) -> 409 STALE_TARGET on after_tool, resume, status, result, and read-field.
+  mcpResponse = { ok: true, data: { _rev: "rev_2", item: { id: "page_1", locale: "en", data: { title: "Edited" } } } };
+  for (const phase of ["after_tool", "resume", "status", "result"]) {
+    const stale = await postJson("/authorize", { site: SITE_ID, actor: "editor-a", phase, selectionToken: issued.selectionToken, target });
+    assert.equal(stale.status, 409, `stale ${phase}`);
+    assert.equal(stale.body.error, "STALE_TARGET", `stale code ${phase}`);
+  }
+  assert.equal((await postJson("/read-field", { site: SITE_ID, actor: "editor-a", selectionToken: issued.selectionToken, target })).status, 409);
+
+  // Locale mismatch during pause -> 409 STALE_TARGET.
+  mcpResponse = { ok: true, data: { _rev: "rev_1", item: { id: "page_1", locale: "fr", data: { title: "Titre" } } } };
+  for (const phase of ["after_tool", "resume", "status", "result"]) {
+    const localeMismatch = await postJson("/authorize", { site: SITE_ID, actor: "editor-a", phase, selectionToken: issued.selectionToken, target });
+    assert.equal(localeMismatch.status, 409, `locale ${phase}`);
+    assert.equal(localeMismatch.body.error, "STALE_TARGET", `locale code ${phase}`);
+  }
+  assert.equal((await postJson("/read-field", { site: SITE_ID, actor: "editor-a", selectionToken: issued.selectionToken, target })).status, 409);
+
+  // Field removed during pause -> 422 MISSING_FIELD.
+  mcpResponse = { ok: true, data: { _rev: "rev_1", item: { id: "page_1", locale: "en", data: {} } } };
+  for (const phase of ["after_tool", "resume", "status", "result"]) {
+    const missing = await postJson("/authorize", { site: SITE_ID, actor: "editor-a", phase, selectionToken: issued.selectionToken, target });
+    assert.equal(missing.status, 422, `missing ${phase}`);
+    assert.equal(missing.body.error, "MISSING_FIELD", `missing code ${phase}`);
+  }
+  assert.equal((await postJson("/read-field", { site: SITE_ID, actor: "editor-a", selectionToken: issued.selectionToken, target })).status, 422);
+
+  // Entry deleted during pause -> 409 STALE_TARGET.
+  mcpResponse = { ok: false, status: 409, code: "STALE_TARGET" };
+  for (const phase of ["after_tool", "resume", "status", "result"]) {
+    const deleted = await postJson("/authorize", { site: SITE_ID, actor: "editor-a", phase, selectionToken: issued.selectionToken, target });
+    assert.equal(deleted.status, 409, `deleted ${phase}`);
+    assert.equal(deleted.body.error, "STALE_TARGET", `deleted code ${phase}`);
+  }
+
+  // Post-read TOCTOU revocation takes precedence over STALE_TARGET (zero oracle).
+  revokeAfterCall = true;
+  const revokedAfter = await postJson("/authorize", { site: SITE_ID, actor: "editor-a", phase: "resume", selectionToken: issued.selectionToken, target });
+  assert.equal(revokedAfter.status, 403);
+  assert.equal(revokedAfter.body.error, "FORBIDDEN");
+  revokeAfterCall = false;
+
+  // Role downgrade during pause -> 403 FORBIDDEN without calling content_get.
+  actor = { id: "editor-a", role: Role.AUTHOR, scopes: ["content:read"], active: true };
+  const callsBeforeDowngrade = calls;
+  for (const phase of ["after_tool", "resume", "status", "result"]) {
+    const downgraded = await postJson("/authorize", { site: SITE_ID, actor: "editor-a", phase, selectionToken: issued.selectionToken, target });
+    assert.equal(downgraded.status, 403, `downgrade ${phase}`);
+  }
+  assert.equal(calls, callsBeforeDowngrade);
+});
