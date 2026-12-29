@@ -23,7 +23,7 @@ function fixture() {
     state.calls.push(body);
     await state.during?.();
     const { binding, scope, id, model } = body;
-    return Response.json({ ok: true, binding, scope, id, model, status: "completed", reply: state.reply });
+    return Response.json({ ok: true, binding, scope, id, model, status: state.status ?? "completed", reason: state.reason, reply: state.reply });
   } });
   const { ctx } = host;
   const entry = { collection: "pages", id: "spring", locale: "en", version: 5 };
@@ -137,5 +137,26 @@ test("in-flight changes or unusable replies never render as suggestions", async 
     assert.equal(fx.state.calls.length, 1, name);
     assert.ok(!JSON.stringify(blocks).includes(reply), name);
     assert.equal(fx.host.kv.size, 0);
+  }
+});
+
+test("failed and uncertain title requests retain safe guidance without exposing partial text or retrying", async () => {
+  for (const [status, reason, guidance] of [
+    ["failed", "billing", /billing and usage limits/],
+    ["failed", "auth", /sign-in under Providers/],
+    ["failed", "private-diagnostic", /may have received/],
+    ["offline", undefined, /Check before retrying/],
+    ["truncated", undefined, /Suggestion unavailable/],
+    ["interrupted", undefined, /Suggestion unavailable/],
+  ]) {
+    const fx = fixture();
+    const form = await fx.select();
+    Object.assign(fx.state, { status, reason, reply: "partial-title" });
+    if (status === "offline") fx.state.during = () => { throw new Error("private-diagnostic"); };
+    const rendered = JSON.stringify(await fx.send(form));
+    assert.match(rendered, guidance, status);
+    assert.doesNotMatch(rendered, /private-diagnostic|partial-title/);
+    await fx.send(form);
+    assert.equal(fx.state.calls.length, 1);
   }
 });

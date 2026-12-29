@@ -36,7 +36,7 @@ choose **Use current title**. Review the text, edit “Shorten this for the
 cover” if needed, then **Send**. Compare the suggestion or **Discard** it.
 This panel cannot apply, save or publish. EmDash can autosave your own
 edits and refresh the panel. See [access, data shared and the offline
-walkthrough](proof/spring/PROOF.md).
+walkthrough](https://github.com/dinkuskit/pi/blob/main/proof/spring/PROOF.md).
 
 ## Review and execution
 

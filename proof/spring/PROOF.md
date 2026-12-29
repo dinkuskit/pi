@@ -83,7 +83,7 @@ integration or edit authority comes from this reference.
   unsaved text and “Shorten this for the cover”. The response was **Spring
   in the city**. Replay made no second call. **Touch Discard**
   left the editor value unchanged. There was no patch, save or publish by Pi.
-- Native autosave PUTs started about **2,021 ms** and **2,019 ms** after the
+- Native autosave PUTs started about **2,024 ms** and **2,014 ms** after the
   two editors began filling the title, respectively. The first saved the
   editor’s text, not the suggestion. EmDash’s 2,000 ms debounce and version
   refresh are active: a slow user or turn can lose the form or comparison.
@@ -110,11 +110,16 @@ integration or edit authority comes from this reference.
   The general Pi panel reported the disabled collection. Neither draft panel
   mounted there. This is not a new MCP client or chooser in the plugin.
 
-Quick passed 109 tests (72,883-byte backend). The independent discovery and
+Quick passed 110 tests (72,950-byte backend). The independent discovery and
 execution suites passed 76 tests; the owner-confirmation browser journey
 passed ten cases. [Panel tests](../../tests/current-title.test.mjs) include
 concurrent Send, switched actor/site, stale schema, scope, revision, value,
-model and in-flight changes.
+model and in-flight changes. The title panel shows Pi’s fixed guidance on
+billing and sign-in failures. If delivery is uncertain, check the provider
+before sending again. The regression test also checks that partial replies
+and provider diagnostics stay out of error messages and replay sends nothing.
+The npm archive includes the README. Its walkthrough link points to this
+file on GitHub because the proof directory is excluded from the package.
 
 ## Why no Apply
 
