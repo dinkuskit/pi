@@ -189,9 +189,10 @@ All requests use `POST /conversations` with `action`, `siteScope`, and `actorId`
   (`errorCode: "INTERRUPTED"`).
 - `set_policy` / `get_policy` / `discover_tools` — Configure and inspect
   per-plugin merchant access controls (`off`, `view`, `suggest`) plus
-  `disabledTools` scoped per actor or per site, and inspect compact live MCP
-  tool summaries discovered via [discoverTools](src/tool-discovery.ts) against
-  `EMDASH_SITE` / `EMDASH_SITE_URL`.
+  `disabledTools` scoped per actor or per site (site-wide policy changes require
+  `manageStore: true`), and inspect compact live MCP tool summaries discovered
+  via [discoverTools](src/tool-discovery.ts) against `EMDASH_SITE` /
+  `EMDASH_SITE_URL`.
 
 ### Live MCP tool & navigation invariants
 

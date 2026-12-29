@@ -1361,6 +1361,9 @@ export class ConversationsManager {
     if (policyScope !== "actor" && policyScope !== "site") {
       return jsonResponse({ ok: false, error: "INVALID_REQUEST" }, 400);
     }
+    if (policyScope === "site" && body.manageStore !== true) {
+      return jsonResponse({ ok: false, error: "FORBIDDEN" }, 403);
+    }
 
     const targetActor = policyScope === "site" ? "" : identity.actorId;
     const existing = this.readStoredPolicy(identity.siteScope, targetActor) ?? defaultPluginPolicy();

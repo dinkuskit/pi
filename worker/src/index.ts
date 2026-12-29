@@ -78,10 +78,20 @@ export class EmDashPiDurableAgent {
     return this.conversations;
   }
 
+  private pruneExpiredConversationReceipts(): void {
+    const sql = (this.ctx.storage as unknown as {
+      sql?: { exec(query: string, ...bindings: Array<string | number>): { toArray(): unknown[] } };
+    })?.sql;
+    if (!sql) return;
+    const exists = sql.exec(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pi_conv_receipts'",
+    ).toArray();
+    if (exists.length === 0) return;
+    sql.exec("DELETE FROM pi_conv_receipts WHERE expires_at <= ?", Date.now());
+  }
+
   async alarm(): Promise<void> {
-    if (this.conversations) {
-      this.conversations.pruneExpiredReceipts();
-    }
+    this.pruneExpiredConversationReceipts();
     if (this.env.PI_DURABLE_READ_TASK_ENABLED !== "true") return;
     const manager = await this.getDurableRead();
     await manager.alarm();

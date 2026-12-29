@@ -7,6 +7,7 @@ import test from "node:test";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { ConversationsManager } from "../src/conversations.ts";
+import { EmDashPiDurableAgent } from "../src/index.ts";
 import { PUBLIC_DOCS_ORIGIN } from "../src/docs-lookup.ts";
 
 const BINDING = "sample-worker-binding";
@@ -993,14 +994,32 @@ test("live MCP discovery, progressive disclosure, docs lookup, per-plugin off/vi
   assert.match(secondReqDump, /inventory__get_item.*blocked by policy/);
   assert.equal(state.mutations, 0);
 
-  // Site-level policy caps actor-level policy: site sets my-bakery to "view" -> actor cannot widen to "suggest"!
-  await env.call({
+  // Non-admin editors without manageStore: true cannot modify policyScope: "site".
+  for (const manageStore of [undefined, false, "true"]) {
+    const deniedSitePol = await env.call({
+      action: "set_policy",
+      siteScope: SITE_A,
+      actorId: EDITOR_A,
+      policyScope: "site",
+      ...(manageStore !== undefined ? { manageStore } : {}),
+      plugins: { "my-bakery": "off" },
+    });
+    assert.equal(deniedSitePol.status, 403);
+    assert.deepEqual(deniedSitePol.json, { ok: false, error: "FORBIDDEN" });
+  }
+  // Confirm unauthorized attempts did not alter policy (my-bakery remains "suggest" for EDITOR_A).
+  assert.equal((await env.call({ action: "get_policy", siteScope: SITE_A, actorId: EDITOR_A })).json.policy.plugins["my-bakery"], "suggest");
+
+  // Store admin (manageStore: true) site-level policy caps actor-level policy: site sets my-bakery to "view" -> actor cannot widen to "suggest"!
+  const allowedSitePol = await env.call({
     action: "set_policy",
     siteScope: SITE_A,
     actorId: EDITOR_A,
     policyScope: "site",
+    manageStore: true,
     plugins: { "my-bakery": "view" },
   });
+  assert.equal(allowedSitePol.status, 200);
   const cappedPol = await env.call({ action: "get_policy", siteScope: SITE_A, actorId: EDITOR_A });
   assert.equal(cappedPol.json.policy.plugins["my-bakery"], "view");
 
@@ -1165,4 +1184,58 @@ test("read-only 'Open this for the merchant' view-navigation hints: verified rea
   assert.equal(afterAccessRevoke.json.message.navigationHints, undefined);
   assert.ok(afterAccessRevoke.json.message.navigationFallbacks.some(f => f.reason === "access_denied" && f.plugin === "inventory"));
   assert.equal(state.mutations, 0);
+});
+
+test("cold-wake EmDashPiDurableAgent.alarm() prunes expired receipts without creating tables on untouched objects", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-cold-alarm-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Untouched DO (no pi_conv_receipts table yet): alarm() must NOT create any tables.
+  const emptyStore = createSqliteDoStorage(join(dir, "empty.sqlite"));
+  t.after(() => emptyStore.close());
+  const emptyAgent = new EmDashPiDurableAgent(emptyStore.ctx, {});
+  await emptyAgent.alarm();
+  const emptyTables = emptyStore.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all();
+  assert.deepEqual(emptyTables, []);
+
+  // 2. Existing DO with pi_conv_receipts containing expired + active rows:
+  // A fresh (cold) EmDashPiDurableAgent (with `this.conversations` undefined) prunes ONLY expired rows.
+  const populatedStore = createSqliteDoStorage(join(dir, "populated.sqlite"));
+  t.after(() => populatedStore.close());
+  const now = Date.now();
+  populatedStore.db.exec(`
+    CREATE TABLE pi_conv_receipts (
+      receipt_key TEXT PRIMARY KEY,
+      request_id TEXT NOT NULL,
+      conversation_id TEXT NOT NULL,
+      site_scope TEXT NOT NULL,
+      actor_id TEXT NOT NULL,
+      state TEXT NOT NULL,
+      error_code TEXT,
+      assistant_message_id TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL
+    );
+  `);
+  populatedStore.db
+    .prepare(
+      `INSERT INTO pi_conv_receipts
+        (receipt_key, request_id, conversation_id, site_scope, actor_id, state, error_code, assistant_message_id, created_at, updated_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, 'completed', NULL, NULL, ?, ?, ?)`,
+    )
+    .run("k-expired", "req-old", "conv_00000000000000000000000000000001", SITE_A, EDITOR_A, now - 10_000, now - 10_000, now - 1_000);
+  populatedStore.db
+    .prepare(
+      `INSERT INTO pi_conv_receipts
+        (receipt_key, request_id, conversation_id, site_scope, actor_id, state, error_code, assistant_message_id, created_at, updated_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, 'completed', NULL, NULL, ?, ?, ?)`,
+    )
+    .run("k-active", "req-new", "conv_00000000000000000000000000000001", SITE_A, EDITOR_A, now, now, now + 60_000);
+
+  const coldAgent = new EmDashPiDurableAgent(populatedStore.ctx, {});
+  await coldAgent.alarm();
+
+  const remaining = populatedStore.db.prepare("SELECT request_id FROM pi_conv_receipts").all().map(r => r.request_id);
+  assert.deepEqual(remaining, ["req-new"]);
 });
