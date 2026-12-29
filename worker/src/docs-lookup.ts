@@ -208,8 +208,6 @@ const CANONICAL_VOCABULARY: readonly VocabularyEntry[] = [
 
 const CANONICAL_TERM_SET: ReadonlySet<string> = new Set(CANONICAL_VOCABULARY.map(entry => entry.term));
 
-const OTHER_WORKSPACES = ["google", "physical", "desk", "office", "workbench", "craft", "garage", "sewing", "woodworking", "ergonomic"];
-const OTHER_CANVASES = ["html", "html5", "javascript", "getcontext", "art", "artist", "paint", "painting", "easel", "fabric"];
 const DOCS_WORDS = ["doc", "docs", "documentation", "reference", "guide", "manual", "article", "articles", "handbook", "readme"];
 
 const CANONICAL_QUERY_RE = /^[a-z]+(?: [a-z]+)*$/;
@@ -321,11 +319,6 @@ export function planPublicDocsQuery(prompt: string): DocsQueryPlan {
   for (const entry of CANONICAL_VOCABULARY) {
     if (!entry.aliases.some(has)) {
       if (!has(entry.term) || !entry.pairedWith?.some(has)) continue;
-      // Disambiguate only the unqualified product pair, never a literal workflow.
-      if (entry.term === "workspace" && OTHER_WORKSPACES.some(word =>
-        has(`${word} workspace`) || has(`workspace for ${word}`))) continue;
-      if (entry.term === "canvas" && OTHER_CANVASES.some(word =>
-        has(`${word} canvas`) || has(`canvas for ${word}`) || has(`${word} on canvas`))) continue;
     }
     if (entry.specificity === "product") {
       if (terms.length || (entry.term === "pi" && has("pi durable"))) continue;
