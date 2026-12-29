@@ -63,6 +63,7 @@ socket path would exceed the platform limit.
 ```sh
 npm ci --offline --ignore-scripts --no-audit --no-fund
 bin/verify-pi quick
+node --test tests/current-title.test.mjs tests/bridge-budget.test.mjs tests/ask-pi-title.test.mjs tests/selected-title.test.mjs
 (cd worker && npm ci --offline --ignore-scripts --no-audit --no-fund && npm test)
 (cd tests/journey && npm ci --offline --ignore-scripts --no-audit --no-fund && \
   node spring/journey.mjs && node spring/continuity.mjs && node spring/autosave.mjs)
@@ -92,6 +93,42 @@ reference then, using its own authorized project fixture in the same runtime.
 The standalone callback only records the reference. The database disappears
 at exit; a previous run’s IDs are not valid on another site. No project
 integration or edit authority comes from this reference.
+
+## Invocation budget and combined build
+
+The editor route creates one 30-call bridge budget per invocation. The
+Page title panel uses that budget for every interaction, including status
+checks and dismissal. On a valid Send:
+
+| Stage | Bridge calls |
+| --- | ---: |
+| Read settings and schema, then the versioned selection | 3 |
+| Check Page, schema and settings against the editor context | 3 |
+| Claim pending by conditional write, then dispatch once | 2 |
+| Recheck Page, schema and settings before showing a completed answer | 3 |
+| Record status against the pending revision | 1 |
+
+Before claiming, Pi requires six calls left and reserves the last four for
+the outcome. A completed Send used **12 calls**. An uncertain fetch used
+**9**, including the failed fetch and the status write. No retry loop runs
+on this path. Reload and replay of a current receipt took six reads each;
+acknowledgment added one conditional delete.
+
+The [boundary tests](../../tests/current-title.test.mjs) counted calls at
+the synthetic host and supplied the internal handler with the same budget
+already charged for unsuccessful conditional writes. With 18 prior calls,
+the receipt landed on call 30. With 19, Pi refused before changing the
+selection or contacting the model. An in-flight revision change or failed
+recheck withheld the answer. A failed terminal write left pending in the
+fixture; replay did not dispatch again. These are injected conditions, not
+claims that the browser normally spends 18 calls before Send. Reserving
+capacity does not guarantee storage availability or provider delivery.
+
+Quick passed **135 tests**, the focused subset **36**, and the Worker suite
+**167**. The Registry backend was **84,361 bytes** (limit 128 KiB). Each of
+the three journeys verified (200) and installed (201) that fresh build in a
+new synthetic store using EmDash 1.8.0, workerd and Chromium 149.0.7827.55.
+The browser checks used the installed panel without budget injection.
 
 ## Observed on the synthetic Spring issue
 
@@ -147,10 +184,11 @@ still present. Reselection captured the changed title; only a separate
 Send dispatched it. A French Page, an actor switch and a new tab did not
 inherit the question. Two simultaneous tab submissions for one selection
 produced one turn and one answer. Across the run there were five explicit
-submissions and three turns. The browser request scan checked URLs, bodies
-and browser-exposed headers in memory. Only explicit submissions contained
-question markers; no raw requests were saved. The published data and live
-pointer stayed unchanged and the summary ended at its original value.
+submissions and three turns. The browser scan checked URLs, bodies and
+browser-exposed headers of 124 requests in memory. Zero requests outside
+explicit submissions contained question markers; no raw requests were saved.
+The published data and live pointer stayed unchanged and the summary ended
+at its original value.
 
 The delayed-response run also checked a pause through autosave and touch
 Discard without sending. It then exercised these four deliveries:
@@ -168,8 +206,7 @@ no automatic retries. The only three saves were the editor’s title changes.
 The editor value, saved title, untouched summary, live pointer and published
 data were checked after each turn and reload. No patch was returned.
 
-Quick passed 121 tests (75,971-byte backend). The Worker suite passed
-167 tests. [Panel tests](../../tests/current-title.test.mjs) include
+[Panel tests](../../tests/current-title.test.mjs) include
 concurrent Send, switched actor/site, stale schema, scope, revision, value,
 model and in-flight changes. Switching the selected model invalidated the
 old selection; a fresh Send went to the new fixture model. Tests also cover

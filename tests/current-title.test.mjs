@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
+import { registerHooks } from "node:module";
+import { BridgeBudgetExhaustedError, createBridgeBudget } from "../src/bridge-budget.ts";
 import { validateBlockResponse } from "@emdash-cms/blocks/server";
 import plugin from "../dist/plugin.mjs";
 import { createHost } from "./host.mjs";
@@ -40,15 +42,19 @@ function fixture() {
   const row = { id: entry.id, type: "pages", locale: "en", version: 5, liveRevisionId: "live", draftRevisionId: "saved",
     updatedAt: "2026-01-01T00:00:05.000Z", data: { title: "Public name", summary: "Not selected" } };
   ctx.schema.getCollection = async () => schema;
-  ctx.content = { get: async () => { state.reads++; return row; } };
+  ctx.content = { get: async () => {
+    state.reads++;
+    if (state.readError) throw Error("offline");
+    return row;
+  } };
   const draft = { collection: "pages", entryId: entry.id, locale: "en", baseRevision: base(row), fields: { title },
     fieldDefinitions: [{ ...field }] };
   const route = host.route({}, entry);
   route.ui.surface = "content-editor-panel";
   route.ui.extensionId = "pi-page-title";
-  async function invoke(input) {
+  async function invoke(input, handler = panel) {
     const snapshot = input.type === "panel_load" ? {} : { draft: { ...draft, invocationId: crypto.randomUUID() } };
-    const response = await panel({ ...route, input: { ...input, ...snapshot } }, ctx);
+    const response = await handler({ ...route, input: { ...input, ...snapshot } }, ctx);
     assert.ok(validateBlockResponse(response).valid);
     assert.equal(response.patch, undefined);
     assert.doesNotMatch(JSON.stringify(response), /approve_entry|apply_entry|Public name|Not selected/);
@@ -61,8 +67,8 @@ function fixture() {
   };
   const select = blocks => invoke({ type: "block_action", action_id: "select_title",
     value: blocks?.flatMap(b => b.elements ?? []).find(b => b.action_id === "select_title")?.value });
-  const send = (blocks, text = instruction) => invoke({ type: "form_submit", action_id: formOf(blocks).submit.action_id,
-    block_id: formOf(blocks).block_id, values: { instruction: text } });
+  const send = (blocks, text = instruction, handler = panel) => invoke({ type: "form_submit", action_id: formOf(blocks).submit.action_id,
+    block_id: formOf(blocks).block_id, values: { instruction: text } }, handler);
   const configure = patch => ctx.settings.compareAndSet("connection", "1", JSON.stringify({ ...connection, ...patch }));
   const switchModel = () => configure({ choices: connection.choices.map(c => ({ ...c, model: "fixture/other" })) });
   return { state, host, ctx, schema, row, draft, route, entry, invoke, load, click, select, send, configure, switchModel };
@@ -95,6 +101,138 @@ test("Page-only selector is read-only, no ambient read; the model sees one expli
   assert.doesNotMatch(reload, /longest|season|send_title/);
   await send(form);
   assert.equal(state.calls.length, 1);
+});
+
+// Node strips TS but doesn't map the source's relative .js imports to .ts.
+// Load the internal handler to exercise a partially spent invocation without
+// an override in the shipped route. Selection, replay and recovery use dist.
+async function titleSource() {
+  const hooks = registerHooks({ resolve(id, ctx, next) {
+    return next(id.startsWith(".") && id.endsWith(".js") ? id.slice(0, -3) + ".ts" : id, ctx);
+  } });
+  try { return (await import("../src/admin.ts")).currentTitlePanel; }
+  finally { hooks.deregister(); }
+}
+
+const recheck = ["content.get", "schema.getCollection", "settings.getVersioned"];
+const preflight = ["settings.getVersioned", "schema.getCollection", "kv.getVersioned", ...recheck];
+const fullSend = [...preflight, "kv.compareAndSet", "http.fetch", ...recheck, "kv.compareAndSet"];
+function traceHost(t, ctx) {
+  const trace = [];
+  for (const area of ["settings", "schema", "kv", "content", "http", "log"]) {
+    for (const [method, fn] of Object.entries(ctx[area])) {
+      t.mock.method(ctx[area], method, function (...args) {
+        trace.push(`${area}.${method}`);
+        return fn.apply(this, args);
+      });
+    }
+  }
+  return trace;
+}
+
+async function spentInvocation(t, prior, beforeTrace) {
+  const handle = await titleSource();
+  const fx = fixture();
+  const form = await fx.select();
+  beforeTrace?.(fx.ctx);
+  const trace = traceHost(t, fx.ctx);
+  const budget = createBridgeBudget(fx.ctx);
+  // Lost conditional writes cost a call each, even though none took effect.
+  for (let i = 0; i < prior; i++) {
+    assert.equal((await budget.ctx.kv.compareAndSet("other", "lost", {})).applied, false);
+  }
+  const send = async () => {
+    const blocks = await fx.send(form, instruction, route => handle(route, budget));
+    assert.equal(budget.reserved(), 0);
+    assert.equal(budget.spent(), trace.length);
+    assert.ok(trace.length <= 30);
+    return blocks;
+  };
+  return { fx, form, trace, budget, send };
+}
+
+test("Page title Send fits exactly at call 30 including rechecks and the terminal receipt", async t => {
+  const { fx, form, trace, budget, send } = await spentInvocation(t, 18);
+  let held;
+  fx.state.during = () => { held = budget.reserved(); };
+  assert.ok((await send()).some(b => b.text === reply));
+  assert.equal(held, 4);
+  assert.equal(budget.spent(), 30);
+  assert.deepEqual(trace.slice(18), fullSend);
+  trace.length = 0;
+  assert.match(JSON.stringify(await fx.send(form)), /Request completed/);
+  assert.deepEqual(trace, preflight);
+  assert.equal(fx.state.calls.length, 1);
+});
+
+test("one call short refuses before pending or billing; only a new explicit Send dispatches", async t => {
+  const { fx, form, trace, send } = await spentInvocation(t, 19);
+  const selected = structuredClone(fx.host.kv);
+  const refused = await send();
+  assert.match(JSON.stringify(refused), /No model request was sent/);
+  assert.doesNotMatch(JSON.stringify(refused), /season|longest|initial_value/);
+  assert.equal(formOf(refused).block_id, formOf(form).block_id);
+  assert.deepEqual(trace.slice(19), preflight);
+  assert.deepEqual(fx.host.kv, selected);
+  assert.equal(fx.state.calls.length, 0);
+  trace.length = 0;
+  assert.ok((await fx.send(refused)).some(b => b.text === reply));
+  assert.deepEqual(trace, fullSend);
+  assert.equal(fx.state.calls.length, 1);
+});
+
+test("boundary outcomes survive reload and replay without redispatch, including failed reads and fetch", async t => {
+  for (const mode of ["changed", "read-error", "uncertain"]) {
+    const { fx, form, trace, send } = await spentInvocation(t, 18);
+    const uncertain = mode === "uncertain";
+    fx.state.during = () => {
+      if (uncertain) throw Error("offline");
+      if (mode === "changed") autosave(fx);
+      else fx.state.readError = true;
+    };
+    const view = await send();
+    fx.state.readError = false;
+    assert.deepEqual(trace.slice(18), uncertain ? [...preflight, "kv.compareAndSet", "http.fetch", "kv.compareAndSet"] : fullSend);
+    trace.length = 0;
+    const recovered = await fx.load();
+    const replay = await fx.send(form);
+    for (const blocks of [view, recovered, replay]) {
+      assert.match(JSON.stringify(blocks), uncertain ? /may have received/ : /out of date/);
+      assert.doesNotMatch(JSON.stringify(blocks), /longest|season|send_title/);
+    }
+    await fx.click(recovered);
+    assert.deepEqual(trace, [...preflight, ...preflight, ...preflight, "kv.compareAndDelete"]);
+    assert.equal(fx.host.kv.size, 0);
+    assert.equal(fx.state.calls.length, 1);
+  }
+});
+
+test("a failed terminal write withholds the answer and leaves pending rather than retrying", async t => {
+  const { fx, form, trace, send } = await spentInvocation(t, 18, ({ kv }) => {
+    const write = kv.compareAndSet;
+    kv.compareAndSet = async (...args) => {
+      if (args[2].status === "completed") throw Error("offline");
+      return write(...args);
+    };
+  });
+  const view = JSON.stringify(await send());
+  assert.deepEqual(trace.slice(18), fullSend);
+  assert.match(view, /could not be confirmed/);
+  assert.doesNotMatch(view, /Suggested title|longest/);
+  assert.match(JSON.stringify(await fx.send(form)), /Request pending/);
+  assert.equal(fx.state.calls.length, 1);
+});
+
+test("Page title does not swallow bridge exhaustion or retry a lost outcome write", async () => {
+  const fx = fixture();
+  const form = await fx.select();
+  const exhausted = new BridgeBudgetExhaustedError("injected", { spent: 30, limit: 30, reserved: 0, scope: "test" });
+  let attempts = 0;
+  fx.state.during = () => { fx.ctx.kv.compareAndSet = async () => { attempts++; throw exhausted; }; };
+  await assert.rejects(fx.send(form), err => err === exhausted);
+  assert.match(JSON.stringify(await fx.send(form)), /Request pending/);
+  assert.equal(attempts, 1);
+  assert.equal(fx.state.calls.length, 1);
 });
 
 test("Discard invalidates an outstanding selection without sending or creating a proposal", async () => {
