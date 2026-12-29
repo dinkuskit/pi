@@ -39,29 +39,33 @@
   </aside>
 </main>
 <p id="error" role="alert"></p>
-<footer><small>Synthetic draft only · No publishing</small><a href="/">Check status</a></footer>
+<footer><small>Synthetic draft · Same-page simulation · No sharing or publishing</small><a href="/">Check status</a></footer>
 <script>
   const $ = selector => document.querySelector(selector);
   async function load() {
     const response = await fetch('/status');
+    if (response.status === 412) {
+      $('#error').textContent = 'Studio Notes version changed. This review is closed.';
+      return;
+    }
     if (!response.ok) throw Error();
-    const { phase, current, title, id, revision, actor, site, key } = await response.json();
+    const { phase, current, title, id, revision, actor, site, version, key } = await response.json();
     const owner = ['owner','cancelled','saved','unknown'].includes(phase);
     $('#resource').textContent = `SELECTED NOTE · ${id} / ${revision}`;
     $('h1').textContent = current;
-    $('#who').textContent = `${actor} · ${site}`;
+    $('#who').textContent = `${actor} · ${site} · Studio Notes ${version}`;
     $('aside').classList.toggle('owner', owner);
     $('#source').textContent = owner ? 'STUDIO NOTES / OWNER' : 'PI / SELECTED NOTE';
     const [heading, message] = {
       ready: ['Ask Pi', 'I can read this note or suggest a different title.'],
       answer: ['What’s the title?', `The current draft title is “${current}”.`],
-      review: ['Review suggestion', 'Nothing saved. Open Studio Notes to decide.'],
+      review: ['Review suggestion', 'Private preview only. Nothing saved or shared. Open the simulated owner review to decide.'],
       dismissed: ['Suggestion dismissed', 'Nothing saved.'],
-      owner: ['Change draft title?', `${actor} at ${site} · ${id} / ${revision}. Nothing saved yet.`],
+      owner: ['Change draft title?', `Studio Notes ${version} · ${actor} at ${site} · ${id} / ${revision}. Private preview. Only confirmation changes this draft.`],
       cancelled: ['Change cancelled', 'Nothing saved. The request is closed.'],
       stale: ['Revision changed', 'The old request is closed. Check the current draft before starting again.'],
       saved: ['Draft title saved', `Studio Notes verified “${current}” at ${revision}. No further action needed.`],
-      unknown: ['Outcome unknown', 'Check the current draft. Do not repeat this request.'],
+      unknown: ['Outcome unknown', `Current draft: “${current}” at ${revision}. We can’t verify whether this request changed it. The request is closed.`],
     }[phase];
     $('h2').textContent = heading;
     $('#message').textContent = message;
@@ -76,7 +80,7 @@
         $('#actions').replaceChildren();
         try {
           const result = await fetch('/' + op, { method:'POST', headers:{ 'X-Step':key } });
-          if (!result.ok && result.status !== 409) throw Error();
+          if (!result.ok && ![409, 412].includes(result.status)) throw Error();
           location.reload();
         } catch {
           $('main').hidden = true;

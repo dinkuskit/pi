@@ -9,39 +9,49 @@ const id = "note-1", title = "Morning light";
 const read = "studio-notes__read_note", propose = "studio-notes__propose_title";
 const fail = (status) => { throw Object.assign(Error(), { status }); };
 
-export async function start({ principal, request, confirm }) {
-  const html = await readFile(new URL("./index.html", import.meta.url));
-  // Pin this session to a server-selected actor/site, not to a browser claim.
+export async function start({ principal, request, confirm, providerVersion }) {
+  // Pin the same Studio Notes build as the owner callback, not a browser or tool claim.
+  const version = providerVersion();
+  if (typeof version !== "string" || !version.trim()) throw Error("Missing Studio Notes version");
   const { actor, site } = principal() ?? {};
+  const html = await readFile(new URL("./index.html", import.meta.url));
+  let step;
+  function deny(status) {
+    // Restoring a previous session or build must not revive a pending decision.
+    if (step?.phase === "owner" || step?.phase === "review") step = undefined;
+    fail(status);
+  }
   function identity(edit = false) {
     const user = principal();
-    if (!actor || !site || user?.actor !== actor || user.site !== site || (edit && user.canEdit !== true)) fail(403);
+    if (!actor || !site || user?.actor !== actor || user.site !== site) deny(403);
+    if ((edit || step?.phase === "owner") && user.canEdit !== true) deny(403);
+    if (providerVersion() !== version) deny(412);
     return { actor, site };
   }
   async function call(name, args) {
     const { tools } = await request(identity(), "tools/list", {});
-    if (!tools.some(tool => tool.name === name)) fail(403);
+    if (!tools.some(tool => tool.name === name)) deny(403);
     const result = await request(identity(), "tools/call", { name, arguments: args });
+    identity();
     if (result.isError) fail(409);
     const data = result.structuredContent ?? JSON.parse(result.content[0].text);
     if (data.id !== id || typeof data.revision !== "string" || !data.revision || typeof data.title !== "string") fail(409);
     return data;
   }
 
-  let step;
   function show(phase, note) {
     step = { phase, revision: note.revision, current: note.title, key: randomUUID() };
   }
   async function operate(op, key) {
+    if (op === "confirm" || op === "handoff") identity(true);
     const note = await call(read, { id });
-    identity();
     if (!step) show("ready", note);
-    if (step.revision !== note.revision || step.current !== note.title) show("stale", note);
-    const { phase, revision } = step;
-    if (op === "status") {
-      if (phase === "owner") identity(true);
-      return { actor, site, id, title, ...step };
+    if (step.revision !== note.revision || step.current !== note.title) {
+      // An observed change alone cannot tell us who made it.
+      show(step.phase === "unknown" ? "unknown" : "stale", note);
     }
+    const { phase, revision } = step;
+    if (op === "status") return { actor, site, version, id, title, ...step };
     if (key !== step.key) fail(409);
     if (phase === "review" && op === "dismiss") return show("dismissed", note);
     if (phase === "review" && op === "handoff") {
@@ -50,18 +60,20 @@ export async function start({ principal, request, confirm }) {
     }
     if (phase === "owner" && op === "cancel") return show("cancelled", note);
     if (phase === "owner" && op === "confirm") {
-      // The owner's conditional write, never an MCP tool. Consume before awaiting I/O.
+      // Consume before I/O. The owner must recheck authority, build and revision
+      // at the write and return its observed draft, never the proposed change.
       const editor = identity(true);
       show("unknown", note);
       const saved = await confirm(editor, { action: "draft-title", id, revision, title });
-      if (saved?.id !== id || saved.title !== title || !saved.revision || saved.revision === revision) fail(409);
-      return show("saved", saved);
+      if (saved?.id !== id || saved.title !== title || saved.revision === revision) fail(409);
+      const observed = await call(read, { id });
+      if (observed.revision !== saved.revision || observed.title !== title) fail(409);
+      return show("saved", observed);
     }
     if (["review", "owner", "unknown"].includes(phase)) fail(409);
     if (op === "ask") return show("answer", note);
     if (op !== "suggest" || note.title === title) fail(409);
     const suggestion = await call(propose, { id, revision, title });
-    identity();
     if (suggestion.revision !== revision || suggestion.title !== title) fail(409);
     show("review", note);
   }
@@ -84,7 +96,7 @@ export async function start({ principal, request, confirm }) {
       const view = await operate(req.url.slice(1), req.headers["x-step"]);
       end(status ? 200 : 204, JSON.stringify(view));
     } catch (error) {
-      end(error.status === 403 ? 403 : error.status === 409 ? 409 : 500);
+      end([403, 409, 412].includes(error?.status) ? error.status : 500);
     } finally {
       busy = false;
     }
