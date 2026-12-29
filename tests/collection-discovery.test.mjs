@@ -214,4 +214,82 @@ test("loss of schema permission or removed collection fails closed in editor pan
     lowRole.ctx,
   );
   assert.match(JSON.stringify(deniedRole), /Permission denied/);
+
+  // Unsupported getCollection never implies authority: disabled collection, read_only, and low role still fail closed.
+  const unsupportedLow = createHost({
+    role: 20,
+    collections: [{ slug: "zines", label: "Zines" }],
+    initialConnection: baseConnection({ enabledCollections: ["zines"] }),
+  });
+  assert.equal(unsupportedLow.ctx.schema.getCollection, undefined);
+  assert.match(
+    JSON.stringify(await piDurableEditorPanel(unsupportedLow.route({ type: "panel_load" }, { collection: "zines", id: "z1", locale: "en" }), unsupportedLow.ctx)),
+    /Permission denied/,
+  );
+  const unsupportedDisabled = createHost({
+    role: 40,
+    collections: [{ slug: "zines", label: "Zines" }, { slug: "secret_col", label: "Secret" }],
+    initialConnection: baseConnection({ enabledCollections: ["zines"] }),
+  });
+  assert.match(
+    JSON.stringify(await piDurableEditorPanel(unsupportedDisabled.route({ type: "panel_load" }, { collection: "secret_col", id: "s1", locale: "en" }), unsupportedDisabled.ctx)),
+    /disabled for the/,
+  );
+});
+
+test("model-bound system prompt keeps unavailable distinct from empty and omits unrelated or disabled collections", async () => {
+  const sendAndCapture = async ({ collections, listImpl, enabledCollections = ["zines"] }) => {
+    const captured = [];
+    const host = createHost({
+      role: 50,
+      collections,
+      initialConnection: baseConnection({ enabledCollections }),
+      httpFetch: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        captured.push(body);
+        return Response.json({
+          ok: true,
+          binding: body.binding,
+          scope: body.scope,
+          id: "g1",
+          model: "default-chat",
+          status: "completed",
+          reply: "Ack.",
+        });
+      },
+    });
+    if (listImpl) host.ctx.schema.listCollections = listImpl;
+    const loaded = await piDurableAdmin(host.route({ type: "page_load" }), host.ctx);
+    const promptForms = findBlocks(loaded.blocks, b => b.type === "form" && b.block_id === "pi-prompt-form");
+    assert.equal(promptForms.length, 1, "expected pi-prompt-form");
+    const actionId = promptForms[0].submit.action_id;
+    await piDurableAdmin(
+      host.route({ type: "form_submit", action_id: actionId, values: { prompt: "Summarize status." } }),
+      host.ctx,
+    );
+    assert.equal(captured.length, 1);
+    return captured[0].system;
+  };
+
+  const okSystem = await sendAndCapture({
+    collections: [
+      { slug: "zines", label: "Zines" },
+      { slug: "internal_unrelated", label: "Internal" },
+    ],
+    enabledCollections: ["zines"],
+  });
+  assert.match(okSystem, /Enabled collections: zines\./);
+  assert.doesNotMatch(okSystem, /internal_unrelated|pages|posts/);
+
+  const emptySystem = await sendAndCapture({ collections: [], enabledCollections: [] });
+  assert.match(emptySystem, /Enabled collections: \(none - site has no collections\)\./);
+  assert.doesNotMatch(emptySystem, /unavailable|pages|posts/);
+
+  const unavailableSystem = await sendAndCapture({
+    collections: [{ slug: "zines", label: "Zines" }],
+    listImpl: async () => { throw new Error("schema denied"); },
+    enabledCollections: ["zines"],
+  });
+  assert.match(unavailableSystem, /Enabled collections: \(unavailable\)\./);
+  assert.doesNotMatch(unavailableSystem, /no collections|zines|pages|posts/);
 });
