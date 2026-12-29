@@ -145,29 +145,90 @@ const fields = (...pairs: [string, string][]): Block => ({
   fields: pairs.map(([label, value]) => ({ label, value })),
 });
 
+export type CollectionInfo = { slug: string; label: string };
+export type CollectionDiscovery =
+  | { status: "ok"; collections: CollectionInfo[] }
+  | { status: "empty"; collections: [] }
+  | { status: "unavailable"; collections: [] };
+
+const COLLECTION_SLUG_RE = /^[a-z][a-z0-9_]{0,62}$/;
+
+function isValidCollectionSlug(value: unknown): value is string {
+  return typeof value === "string" && COLLECTION_SLUG_RE.test(value);
+}
+
 async function discoverSiteCollections(
   ctx: PluginContext,
-): Promise<Array<{ slug: string; label: string }>> {
+): Promise<CollectionDiscovery> {
   try {
     const schemaApi = (ctx as unknown as {
-      schema?: { listCollections?: () => Promise<Array<{ slug: string; label?: string; name?: string }>> };
+      schema?: { listCollections?: () => Promise<Array<{ slug?: unknown; label?: unknown; name?: unknown }>> };
     }).schema;
-    if (schemaApi?.listCollections) {
-      const list = await schemaApi.listCollections();
-      if (Array.isArray(list) && list.length > 0) {
-        return list.map(col => ({
-          slug: col.slug,
-          label: col.label ?? col.name ?? col.slug,
-        }));
-      }
+    if (typeof schemaApi?.listCollections !== "function") {
+      return { status: "unavailable", collections: [] };
     }
+    const list = await schemaApi.listCollections();
+    if (!Array.isArray(list)) {
+      return { status: "unavailable", collections: [] };
+    }
+    if (list.length === 0) {
+      return { status: "empty", collections: [] };
+    }
+    const seen = new Set<string>();
+    const collections: CollectionInfo[] = [];
+    for (const col of list) {
+      if (!col || typeof col !== "object" || !isValidCollectionSlug(col.slug)) {
+        return { status: "unavailable", collections: [] };
+      }
+      if (seen.has(col.slug)) continue;
+      seen.add(col.slug);
+      const label =
+        typeof col.label === "string" && col.label.trim()
+          ? col.label.trim()
+          : typeof col.name === "string" && col.name.trim()
+            ? col.name.trim()
+            : col.slug;
+      collections.push({ slug: col.slug, label });
+    }
+    return collections.length > 0
+      ? { status: "ok", collections }
+      : { status: "empty", collections: [] };
   } catch {
-    // Fall back to default CMS collections when schema list is unavailable.
+    // Keep discovery unknown on outage, denied permission, or malformed response.
+    return { status: "unavailable", collections: [] };
   }
-  return [
-    { slug: "pages", label: "Pages" },
-    { slug: "posts", label: "Posts" },
-  ];
+}
+
+type SelectedCollectionResult =
+  | { status: "ok"; info: { slug: string; label: string } }
+  | { status: "missing" }
+  | { status: "unavailable" }
+  | { status: "unsupported" };
+
+async function loadSelectedCollectionDetail(
+  ctx: PluginContext,
+  slug: string,
+): Promise<SelectedCollectionResult> {
+  const schemaApi = (ctx as unknown as {
+    schema?: { getCollection?: (target: string) => Promise<{ slug?: unknown; label?: unknown; name?: unknown } | null> };
+  }).schema;
+  if (typeof schemaApi?.getCollection !== "function") {
+    return { status: "unsupported" };
+  }
+  try {
+    const info = await schemaApi.getCollection(slug);
+    if (!info) return { status: "missing" };
+    if (typeof info !== "object" || info.slug !== slug) return { status: "unavailable" };
+    const label =
+      typeof info.label === "string" && info.label.trim()
+        ? info.label.trim()
+        : typeof info.name === "string" && info.name.trim()
+          ? info.name.trim()
+          : slug;
+    return { status: "ok", info: { slug, label } };
+  } catch {
+    return { status: "unavailable" };
+  }
 }
 
 function parseStoredConnection(raw: unknown, actor: string | undefined): PiDurableConnection | null {
@@ -201,8 +262,8 @@ function parseStoredConnection(raw: unknown, actor: string | undefined): PiDurab
             ? "propose_with_approval"
             : "read_only",
         enabledCollections: Array.isArray(parsed.enabledCollections)
-          ? parsed.enabledCollections.filter((item): item is string => typeof item === "string")
-          : ["pages", "posts"],
+          ? [...new Set(parsed.enabledCollections.filter(isValidCollectionSlug))]
+          : [],
         ...(choice ? { provider: choice.provider } : {}),
       };
     }
@@ -310,7 +371,7 @@ async function executeModelTurn(
   const provider = connection.provider;
   if (!provider) return { status: "running", reply: "Saved locally. Connect a provider to send a prompt." };
   const model = connection.model.slice(provider.providerId.length + 1);
-  const system = systemOverride ?? `You are Pi Assistant in EmDash. Answer in text. Collections: ${collections.map(c => c.slug).join(", ")}. Enabled panels: ${connection.enabledCollections.join(", ")}. Authority: ${connection.authorityMode}.`;
+  const system = systemOverride ?? `You are Pi Assistant in EmDash. Answer in text. Collections: ${collections.map(c => c.slug).join(", ") || "(none)"}. Enabled panels: ${connection.enabledCollections.filter(slug => collections.some(c => c.slug === slug)).join(", ") || "(none)"}. Authority: ${connection.authorityMode}.`;
   try {
     const result = await callPi(ctx, connection, actor, {
       action: "turn", prompt, system, deadlineAt, providerId: provider.providerId, id: provider.id, model,
@@ -471,6 +532,7 @@ export function setupPage(
   isAdmin: boolean,
   collections: Array<{ slug: string; label: string }>,
   failure?: string,
+  discoveryStatus: CollectionDiscovery["status"] = collections.length > 0 ? "ok" : "empty",
 ): BlockResponse {
   const blocks: Block[] = [header("Pi Assistant")];
 
@@ -556,6 +618,15 @@ export function setupPage(
 
   const rightColumn: Block[] = [
     header("Step 2 — Connect Worker"),
+    ...(discoveryStatus !== "ok"
+      ? [
+          context(
+            discoveryStatus === "unavailable"
+              ? "Collection list is unavailable right now. Save the connection now and reload once schema access is restored; no collections are assumed."
+              : "This site has no collections yet. Create a collection in EmDash, then reload to enable the editor panel.",
+          ),
+        ]
+      : []),
     {
       type: "form",
       block_id: "pi-connect-form",
@@ -579,16 +650,18 @@ export function setupPage(
             },
           ],
         },
-        {
-          type: "checkbox",
-          action_id: "enabledCollections",
-          label: "Enable Editor Side-Panel on Collections",
-          initial_value: collections.map(col => col.slug),
-          options: collections.map(col => ({
-            label: `${col.label} (${col.slug})`,
-            value: col.slug,
-          })),
-        },
+        ...(discoveryStatus === "ok"
+          ? [{
+              type: "checkbox" as const,
+              action_id: "enabledCollections",
+              label: "Enable Editor Side-Panel on Collections",
+              initial_value: collections.map(col => col.slug),
+              options: collections.map(col => ({
+                label: `${col.label} (${col.slug})`,
+                value: col.slug,
+              })),
+            }]
+          : []),
         {
           type: "secret_input",
           action_id: "workerToken",
@@ -700,6 +773,7 @@ function renderWorkspace(
   defaultTab?: number,
   replyOffset = 0,
   savedCopyId?: string,
+  discoveryStatus: CollectionDiscovery["status"] = collections.length > 0 ? "ok" : "empty",
 ): BlockResponse {
   const modelLabel = connection.provider ? connection.model : NO_MODEL;
   let workerHost = connection.workerUrl;
@@ -949,29 +1023,52 @@ function renderWorkspace(
 
   const providerPanel = providerBlocks(connection, isAdmin, providerView);
 
+  const discoveredSlugs = new Set(collections.map(col => col.slug));
+  const activeEnabled = discoveryStatus === "ok"
+    ? connection.enabledCollections.filter(slug => discoveredSlugs.has(slug))
+    : [];
+  const staleEnabled = discoveryStatus === "ok"
+    ? connection.enabledCollections.filter(slug => !discoveredSlugs.has(slug))
+    : [];
+  const collectionFormBlocks: Block[] = discoveryStatus === "ok"
+    ? [
+        ...(staleEnabled.length > 0
+          ? [context(`Saved collections no longer discovered on this site: ${staleEnabled.join(", ")}. Saving updates the enabled list to current selections.`)]
+          : []),
+        {
+          type: "form",
+          block_id: "pi-collections-form",
+          fields: [
+            {
+              type: "checkbox",
+              action_id: "enabledCollections",
+              label: "Enabled Editor Side-Panel Collections",
+              initial_value: activeEnabled,
+              options: collections.map(col => ({
+                label: `${col.label} (${col.slug})`,
+                value: col.slug,
+              })),
+            },
+          ],
+          submit: { label: "Update enabled collections", action_id: "save_collections" },
+        },
+      ]
+    : [
+        banner(
+          "alert",
+          discoveryStatus === "unavailable" ? "Collections unavailable" : "No collections found",
+          discoveryStatus === "unavailable"
+            ? "Could not read site collections right now. Existing saved selections are preserved; reload once schema access is restored."
+            : "This site currently has no collections. Create a collection in EmDash and reload to enable the editor panel.",
+        ),
+      ];
   const settingsBlocks: Block[] = isAdmin
     ? [
         {
           type: "columns",
           columns: [
             [
-              {
-                type: "form",
-                block_id: "pi-collections-form",
-                fields: [
-                  {
-                    type: "checkbox",
-                    action_id: "enabledCollections",
-                    label: "Enabled Editor Side-Panel Collections",
-                    initial_value: connection.enabledCollections,
-                    options: collections.map(col => ({
-                      label: `${col.label} (${col.slug})`,
-                      value: col.slug,
-                    })),
-                  },
-                ],
-                submit: { label: "Update enabled collections", action_id: "save_collections" },
-              },
+              ...collectionFormBlocks,
               {
                 type: "form", block_id: "pi-update-worker-token",
                 fields: [{ type: "secret_input", action_id: "workerToken", label: "New token for this Worker", has_value: false }],
@@ -1064,9 +1161,23 @@ export async function piDurableAdmin(
   const editor = route.user?.id ?? "";
   // Bind all render paths to the editor whose model and billing choice
   // produced this page, including the responses to other form actions.
-  const workspacePage = renderWorkspace.bind(null, editor);
+  const discovery = await discoverSiteCollections(ctx);
+  const collections = discovery.collections;
+  const discoveryStatus = discovery.status;
+  const workspacePage = (
+    conn: PiDurableConnection,
+    cols: Array<{ slug: string; label: string }>,
+    props: ProposalQueue,
+    turn: ActiveTurn | null,
+    adminFlag: boolean,
+    replyBlocks?: Block[],
+    toast?: BlockResponse["toast"],
+    providerView?: ProviderView,
+    defaultTab?: number,
+    replyOffset = 0,
+    savedCopyId?: string,
+  ) => renderWorkspace(editor, conn, cols, props, turn, adminFlag, replyBlocks, toast, providerView, defaultTab, replyOffset, savedCopyId, discoveryStatus);
   const isAdmin = role >= ADMIN;
-  const collections = await discoverSiteCollections(ctx);
   const event = parseInteraction(route.input);
   if (!event) {
     return {
@@ -1083,6 +1194,7 @@ export async function piDurableAdmin(
         false,
         collections,
         "Only an Administrator can configure the Pi Worker.",
+        discoveryStatus,
       );
     }
     const workerUrl = cleanText(event.values.workerUrl, 300);
@@ -1094,21 +1206,24 @@ export async function piDurableAdmin(
         : "read_only";
 
     if (!workerUrl || !workerUrl.startsWith("https://")) {
-      return setupPage(true, collections, "Enter an HTTPS Pi Worker URL.");
+      return setupPage(true, collections, "Enter an HTTPS Pi Worker URL.", discoveryStatus);
     }
     try {
       const url = new URL(workerUrl);
       if (url.username || url.password || url.search || url.hash) throw new Error();
     } catch {
-      return setupPage(true, collections, "Use the HTTPS Worker URL without credentials, query or fragment.");
+      return setupPage(true, collections, "Use the HTTPS Worker URL without credentials, query or fragment.", discoveryStatus);
     }
 
+    const discoveredSlugs = new Set(collections.map(col => col.slug));
     const hasLegacyCheckboxes = collections.some(col => typeof event.values[`col_${col.slug}`] === "boolean");
-    const enabledCollections = Array.isArray(event.values.enabledCollections)
-      ? event.values.enabledCollections.filter((item): item is string => typeof item === "string")
-      : hasLegacyCheckboxes
-        ? collections.filter(col => event.values[`col_${col.slug}`] !== false).map(col => col.slug)
-        : collections.map(col => col.slug);
+    const enabledCollections = discoveryStatus === "ok"
+      ? Array.isArray(event.values.enabledCollections)
+        ? [...new Set(event.values.enabledCollections.filter(isValidCollectionSlug).filter(slug => discoveredSlugs.has(slug)))]
+        : hasLegacyCheckboxes
+          ? collections.filter(col => event.values[`col_${col.slug}`] !== false).map(col => col.slug)
+          : collections.map(col => col.slug)
+      : [];
 
     const nextConnection: PiDurableConnection = {
       workerUrl,
@@ -1120,13 +1235,13 @@ export async function piDurableAdmin(
     nextConnection.workerBinding = randomId();
     if (workerToken !== "default") {
       if (await loadConnection(ctx, route.user?.id)) {
-        return setupPage(true, collections, "The connection changed while saving. Reload and try again.");
+        return setupPage(true, collections, "The connection changed while saving. Reload and try again.", discoveryStatus);
       }
       try {
         const check = await callPi(ctx, nextConnection, route.user?.id ?? "", { action: "list" });
         if (!Array.isArray(check.providers)) throw new Error("Incompatible Worker");
       } catch {
-        return setupPage(true, collections, "Could not verify the Worker. Check the URL and token. For same-account workers.dev addresses, check the EmDash host’s global_fetch_strictly_public setting.");
+        return setupPage(true, collections, "Could not verify the Worker. Check the URL and token. For same-account workers.dev addresses, check the EmDash host’s global_fetch_strictly_public setting.", discoveryStatus);
       }
     }
     // This form is for first setup only. Recheck on every CAS retry so
@@ -1135,7 +1250,7 @@ export async function piDurableAdmin(
       ? { action: "abort" }
       : { action: "write", value: nextConnection });
     if (saved.status === "aborted") {
-      return setupPage(true, collections, "The connection changed while saving. Reload and try again.");
+      return setupPage(true, collections, "The connection changed while saving. Reload and try again.", discoveryStatus);
     }
     const proposals = await loadProposals(ctx);
     const activeTurn = await loadActiveTurn(ctx);
@@ -1295,7 +1410,7 @@ export async function piDurableAdmin(
   }
 
   if (!connection) {
-    return setupPage(isAdmin, collections);
+    return setupPage(isAdmin, collections, undefined, discoveryStatus);
   }
 
   if (event.type === "block_action" && event.action_id === "disconnect" && isAdmin) {
@@ -1305,7 +1420,7 @@ export async function piDurableAdmin(
         !(await ctx.settings.compareAndDelete("connection", entry.revision)).applied) {
       return { blocks: [banner("error", "Connection changed", "Reload before disconnecting the Worker.")] };
     }
-    return setupPage(true, collections);
+    return setupPage(true, collections, undefined, discoveryStatus);
   }
 
   const proposals = await loadProposals(ctx);
@@ -1395,9 +1510,18 @@ export async function piDurableAdmin(
   }
 
   if (event.type === "form_submit" && event.action_id === "save_collections" && isAdmin) {
-    const enabledCollections = Array.isArray(event.values.enabledCollections)
-      ? event.values.enabledCollections.filter((item): item is string => typeof item === "string")
-      : collections.filter(col => event.values[`col_${col.slug}`] === true).map(col => col.slug);
+    if (discoveryStatus === "unavailable") {
+      return workspacePage(connection, collections, proposals, activeTurn, isAdmin, undefined, {
+        type: "error",
+        message: "Collection list is unavailable right now. Existing saved selections were preserved; reload once schema access is restored.",
+      }, undefined, 3);
+    }
+    const discoveredSlugs = new Set(collections.map(col => col.slug));
+    const enabledCollections = discoveryStatus === "ok"
+      ? Array.isArray(event.values.enabledCollections)
+        ? [...new Set(event.values.enabledCollections.filter(isValidCollectionSlug).filter(slug => discoveredSlugs.has(slug)))]
+        : collections.filter(col => event.values[`col_${col.slug}`] === true).map(col => col.slug)
+      : [];
     const saved = await persistConnection(ctx, route.user?.id, current => {
       if (!current) return { action: "abort" };
       return { action: "write", value: { ...current, enabledCollections } };
@@ -1406,12 +1530,12 @@ export async function piDurableAdmin(
       return workspacePage(connection, collections, proposals, activeTurn, isAdmin, undefined, {
         type: "error",
         message: "Could not update enabled collections because the connection changed. Reload and try again.",
-      });
+      }, undefined, 3);
     }
     return workspacePage(saved.connection, collections, proposals, activeTurn, isAdmin, undefined, {
       type: "success",
       message: "Updated enabled editor collections.",
-    });
+    }, undefined, 3);
   }
 
   const taskError = async (message: string) =>
@@ -1778,19 +1902,35 @@ export async function piDurableEditorPanel(
     };
   }
 
-  if (!collection) {
-    return {
-      blocks: [
-        context("Open an entry in an enabled collection to collaborate with Pi Assistant."),
-      ],
-    };
-  }
-
   if (!connection.enabledCollections.includes(collection)) {
     return {
       blocks: [
         context(
           `Pi Assistant collaboration is currently disabled for the "${collection}" collection. Enable it on the Pi Assistant sidebar page.`,
+        ),
+      ],
+    };
+  }
+
+  const selectedCollection = await loadSelectedCollectionDetail(ctx, collection);
+  if (selectedCollection.status === "missing") {
+    return {
+      blocks: [
+        banner(
+          "error",
+          "Collection unavailable",
+          `The "${collection}" collection was not found on this site. Update enabled collections on the Pi Assistant page.`,
+        ),
+      ],
+    };
+  }
+  if (selectedCollection.status === "unavailable") {
+    return {
+      blocks: [
+        banner(
+          "error",
+          "Schema access unavailable",
+          `Could not verify schema access for "${collection}". Reload once permissions or site access are restored.`,
         ),
       ],
     };
@@ -2178,9 +2318,14 @@ export async function suggestHeadline(route: SandboxedRouteContext, ctx: PluginC
       !connection.model.startsWith(connection.provider.providerId + "/")) {
     return { requestId, actor, status: "failed", error: guidance.chooseProvider };
   }
+  const selectedCollection = await loadSelectedCollectionDetail(ctx, collection);
+  if (selectedCollection.status === "missing" || selectedCollection.status === "unavailable") {
+    return { requestId, actor, status: "failed", error: guidance.chooseProvider };
+  }
+  const colLabel = selectedCollection.status === "ok" ? selectedCollection.info.label : collection;
   const deadlineAt = Date.now() + 25_000;
   const prompt = promptPrefix + JSON.stringify(before);
-  const result = await executeModelTurn(ctx, connection, actor, prompt, [{ slug: collection, label: collection }], deadlineAt);
+  const result = await executeModelTurn(ctx, connection, actor, prompt, [{ slug: collection, label: colLabel }], deadlineAt);
   // Preserve Pi's fixed guidance even if the request times out. Never
   // forward partial model text or raw provider diagnostics as an error.
   if (result.status === "unconfirmed" || result.status === "failed") {
