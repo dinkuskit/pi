@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Studio Notes · Local prototype</title>
+<style>
+  * { box-sizing:border-box }
+  body { margin:6vh auto; width:min(94%,980px); font:16px/1.55 system-ui; color:#183831; background:#f5f5ef }
+  header,main,footer { display:flex; justify-content:space-between; gap:16px; flex-wrap:wrap }
+  header { padding:16px 0; border-bottom:1px solid #cdd5cf; margin-bottom:28px }
+  small { font:600 13px/1.6 ui-monospace,monospace; color:#546559 }
+  section,aside { flex:1 1 320px; border:1px solid #d4ddd5; background:white; border-radius:14px; padding:26px }
+  aside { background:#e6efe9; border-color:#c1d6c9 }
+  aside.owner { background:#fff3df; border-color:#e5cdac }
+  a { color:#135845 }
+  h1 { font:normal 44px/1.2 Georgia,serif; margin:24px 0 }
+  h2 { margin:4px 0 20px }
+  p { margin:12px 0 22px }
+  button { cursor:pointer; padding:11px 14px; margin:6px 4px 0 0; font:600 15px system-ui; color:white; background:#135845; border:1px solid #135845; border-radius:8px }
+  button + button { color:#135845; background:transparent }
+  footer { margin:20px 0 }
+  #change { background:#fff; padding:14px; border-radius:8px; border-left:4px solid #ac592c }
+  [hidden] { display:none }
+</style>
+<header><strong>Studio Notes</strong><small>LOCAL PROTOTYPE · NOT EMDASH</small></header>
+<main hidden>
+  <section>
+    <small id="resource"></small>
+    <h1></h1>
+    <p>Current draft title</p>
+    <small id="who"></small>
+  </section>
+  <aside aria-live="polite">
+    <small id="source"></small>
+    <h2></h2>
+    <p id="message"></p>
+    <p id="change" hidden></p>
+    <div id="actions"></div>
+  </aside>
+</main>
+<p id="error" role="alert"></p>
+<footer><small>Synthetic draft only · No publishing</small><a href="/">Check status</a></footer>
+<script>
+  const $ = selector => document.querySelector(selector);
+  async function load() {
+    const response = await fetch('/status');
+    if (!response.ok) throw Error();
+    const { phase, current, title, id, revision, actor, site, key } = await response.json();
+    const owner = ['owner','cancelled','saved','unknown'].includes(phase);
+    $('#resource').textContent = `SELECTED NOTE · ${id} / ${revision}`;
+    $('h1').textContent = current;
+    $('#who').textContent = `${actor} · ${site}`;
+    $('aside').classList.toggle('owner', owner);
+    $('#source').textContent = owner ? 'STUDIO NOTES / OWNER' : 'PI / SELECTED NOTE';
+    const [heading, message] = {
+      ready: ['Ask Pi', 'I can read this note or suggest a different title.'],
+      answer: ['What’s the title?', `The current draft title is “${current}”.`],
+      review: ['Review suggestion', 'Nothing saved. Open Studio Notes to decide.'],
+      dismissed: ['Suggestion dismissed', 'Nothing saved.'],
+      owner: ['Change draft title?', `${actor} at ${site} · ${id} / ${revision}. Nothing saved yet.`],
+      cancelled: ['Change cancelled', 'Nothing saved. The request is closed.'],
+      stale: ['Revision changed', 'The old request is closed. Check the current draft before starting again.'],
+      saved: ['Draft title saved', `Studio Notes verified “${current}” at ${revision}. No further action needed.`],
+      unknown: ['Outcome unknown', 'Check the current draft. Do not repeat this request.'],
+    }[phase];
+    $('h2').textContent = heading;
+    $('#message').textContent = message;
+    if (['review','owner'].includes(phase)) {
+      $('#change').hidden = false;
+      $('#change').textContent = `${current} → ${title}`;
+    }
+    function button(label, op) {
+      const b = document.createElement('button');
+      b.textContent = label;
+      b.onclick = async () => {
+        $('#actions').replaceChildren();
+        try {
+          const result = await fetch('/' + op, { method:'POST', headers:{ 'X-Step':key } });
+          if (!result.ok && result.status !== 409) throw Error();
+          location.reload();
+        } catch {
+          $('main').hidden = true;
+          $('#error').textContent = 'No confirmed response. Check status before doing anything else.';
+        }
+      };
+      $('#actions').append(b);
+    }
+    if (phase === 'review') {
+      button('Open Studio Notes', 'handoff');
+      button('Dismiss', 'dismiss');
+    } else if (phase === 'owner') {
+      button('Confirm draft title', 'confirm');
+      button('Cancel', 'cancel');
+    } else if (phase !== 'unknown') {
+      button('What’s the title?', 'ask');
+      if (current !== title) button('Suggest a title', 'suggest');
+    }
+    $('main').hidden = false;
+  }
+  load().catch(() => { $('#error').textContent = 'Status unavailable. Check access and try again.'; });
+</script>
+</html>
