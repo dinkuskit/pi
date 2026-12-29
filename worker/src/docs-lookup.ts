@@ -314,7 +314,6 @@ export function planPublicDocsQuery(prompt: string): DocsQueryPlan {
   const has = (phrase: string) => padded.includes(` ${phrase} `);
   const branded = has("dinkuskit") || has("dinkus") || has("emdash");
   const hasDocsWord = DOCS_WORDS.some(has);
-  if (!branded && has("raspberry pi")) return { kind: "skip" };
 
   // Workflows precede product-only searches. Generic words may refine a
   // recognized topic, but cannot initiate a lookup by themselves.

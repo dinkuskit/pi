@@ -5,7 +5,14 @@
 import guidance from "./turn-messages.json" with { type: "json" };
 import sectionFields from "./section-fields.json" with { type: "json" };
 
-const failures = new Set([...Object.values(guidance.failures), guidance.outputLimit, guidance.chooseProvider, guidance.incomplete]);
+const failures = new Set([
+  ...Object.values(guidance.failures),
+  guidance.outputLimit,
+  guidance.chooseProvider,
+  guidance.collectionMissing,
+  guidance.schemaUnavailable,
+  guidance.incomplete,
+]);
 function unconfirmed() {
   return Object.assign(new Error(guidance.unconfirmed), { status: "unconfirmed" });
 }

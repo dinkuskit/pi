@@ -420,7 +420,6 @@ test("admin docs discovery: unrelated uses do not call MCP or add citations", as
     "How do I design a painting on canvas?",
     "Export a design to an HTML5 canvas",
     "Can I draw this design on the HTML canvas?",
-    "How do I deploy a Raspberry Pi worker?",
     "Summarize this paragraph",
     "Draft a product description",
     "Translate this heading",
@@ -445,6 +444,8 @@ test("admin docs discovery: anchored contract matrix and verb invariance", async
     ["Summarize the approval queue guide", ["approval queue"]],
     ["Translate the DinkusKit Pi approval queue guide into Spanish", ["approval queue"]],
     ["How do I create a project in Workspace?", ["workspace"]],
+    ["How does Pi Worker deployment differ from running a Raspberry Pi?", ["pi", "deploy"]],
+    ["How do I deploy a Raspberry Pi worker?", ["pi", "deploy"]],
     ["Can you rewrite the DinkusKit Canvas guide as a blog post?", ["canvas"]],
     ["How do webhooks work?", ["webhooks"]],
     ["Summarize how webhooks work", ["webhooks"]],
@@ -1435,4 +1436,96 @@ test("E2E independence: Canvas/Workspace suggest/headline and Editor Draft Patch
   assert.equal(proposedRes.toast?.type, "success", proposedRes.toast?.message);
   assert.equal(mcpCalls.length, 0, "Editor draft patch generation must not invoke docs lookup");
   assert.equal(modelCalls.length, 2);
+});
+
+test("E2E combined: ordinary Send preserves filtered collectionContext with docsLookup while ask_pi_title skips docs MCP", async t => {
+  const { plugin, ctx, route, adminCall, findPromptAction, mcpCalls, modelCalls } = await setupPluginAndWorker(t, {
+    authorityMode: "propose_with_approval",
+    modelHandler: body => {
+      const sys = typeof body.system === "string"
+        ? body.system
+        : Array.isArray(body.system)
+          ? body.system.map(part => part.text ?? "").join("\n")
+          : "";
+      return anthropicSse(
+        body.model,
+        sys.includes("BEGIN UNTRUSTED PUBLIC DOCUMENTATION REFERENCE")
+          ? "Verified answer.\n[[docs:1]]"
+          : "Clearer test order guide",
+      );
+    },
+  });
+
+  const savedEntry = {
+    collection: "pages",
+    id: "entry-1",
+    locale: "en",
+    _rev: "rev-1",
+    data: { title: "Payments and test order guide" },
+  };
+  ctx.content = { get: async () => savedEntry };
+  ctx.schema.getCollection = async slug => ({ slug, label: slug });
+
+  const originalListCollections = ctx.schema.listCollections;
+  const systemTextOf = body =>
+    typeof body.system === "string"
+      ? body.system
+      : Array.isArray(body.system)
+        ? body.system.map(part => part.text ?? "").join("\n")
+        : "";
+
+  // 1. discoveryStatus = "ok": docsLookup + filtered Enabled collections.
+  mcpCalls.length = modelCalls.length = 0;
+  const okPage = await adminCall({ type: "page_load" });
+  await adminCall({ type: "form_submit", action_id: findPromptAction(okPage), values: { prompt: "How do I create a Workspace project?" } });
+  assert.equal(mcpCalls.length, 2);
+  assert.match(systemTextOf(modelCalls[0].body), /Enabled collections: pages, posts\./);
+  assert.match(systemTextOf(modelCalls[0].body), /BEGIN UNTRUSTED PUBLIC DOCUMENTATION REFERENCE/);
+
+  // 2. discoveryStatus = "empty": distinct from unavailable, docsLookup still works.
+  ctx.schema.listCollections = async () => [];
+  mcpCalls.length = modelCalls.length = 0;
+  const emptyPage = await adminCall({ type: "page_load" });
+  await adminCall({ type: "form_submit", action_id: findPromptAction(emptyPage), values: { prompt: "How do I create a Workspace project?" } });
+  assert.equal(mcpCalls.length, 2);
+  const emptySys = systemTextOf(modelCalls[0].body);
+  assert.match(emptySys, /Enabled collections: \(none - site has no collections\)\./);
+  assert.match(emptySys, /BEGIN UNTRUSTED PUBLIC DOCUMENTATION REFERENCE/);
+
+  // 3. discoveryStatus = "unavailable": distinct from empty, docsLookup still works.
+  ctx.schema.listCollections = async () => { throw new Error("schema unavailable"); };
+  mcpCalls.length = modelCalls.length = 0;
+  const unavailPage = await adminCall({ type: "page_load" });
+  await adminCall({ type: "form_submit", action_id: findPromptAction(unavailPage), values: { prompt: "How do I create a Workspace project?" } });
+  assert.equal(mcpCalls.length, 2);
+  const unavailSys = systemTextOf(modelCalls[0].body);
+  assert.match(unavailSys, /Enabled collections: \(unavailable\)\./);
+  assert.doesNotMatch(unavailSys, /none - site has no collections/);
+  assert.match(unavailSys, /BEGIN UNTRUSTED PUBLIC DOCUMENTATION REFERENCE/);
+
+  // 4. Restore discovery and verify ask_pi_title makes ZERO docs MCP calls.
+  ctx.schema.listCollections = originalListCollections;
+  mcpCalls.length = modelCalls.length = 0;
+  const draft = {
+    collection: "pages",
+    entryId: "entry-1",
+    locale: "en",
+    baseRevision: "rev-1",
+    fields: { title: "Payments and test order guide" },
+  };
+  const panel = await plugin.routes["editor/assistant"].handler(
+    route({ type: "panel_load", draft }, { collection: "pages", id: "entry-1", locale: "en" }),
+    ctx,
+  );
+  const askBtn = panel.blocks
+    .flatMap(b => b.elements ?? [])
+    .find(el => typeof el.action_id === "string" && el.action_id.startsWith("ask_pi_title."));
+  assert.ok(askBtn, "expected ask_pi_title button");
+  const asked = await plugin.routes["editor/assistant"].handler(
+    route({ type: "block_action", action_id: askBtn.action_id, draft }, { collection: "pages", id: "entry-1", locale: "en" }),
+    ctx,
+  );
+  assert.equal(asked.toast?.type, "success", asked.toast?.message);
+  assert.equal(mcpCalls.length, 0, "ask_pi_title must never invoke docs lookup");
+  assert.equal(modelCalls.length, 1);
 });

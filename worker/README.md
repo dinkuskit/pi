@@ -151,6 +151,9 @@ The Worker calls two internal POST endpoints on `EMDASH_SITE` / `EMDASH_SITE_URL
   `content_get` tool under current permissions, verify returned canonical `id`,
   `locale`, and `_rev` (`409` if stale), and return only the single selected
   field string as `200 { "ok": true, collection, id, locale, rev, field, value }`.
+  Missing or non-string fields return `422` (`MISSING_FIELD`), distinct from
+  `403` (`FORBIDDEN`) and blank strings (`200` with `value: ""`). Hosts can
+  wire this contract via `@dinkuskit/pi/host/selected-title`.
 
 ## Verification
 
