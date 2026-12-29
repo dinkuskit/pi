@@ -17,6 +17,7 @@
     "dist/manifest.json",
     "host/home.mjs",
     "host/headlines.mjs",
+    "host/selected-title.mjs",
     "host/turn-messages.json",
     "host/section-fields.json",
     "emdash-plugin.jsonc"
@@ -50,7 +51,8 @@
       "default": "./dist/index.mjs"
     },
     "./sandbox": "./dist/plugin.mjs",
-    "./host": "./host/home.mjs"
+    "./host": "./host/home.mjs",
+    "./host/selected-title": "./host/selected-title.mjs"
   },
   "peerDependencies": {
     "@emdash-cms/cloudflare": "1.8.0",
