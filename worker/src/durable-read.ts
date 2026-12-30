@@ -367,16 +367,23 @@ export class DurableReadManager {
   private readonly getNative: () => Promise<NativePi>;
   private readonly site: ReturnType<typeof createSiteAuthority>;
   private readonly emptyModels: Models;
+  private readonly scheduleAlarm?: (at: number | undefined) => Promise<void>;
   private harness?: Harness;
   private opening?: Promise<Harness>;
   private active?: ActiveInvocation;
   private queue: Promise<unknown> = Promise.resolve();
   private queueDepth = 0;
 
-  constructor(ctx: DurableObjectState, env: DurableReadEnv, getNative: () => Promise<NativePi>) {
+  constructor(
+    ctx: DurableObjectState,
+    env: DurableReadEnv,
+    getNative: () => Promise<NativePi>,
+    scheduleAlarm?: (at: number | undefined) => Promise<void>,
+  ) {
     this.ctx = ctx;
     this.env = env;
     this.getNative = getNative;
+    this.scheduleAlarm = scheduleAlarm;
     this.site = createSiteAuthority(env);
     this.emptyModels = createModels();
   }
@@ -400,16 +407,20 @@ export class DurableReadManager {
   }
 
   private async armWake(wake: Wake): Promise<void> {
-    const storage = this.ctx.storage as unknown as {
-      setAlarm?: (scheduledTime: number) => Promise<void>;
-      deleteAlarm?: () => Promise<void>;
-    };
-    if (typeof storage.setAlarm !== "function" || typeof storage.deleteAlarm !== "function") return;
     const heartbeat = wake.active ? Date.now() + HEARTBEAT_MS : undefined;
     const at =
       heartbeat === undefined || wake.at === undefined
         ? (heartbeat ?? wake.at)
         : Math.min(heartbeat, wake.at);
+    if (this.scheduleAlarm) {
+      await this.scheduleAlarm(at);
+      return;
+    }
+    const storage = this.ctx.storage as unknown as {
+      setAlarm?: (scheduledTime: number) => Promise<void>;
+      deleteAlarm?: () => Promise<void>;
+    };
+    if (typeof storage.setAlarm !== "function" || typeof storage.deleteAlarm !== "function") return;
     if (at === undefined) await storage.deleteAlarm();
     else await storage.setAlarm(at);
   }
