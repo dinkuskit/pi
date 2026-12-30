@@ -8,7 +8,13 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { ConversationsManager } from "../src/conversations.ts";
 import { EmDashPiDurableAgent } from "../src/index.ts";
-import { createSiteMcpAdapter } from "../src/mcp-tools.ts";
+import {
+  createSiteMcpAdapter,
+  effectivePluginMode,
+  evaluateToolPolicy,
+  mergePolicies,
+  parsePolicyInput,
+} from "../src/mcp-tools.ts";
 import { PUBLIC_DOCS_ORIGIN } from "../src/docs-lookup.ts";
 
 const BINDING = "sample-worker-binding";
@@ -1765,4 +1771,135 @@ test("createSiteMcpAdapter normalizes site root for auxiliary endpoints across r
     assert.deepEqual(nav, { ok: true }, tc.siteUrl);
     assert.deepEqual(seenUrls, [tc.expectedMcp, tc.expectedEffects, tc.expectedNav], tc.siteUrl);
   }
+});
+
+test("plugin access resolution ignores inherited Object.prototype properties for constructor, toString, and __proto__", async t => {
+  const plainOffPolicy = { defaultMode: "off", plugins: {}, disabledTools: [] };
+  const plainViewPolicy = { defaultMode: "view", plugins: {}, disabledTools: [] };
+
+  // 1. effectivePluginMode() & evaluateToolPolicy() with plain {} plugins objects never leak inherited properties.
+  for (const slug of ["constructor", "toString", "__proto__"]) {
+    assert.equal(effectivePluginMode(slug, plainOffPolicy), "off", `${slug} under off`);
+    assert.equal(effectivePluginMode(slug, plainViewPolicy), "view", `${slug} under view`);
+  }
+
+  const ctorReadTool = { name: "constructor__read", inputSchema: { type: "object" } };
+  const ctorProposeTool = { name: "constructor__propose", inputSchema: { type: "object" } };
+  const ctorEffects = { constructor__read: "read", constructor__propose: "suggest" };
+
+  assert.deepEqual(evaluateToolPolicy(ctorReadTool, plainOffPolicy, ctorEffects), {
+    allowed: false,
+    plugin: "constructor",
+    effect: "read",
+    mode: "off",
+    reason: "PLUGIN_OFF",
+  });
+  assert.deepEqual(evaluateToolPolicy(ctorProposeTool, plainViewPolicy, ctorEffects), {
+    allowed: false,
+    plugin: "constructor",
+    effect: "suggest",
+    mode: "view",
+    reason: "POLICY_READ_ONLY",
+  });
+  assert.deepEqual(evaluateToolPolicy(ctorReadTool, plainViewPolicy, ctorEffects), {
+    allowed: true,
+    plugin: "constructor",
+    effect: "read",
+    mode: "view",
+  });
+
+  // 2. mergePolicies() preserves explicit constructor: "off" overrides on either site or actor policy.
+  const siteCtorOff = { defaultMode: "view", plugins: { constructor: "off" }, disabledTools: [] };
+  const actorCtorOff = { defaultMode: "view", plugins: { constructor: "off" }, disabledTools: [] };
+  const actorCtorSuggest = { defaultMode: "view", plugins: { constructor: "suggest" }, disabledTools: [] };
+
+  const mergedSiteWins = mergePolicies(siteCtorOff, plainViewPolicy);
+  assert.equal(effectivePluginMode("constructor", mergedSiteWins), "off");
+  assert.equal(evaluateToolPolicy(ctorReadTool, mergedSiteWins, ctorEffects).allowed, false);
+
+  const mergedActorOff = mergePolicies(plainViewPolicy, actorCtorOff);
+  assert.equal(effectivePluginMode("constructor", mergedActorOff), "off");
+  assert.equal(evaluateToolPolicy(ctorReadTool, mergedActorOff, ctorEffects).allowed, false);
+
+  const mergedSiteCapsActor = mergePolicies(siteCtorOff, actorCtorSuggest);
+  assert.equal(effectivePluginMode("constructor", mergedSiteCapsActor), "off");
+
+  const parsed = parsePolicyInput({ defaultMode: "off", plugins: { constructor: "off" } });
+  assert.equal(parsed.ok, true);
+  assert.equal(effectivePluginMode("constructor", parsed.policy), "off");
+
+  // 3. Full ConversationsManager flow with a site exposing constructor__read and constructor__propose.
+  const ctorSiteAdapter = {
+    async listTools() {
+      return {
+        tools: [
+          { name: "constructor__read", description: "Read item", inputSchema: { type: "object" } },
+          { name: "constructor__propose", description: "Propose item", inputSchema: { type: "object" } },
+        ],
+      };
+    },
+    async inspectEffects() {
+      return ctorEffects;
+    },
+    async callTool() {
+      return { structuredContent: { ok: true } };
+    },
+  };
+  const env = createHarnessTestEnv(t, { site: { adapter: ctorSiteAdapter } });
+
+  // Default view: constructor__read allowed, constructor__propose blocked (POLICY_READ_ONLY).
+  const discView = await env.call({ action: "discover_tools", siteScope: SITE_A, actorId: EDITOR_A });
+  assert.equal(discView.status, 200);
+  assert.deepEqual(
+    discView.json.discoveredTools.map(x => [x.name, x.executable, x.reason ?? null]),
+    [
+      ["constructor__read", true, null],
+      ["constructor__propose", false, "POLICY_READ_ONLY"],
+    ],
+  );
+
+  // Set defaultMode: "off" with empty plugins -> constructor__read MUST be blocked (PLUGIN_OFF).
+  const setOff = await env.call({
+    action: "set_policy",
+    siteScope: SITE_A,
+    actorId: EDITOR_A,
+    defaultMode: "off",
+    plugins: {},
+  });
+  assert.equal(setOff.status, 200);
+  const discOff = await env.call({ action: "discover_tools", siteScope: SITE_A, actorId: EDITOR_A });
+  assert.deepEqual(
+    discOff.json.discoveredTools.map(x => [x.name, x.executable, x.reason ?? null]),
+    [
+      ["constructor__read", false, "PLUGIN_OFF"],
+      ["constructor__propose", false, "PLUGIN_OFF"],
+    ],
+  );
+
+  // Restore defaultMode: "view" for actor, set explicit site constructor: "off" -> stays off after merge!
+  await env.call({
+    action: "set_policy",
+    siteScope: SITE_A,
+    actorId: EDITOR_A,
+    defaultMode: "view",
+    plugins: { constructor: "suggest" },
+  });
+  await env.call({
+    action: "set_policy",
+    siteScope: SITE_A,
+    actorId: EDITOR_A,
+    policyScope: "site",
+    manageStore: true,
+    plugins: { constructor: "off" },
+  });
+  const gotPolicy = await env.call({ action: "get_policy", siteScope: SITE_A, actorId: EDITOR_A });
+  assert.equal(gotPolicy.json.policy.plugins.constructor, "off");
+  const discSiteOff = await env.call({ action: "discover_tools", siteScope: SITE_A, actorId: EDITOR_A });
+  assert.deepEqual(
+    discSiteOff.json.discoveredTools.map(x => [x.name, x.executable, x.reason ?? null]),
+    [
+      ["constructor__read", false, "PLUGIN_OFF"],
+      ["constructor__propose", false, "PLUGIN_OFF"],
+    ],
+  );
 });

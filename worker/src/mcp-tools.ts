@@ -199,9 +199,18 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 export function defaultPluginPolicy(): PluginAccessPolicy {
   return {
     defaultMode: "view",
-    plugins: {},
+    plugins: Object.create(null) as Record<string, PluginAccessMode>,
     disabledTools: [],
   };
+}
+
+function readOwnPluginMode(
+  plugins: Record<string, PluginAccessMode> | undefined,
+  slug: string,
+): PluginAccessMode | undefined {
+  if (!plugins || !Object.hasOwn(plugins, slug)) return undefined;
+  const mode = plugins[slug];
+  return mode === "off" || mode === "view" || mode === "suggest" ? mode : undefined;
 }
 
 export function isValidPluginSlug(value: unknown): value is string {
@@ -257,7 +266,7 @@ export function classifyTool(
   tool: Tool,
   siteEffects: Readonly<Record<string, unknown>> | undefined,
 ): ToolEffect {
-  if (!siteEffects || !Object.prototype.hasOwnProperty.call(siteEffects, tool.name)) {
+  if (!siteEffects || !Object.hasOwn(siteEffects, tool.name)) {
     return "unknown";
   }
   const declared = siteEffects[tool.name];
@@ -280,7 +289,15 @@ export function parsePolicyInput(
     defaultMode = raw.defaultMode;
   }
 
-  const plugins: Record<string, PluginAccessMode> = { ...base.plugins };
+  const plugins: Record<string, PluginAccessMode> = Object.create(null);
+  if (base.plugins) {
+    for (const slug of Object.keys(base.plugins)) {
+      const mode = readOwnPluginMode(base.plugins, slug);
+      if (isValidPluginSlug(slug) && mode !== undefined) {
+        plugins[slug] = mode;
+      }
+    }
+  }
   if (raw.plugins !== undefined) {
     if (!isPlainRecord(raw.plugins)) return { ok: false, error: "INVALID_PLUGINS_POLICY" };
     const entries = Object.entries(raw.plugins);
@@ -341,10 +358,10 @@ export function mergePolicies(
     site.defaultMode === "off" || actor.defaultMode === "off" ? "off" : "view";
 
   const slugs = new Set([...Object.keys(site.plugins), ...Object.keys(actor.plugins)]);
-  const plugins: Record<string, PluginAccessMode> = {};
+  const plugins: Record<string, PluginAccessMode> = Object.create(null);
   for (const slug of slugs) {
-    const siteMode = site.plugins[slug];
-    const actorMode = actor.plugins[slug];
+    const siteMode = readOwnPluginMode(site.plugins, slug);
+    const actorMode = readOwnPluginMode(actor.plugins, slug);
     if (siteMode !== undefined && actorMode !== undefined) {
       plugins[slug] = MODE_RANK[siteMode] <= MODE_RANK[actorMode] ? siteMode : actorMode;
     } else if (siteMode !== undefined) {
@@ -359,7 +376,7 @@ export function mergePolicies(
 }
 
 export function effectivePluginMode(plugin: string, policy: PluginAccessPolicy): PluginAccessMode {
-  return policy.plugins[plugin] ?? policy.defaultMode;
+  return readOwnPluginMode(policy.plugins, plugin) ?? policy.defaultMode;
 }
 
 export function evaluateToolPolicy(
@@ -640,7 +657,7 @@ export async function validateAndVerifyNavigationHint(input: {
         `Direct view link for ${plugin} was omitted due to too many filters. Open ${plugin} manually in EmDash admin.`,
       );
     }
-    filter = {};
+    filter = Object.create(null) as Record<string, string>;
     for (const [k, v] of entries) {
       if (
         !FILTER_KEY_RE.test(k) ||

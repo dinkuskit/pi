@@ -353,7 +353,7 @@ function recordObservedRevisions(
     observed.set(id, rev);
   }
   for (const key of ["item", "record", "data", "items", "records", "results", "designs", "projects"]) {
-    if (key in value) {
+    if (Object.hasOwn(value, key)) {
       recordObservedRevisions(plugin, value[key], observed, depth + 1);
     }
   }
@@ -892,9 +892,9 @@ export class ConversationsManager {
               }
 
               // Re-evaluate policy explicitly against the site-verified effect.
-              const decision = evaluateToolPolicy(liveToolEntry.tool, livePolicy, {
-                [liveToolEntry.tool.name]: liveToolEntry.effect,
-              });
+              const verifiedEffects: Record<string, "read" | "suggest"> = Object.create(null);
+              verifiedEffects[liveToolEntry.tool.name] = liveToolEntry.effect;
+              const decision = evaluateToolPolicy(liveToolEntry.tool, livePolicy, verifiedEffects);
               if (!decision.allowed) {
                 current.toolCalls.push({
                   tool: toolName,
@@ -992,9 +992,9 @@ export class ConversationsManager {
             if (!liveEntry) {
               return { block: "Tool not permitted." };
             }
-            const decision = evaluateToolPolicy(liveEntry.tool, livePolicy, {
-              [liveEntry.tool.name]: liveEntry.effect,
-            });
+            const verifiedEffects: Record<string, "read" | "suggest"> = Object.create(null);
+            verifiedEffects[liveEntry.tool.name] = liveEntry.effect;
+            const decision = evaluateToolPolicy(liveEntry.tool, livePolicy, verifiedEffects);
             if (!decision.allowed) {
               return { block: "Tool blocked by policy." };
             }
