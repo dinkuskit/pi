@@ -14,7 +14,7 @@
  *   SQLite restarts or interrupted responses) NEVER replays a model call, tool
  *   call, or write. Interrupted in-flight turns transition cleanly to
  *   `state: "uncertain"` (`errorCode: "INTERRUPTED"`).
- * - Deleting a conversation deletes ONLY conversation messages and Harness
+ * - Deleting a conversation deletes only its messages, event log and Harness
  *   state — never touches proposals, Designs, policies, or external records.
  * - Live MCP tool discovery reuses `discoverTools()` with zero plugin-specific
  *   code, enforces per-plugin `off | view | suggest` + `disabledTools` policy,
@@ -94,11 +94,35 @@ const MAX_SYSTEM_CHARS = 4_000;
 const DEFAULT_RECEIPT_TTL_MS = 300_000;
 const MIN_RECEIPT_TTL_MS = 1_000;
 const MAX_RECEIPT_TTL_MS = 300_000;
-const MAX_DEADLINE_WINDOW_MS = 25_000;
+const DEFAULT_DEADLINE_WINDOW_MS = 25_000;
+const MAX_DEADLINE_WINDOW_MS = 180_000;
+const DEFAULT_SSE_TIMEOUT_MS = 60_000;
+const MIN_SSE_TIMEOUT_MS = 100;
+const MAX_STREAM_EVENTS_PER_TURN = 500;
+const MAX_STREAM_EVENT_PAYLOAD_BYTES = 4_096;
+const MAX_TEXT_DELTA_CHARS = Math.floor((MAX_STREAM_EVENT_PAYLOAD_BYTES - 16) / 6);
 const DEFAULT_MAX_TURNS = 8;
 const MAX_NAV_HINTS_PER_TURN = 6;
 
-export type ReceiptState = "pending" | "completed" | "failed" | "uncertain";
+const UTF8_ENCODER = new TextEncoder();
+
+export type ReceiptState = "pending" | "completed" | "failed" | "uncertain" | "cancelled";
+
+export type StreamEventKind =
+  | "status"
+  | "tool_start"
+  | "tool_done"
+  | "text_delta"
+  | "done"
+  | "error"
+  | "cancelled";
+
+export interface StreamEventView {
+  seq: number;
+  kind: StreamEventKind;
+  payload: Record<string, unknown>;
+  createdAt: number;
+}
 
 export interface RecoveryReceiptView {
   requestId: string;
@@ -171,10 +195,27 @@ export interface ConversationsOptions {
 
 type SqlRow = Record<string, ArrayBuffer | string | number | null>;
 
+type StreamTarget = {
+  receiptKey: string;
+  siteScope: string;
+  actorId: string;
+  requestId: string;
+  conversationId: string;
+  expiresAt: number;
+};
+
+type InFlightTurn = StreamTarget & {
+  controller: AbortController;
+  cancelled: boolean;
+  closing: boolean;
+  promise?: Promise<Response>;
+};
+
+type StreamListener = (event?: StreamEventView) => void;
+
 type ActiveTurn = {
   harnessConversationId: ConversationId;
-  conversationId: string;
-  requestId: string;
+  inFlightTurn: InFlightTurn;
   identity: SiteMcpIdentity;
   models: Models;
   signal: AbortSignal;
@@ -187,8 +228,16 @@ type ActiveTurn = {
   navigationHints: NavigationHint[];
   navigationFallbacks: NavigationFallback[];
   toolCalls: ToolCallSummary[];
+  blockedToolCalls: Set<string>;
   observedRevisions: Map<string, string>;
   systemExtra?: string;
+};
+
+type StreamEventRow = {
+  seq: number;
+  kind: StreamEventKind;
+  payload_json: string;
+  created_at: number;
 };
 
 type ConversationRow = {
@@ -253,6 +302,7 @@ function parseIdentityField(value: unknown): string | undefined {
   if (
     value.length < 1 ||
     value.length > MAX_IDENTITY_CHARS ||
+    /[\uD800-\uDFFF]/u.test(value) ||
     value.trim() !== value ||
     SINGLE_LINE_CONTROL_RE.test(value)
   ) {
@@ -368,6 +418,61 @@ function safeJsonParse<T>(raw: string | null): T | undefined {
   }
 }
 
+function isTerminalStreamEventKind(kind: StreamEventKind): boolean {
+  return kind === "done" || kind === "error" || kind === "cancelled";
+}
+
+function formatSseFrame(
+  event: StreamEventView,
+  requestId: string,
+  conversationId: string,
+): string {
+  const data = JSON.stringify({
+    seq: event.seq,
+    kind: event.kind,
+    requestId,
+    conversationId,
+    payload: event.payload,
+    createdAt: event.createdAt,
+  });
+  return `id: ${event.seq}\nevent: ${event.kind}\ndata: ${data}\n\n`;
+}
+
+function wrapModelsForStreaming(
+  models: Models,
+  turnSignal: AbortSignal,
+  onTextDelta: (delta: string) => void,
+): Models {
+  // Observe the very same iterator Durable consumes. Reading a second copy
+  // would steal events; sampling committed partials misses short generations.
+  const streamSimple: Models["streamSimple"] = (model, context, options) => {
+    const signal = options?.signal ? AbortSignal.any([options.signal, turnSignal]) : turnSignal;
+    signal.throwIfAborted();
+    const stream = models.streamSimple(model, context, { ...options, signal });
+    return new Proxy(stream, {
+      get(target, prop) {
+        if (prop === Symbol.asyncIterator) {
+          return async function* () {
+            for await (const event of target) {
+              if (!signal.aborted && event.type === "text_delta") onTextDelta(event.delta);
+              yield event;
+            }
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  };
+  return new Proxy(models, {
+    get(target, prop) {
+      if (prop === "streamSimple") return streamSimple;
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
 export class ConversationsManager {
   private readonly ctx: DurableObjectState;
   private readonly env: ConversationsEnv;
@@ -381,7 +486,9 @@ export class ConversationsManager {
 
   private readonly emptyModels: Models;
   private readonly registry: Registry;
-  private readonly inFlight = new Set<string>();
+  private readonly inFlight = new Map<string, InFlightTurn>();
+  private readonly deleting = new Set<string>();
+  private readonly streamListeners = new Map<string, Set<StreamListener>>();
   private schemaReady = false;
   private harness?: Harness;
   private opening?: Promise<Harness>;
@@ -418,6 +525,13 @@ export class ConversationsManager {
 
   private ensureSchema(): void {
     if (this.schemaReady) return;
+    // Both state tables, their indexes and the new event log must upgrade as
+    // one unit. A failed migration leaves the old schema ready for a retry.
+    this.ctx.storage.transactionSync(() => this.initializeSchema());
+    this.schemaReady = true;
+  }
+
+  private initializeSchema(): void {
     this.exec(`
       CREATE TABLE IF NOT EXISTS pi_conv_conversations (
         conversation_id TEXT PRIMARY KEY,
@@ -458,21 +572,20 @@ export class ConversationsManager {
       ON pi_conv_messages (site_scope, actor_id, conversation_id, request_id)
     `);
     // Strictly status metadata only — NEVER stores prompt, draft, or reply text.
-    this.exec(`
-      CREATE TABLE IF NOT EXISTS pi_conv_receipts (
+    this.ensureStateTable("pi_conv_receipts", `
         receipt_key TEXT PRIMARY KEY,
         request_id TEXT NOT NULL,
         conversation_id TEXT NOT NULL,
         site_scope TEXT NOT NULL,
         actor_id TEXT NOT NULL,
-        state TEXT NOT NULL CHECK (state IN ('pending', 'completed', 'failed', 'uncertain')),
+        state TEXT NOT NULL CHECK (state IN ('pending', 'completed', 'failed', 'uncertain', 'cancelled')),
         error_code TEXT,
         assistant_message_id TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL
-      )
-    `);
+    `, `receipt_key, request_id, conversation_id, site_scope, actor_id, state,
+        error_code, assistant_message_id, created_at, updated_at, expires_at`);
     this.exec(`
       CREATE INDEX IF NOT EXISTS pi_conv_receipts_owner_idx
       ON pi_conv_receipts (site_scope, actor_id, request_id)
@@ -485,20 +598,44 @@ export class ConversationsManager {
     // expiry and conversation deletion so consumed requestIds can NEVER replay
     // across expiry, status pruning, conversation deletion, or another thread.
     // Strictly metadata only — NEVER stores prompt, draft, or reply text.
-    this.exec(`
-      CREATE TABLE IF NOT EXISTS pi_conv_consumed_requests (
+    this.ensureStateTable("pi_conv_consumed_requests", `
         consumed_key TEXT PRIMARY KEY,
         request_id TEXT NOT NULL,
         site_scope TEXT NOT NULL,
         actor_id TEXT NOT NULL,
         conversation_id TEXT NOT NULL,
-        state TEXT NOT NULL CHECK (state IN ('pending', 'completed', 'failed', 'uncertain')),
+        state TEXT NOT NULL CHECK (state IN ('pending', 'completed', 'failed', 'uncertain', 'cancelled')),
         consumed_at INTEGER NOT NULL
-      )
-    `);
+    `, "consumed_key, request_id, site_scope, actor_id, conversation_id, state, consumed_at");
     this.exec(`
       CREATE INDEX IF NOT EXISTS pi_conv_consumed_owner_idx
       ON pi_conv_consumed_requests (site_scope, actor_id, request_id)
+    `);
+    // Monotonic, TTL-bounded sequenced stream events for async SSE + poll replay.
+    // Pruned alongside expired receipts and deleted on conversation delete.
+    // Strictly NO credentials, bearer tokens, site tokens, or API keys.
+    this.exec(`
+      CREATE TABLE IF NOT EXISTS pi_conv_stream_events (
+        receipt_key TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        site_scope TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('status', 'tool_start', 'tool_done', 'text_delta', 'done', 'error', 'cancelled')),
+        payload_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        PRIMARY KEY (receipt_key, seq)
+      )
+    `);
+    this.exec(`
+      CREATE INDEX IF NOT EXISTS pi_conv_stream_events_owner_idx
+      ON pi_conv_stream_events (site_scope, actor_id, request_id, seq)
+    `);
+    this.exec(`
+      CREATE INDEX IF NOT EXISTS pi_conv_stream_events_expires_idx
+      ON pi_conv_stream_events (expires_at)
     `);
     this.exec(`
       CREATE TABLE IF NOT EXISTS pi_conv_policies (
@@ -509,7 +646,26 @@ export class ConversationsManager {
         updated_at INTEGER NOT NULL
       )
     `);
-    this.schemaReady = true;
+  }
+
+  // SQLite cannot extend a CHECK constraint in place. Copy every column,
+  // including consumed keys, before swapping tables inside the schema transaction.
+  private ensureStateTable(
+    table: "pi_conv_receipts" | "pi_conv_consumed_requests",
+    schema: string,
+    columns: string,
+  ): void {
+    const ddl = this.exec("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", table)[0]?.sql;
+    if (!ddl) {
+      this.exec(`CREATE TABLE ${table} (${schema})`);
+      return;
+    }
+    const states = typeof ddl === "string" && /CHECK\s*\(\s*state\s+IN\s*\(([^)]*)\)/i.exec(ddl)?.[1];
+    if (!states || states.includes("'cancelled'")) return;
+    this.exec(`CREATE TABLE ${table}_v2 (${schema})`);
+    this.exec(`INSERT INTO ${table}_v2 (${columns}) SELECT ${columns} FROM ${table}`);
+    this.exec(`DROP TABLE ${table}`);
+    this.exec(`ALTER TABLE ${table}_v2 RENAME TO ${table}`);
   }
 
   private enqueue<T>(operation: () => Promise<T>): Promise<T> {
@@ -560,10 +716,16 @@ export class ConversationsManager {
   }
 
   async close(): Promise<void> {
-    if (this.harness) {
-      await this.harness.close(BACKGROUND_CONTEXT).catch(() => {});
-      this.harness = undefined;
+    for (const turn of this.inFlight.values()) {
+      turn.closing = true;
+      turn.controller.abort(new Error("CLOSING"));
     }
+    for (const listeners of this.streamListeners.values()) {
+      for (const close of listeners) close();
+    }
+    await this.queue;
+    await this.harness?.close(BACKGROUND_CONTEXT);
+    this.harness = undefined;
   }
 
   pruneExpiredReceipts(): number {
@@ -584,9 +746,121 @@ export class ConversationsManager {
       }
     }
     if (rows.length > 0) {
+      this.exec(
+        `DELETE FROM pi_conv_stream_events
+         WHERE receipt_key IN (SELECT receipt_key FROM pi_conv_receipts WHERE expires_at <= ?)`,
+        now,
+      );
       this.exec("DELETE FROM pi_conv_receipts WHERE expires_at <= ?", now);
     }
+    this.exec("DELETE FROM pi_conv_stream_events WHERE expires_at <= ?", now);
     return rows.length;
+  }
+
+  private appendStreamEvent(
+    target: StreamTarget,
+    kind: StreamEventKind,
+    payload: Record<string, unknown>,
+  ): StreamEventView | undefined {
+    const createdAt = this.now();
+    if (createdAt >= target.expiresAt) return;
+    const previous = this.exec(
+      `SELECT seq, kind FROM pi_conv_stream_events WHERE receipt_key = ? ORDER BY seq DESC LIMIT 1`,
+      target.receiptKey,
+    )[0];
+    if (previous && isTerminalStreamEventKind(previous.kind as StreamEventKind)) return;
+    const nextSeq = Number(previous?.seq ?? 0) + 1;
+    const isTerminal = isTerminalStreamEventKind(kind);
+    if (!isTerminal && nextSeq >= MAX_STREAM_EVENTS_PER_TURN) return;
+    let json = JSON.stringify(payload);
+    if (UTF8_ENCODER.encode(json).length > MAX_STREAM_EVENT_PAYLOAD_BYTES) {
+      payload = { truncated: true };
+      json = JSON.stringify(payload);
+    }
+    this.exec(
+      `INSERT INTO pi_conv_stream_events
+        (receipt_key, seq, site_scope, actor_id, request_id, conversation_id,
+         kind, payload_json, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      target.receiptKey,
+      nextSeq,
+      target.siteScope,
+      target.actorId,
+      target.requestId,
+      target.conversationId,
+      kind,
+      json,
+      createdAt,
+      target.expiresAt,
+    );
+
+    const event: StreamEventView = {
+      seq: nextSeq,
+      kind,
+      payload,
+      createdAt,
+    };
+
+    const listeners = this.streamListeners.get(target.receiptKey);
+    if (listeners && listeners.size > 0) {
+      for (const listener of [...listeners]) {
+        try {
+          listener(event);
+        } catch {}
+      }
+      if (isTerminal) {
+        this.streamListeners.delete(target.receiptKey);
+      }
+    }
+    return event;
+  }
+
+  private emitTextDeltas(target: StreamTarget, delta: string): void {
+    // A JSON escape takes at most six bytes per UTF-16 unit. Split oversized
+    // chunks without dropping text or cutting a surrogate pair in two.
+    for (let offset = 0; offset < delta.length;) {
+      let end = Math.min(offset + MAX_TEXT_DELTA_CHARS, delta.length);
+      if (end < delta.length && /[\uD800-\uDBFF]/.test(delta[end - 1])) end--;
+      if (!this.appendStreamEvent(target, "text_delta", { delta: delta.slice(offset, end) })) break;
+      offset = end;
+    }
+  }
+
+  private readStreamEvents(
+    receiptKey: string,
+    siteScope: string,
+    actorId: string,
+    sinceSeq: number,
+    limit = MAX_STREAM_EVENTS_PER_TURN,
+  ): { events: StreamEventView[]; lastSeq: number } {
+    const rows = this.exec(
+      `SELECT seq, kind, payload_json, created_at
+       FROM pi_conv_stream_events
+       WHERE receipt_key = ? AND site_scope = ? AND actor_id = ? AND seq > ?
+       ORDER BY seq ASC
+       LIMIT ?`,
+      receiptKey,
+      siteScope,
+      actorId,
+      sinceSeq,
+      limit,
+    ) as unknown as StreamEventRow[];
+    const maxRows = this.exec(
+      `SELECT COALESCE(MAX(seq), 0) AS max_seq
+       FROM pi_conv_stream_events
+       WHERE receipt_key = ? AND site_scope = ? AND actor_id = ?`,
+      receiptKey,
+      siteScope,
+      actorId,
+    );
+    const lastSeq = Number(maxRows[0]?.max_seq ?? 0);
+    const events: StreamEventView[] = rows.map(row => ({
+      seq: Number(row.seq),
+      kind: row.kind,
+      payload: safeJsonParse<Record<string, unknown>>(row.payload_json) ?? {},
+      createdAt: Number(row.created_at),
+    }));
+    return { events, lastSeq };
   }
 
   private readStoredPolicy(siteScope: string, actorId: string): PluginAccessPolicy | undefined {
@@ -894,8 +1168,9 @@ export class ConversationsManager {
               // Re-evaluate policy explicitly against the site-verified effect.
               const verifiedEffects: Record<string, "read" | "suggest"> = Object.create(null);
               verifiedEffects[liveToolEntry.tool.name] = liveToolEntry.effect;
-              const decision = evaluateToolPolicy(liveToolEntry.tool, livePolicy, verifiedEffects);
-              if (!decision.allowed) {
+              const { effective } = this.getPolicies(current.identity.siteScope, current.identity.actorId);
+              const decision = evaluateToolPolicy(liveToolEntry.tool, effective, verifiedEffects);
+              if (current.signal.aborted || !decision.allowed) {
                 current.toolCalls.push({
                   tool: toolName,
                   plugin: decision.plugin,
@@ -983,21 +1258,42 @@ export class ConversationsManager {
             if (!current || current.harnessConversationId !== api.conversationId || current.signal.aborted) {
               return { block: "Conversation is not active." };
             }
-            if (builtinNames.has(call.name)) return undefined;
-            const { effective: livePolicy } = this.getPolicies(
-              current.identity.siteScope,
-              current.identity.actorId,
-            );
-            const liveEntry = current.discovery?.allowedByName.get(call.name);
-            if (!liveEntry) {
-              return { block: "Tool not permitted." };
+            let plugin = "pi";
+            if (!builtinNames.has(call.name)) {
+              const { effective: livePolicy } = this.getPolicies(current.identity.siteScope, current.identity.actorId);
+              const liveEntry = current.discovery?.allowedByName.get(call.name);
+              if (!liveEntry) return { block: "Tool not permitted." };
+              const verifiedEffects: Record<string, "read" | "suggest"> = Object.create(null);
+              verifiedEffects[liveEntry.tool.name] = liveEntry.effect;
+              if (!evaluateToolPolicy(liveEntry.tool, livePolicy, verifiedEffects).allowed) {
+                current.blockedToolCalls.add(call.id);
+                return { block: "Tool blocked by policy." };
+              }
+              plugin = liveEntry.plugin;
             }
-            const verifiedEffects: Record<string, "read" | "suggest"> = Object.create(null);
-            verifiedEffects[liveEntry.tool.name] = liveEntry.effect;
-            const decision = evaluateToolPolicy(liveEntry.tool, livePolicy, verifiedEffects);
-            if (!decision.allowed) {
-              return { block: "Tool blocked by policy." };
+            this.appendStreamEvent(current.inFlightTurn, "tool_start", { tool: call.name, plugin });
+            return undefined;
+          },
+          afterTool: async (call, result, api) => {
+            const current = this.active;
+            if (
+              !current ||
+              current.harnessConversationId !== api.conversationId ||
+              current.signal.aborted
+            ) {
+              return undefined;
             }
+            const plugin = builtinNames.has(call.name)
+              ? "pi"
+              : current.discovery?.allowedByName.get(call.name)?.plugin;
+            if (!plugin) return undefined;
+            const wasBlocked = current.blockedToolCalls.delete(call.id);
+            const status = wasBlocked ? "denied" : result.isError ? "error" : "ok";
+            this.appendStreamEvent(current.inFlightTurn, "tool_done", {
+              tool: call.name,
+              plugin,
+              status,
+            });
             return undefined;
           },
         }),
@@ -1098,9 +1394,15 @@ export class ConversationsManager {
       deleteAlarm?: () => Promise<void>;
     };
     if (typeof storage.setAlarm !== "function" || typeof storage.deleteAlarm !== "function") return;
-    const rows = this.exec("SELECT MIN(expires_at) AS next_at FROM pi_conv_receipts");
-    const nextAt = rows[0]?.next_at;
-    let target = typeof nextAt === "number" && Number.isFinite(nextAt) ? nextAt : undefined;
+    const receiptRows = this.exec("SELECT MIN(expires_at) AS next_at FROM pi_conv_receipts");
+    const eventRows = this.exec("SELECT MIN(expires_at) AS next_at FROM pi_conv_stream_events");
+    const receiptNext = receiptRows[0]?.next_at;
+    const eventNext = eventRows[0]?.next_at;
+    let target: number | undefined;
+    if (typeof receiptNext === "number" && Number.isFinite(receiptNext)) target = receiptNext;
+    if (typeof eventNext === "number" && Number.isFinite(eventNext)) {
+      target = target === undefined ? eventNext : Math.min(target, eventNext);
+    }
     if (typeof storage.getAlarm === "function") {
       const existing = await storage.getAlarm();
       if (typeof existing === "number" && Number.isFinite(existing) && existing > this.now()) {
@@ -1182,29 +1484,19 @@ export class ConversationsManager {
         );
       }
       this.exec("DELETE FROM pi_conv_receipts WHERE receipt_key = ?", row.receipt_key);
+      this.exec("DELETE FROM pi_conv_stream_events WHERE receipt_key = ?", row.receipt_key);
       return { status: "expired" };
     }
 
-    // If a receipt is still `pending` in SQLite but is NOT in live `inFlight`,
-    // the Durable Object restarted or the turn was interrupted before recording
-    // completion. Transition honestly to `uncertain` without ever replaying!
+    // A pending row without a live turn is interrupted. Never resubmit it.
     if (row.state === "pending" && !this.inFlight.has(row.receipt_key)) {
-      this.exec(
-        `UPDATE pi_conv_receipts
-         SET state = 'uncertain', error_code = 'INTERRUPTED', updated_at = ?
-         WHERE receipt_key = ? AND state = 'pending'`,
-        now,
-        row.receipt_key,
-      );
-      this.exec(
-        `UPDATE pi_conv_consumed_requests
-         SET state = 'uncertain'
-         WHERE consumed_key = ? AND state = 'pending'`,
-        row.receipt_key,
-      );
+      const receipt = this.settleError({
+        receiptKey: row.receipt_key, siteScope, actorId, requestId,
+        conversationId: row.conversation_id, expiresAt: row.expires_at,
+      }, "uncertain", "INTERRUPTED");
       row.state = "uncertain";
       row.error_code = "INTERRUPTED";
-      row.updated_at = now;
+      row.updated_at = receipt?.updatedAt ?? now;
     }
 
     return { status: "active", row };
@@ -1220,8 +1512,8 @@ export class ConversationsManager {
       }
       return { signal: AbortSignal.timeout(clamped - wallNow), deadlineAt: clamped };
     }
-    const deadlineAt = wallNow + MAX_DEADLINE_WINDOW_MS;
-    return { signal: AbortSignal.timeout(MAX_DEADLINE_WINDOW_MS), deadlineAt };
+    const deadlineAt = wallNow + DEFAULT_DEADLINE_WINDOW_MS;
+    return { signal: AbortSignal.timeout(DEFAULT_DEADLINE_WINDOW_MS), deadlineAt };
   }
 
   async handle(body: Record<string, unknown>): Promise<Response> {
@@ -1268,6 +1560,10 @@ export class ConversationsManager {
         return this.handleStatus(body, identity);
       case "recover":
         return this.handleRecover(body, identity);
+      case "poll_events":
+        return this.handlePollEvents(body, identity);
+      case "cancel":
+        return this.handleCancel(body, identity);
       default:
         return jsonResponse({ ok: false, error: "INVALID_ACTION" }, 400);
     }
@@ -1402,6 +1698,22 @@ export class ConversationsManager {
       return jsonResponse({ ok: false, error: "INVALID_REQUEST" }, 400);
     }
 
+    if (this.deleting.has(conversationId) || !this.lookupOwnedConversation(conversationId, identity.siteScope, identity.actorId)) {
+      return jsonResponse({ ok: false, error: "NOT_FOUND" }, 404);
+    }
+    this.deleting.add(conversationId);
+    // Cancel any in-flight async turns for this conversation BEFORE waiting on
+    // the execution queue so deleting an active conversation never deadlocks.
+    for (const turn of this.inFlight.values()) {
+      if (
+        turn.conversationId === conversationId &&
+        turn.siteScope === identity.siteScope &&
+        turn.actorId === identity.actorId
+      ) {
+        this.cancelInFlightTurn(turn);
+      }
+    }
+
     return this.enqueue(async () => {
       const row = this.lookupOwnedConversation(conversationId, identity.siteScope, identity.actorId);
       if (!row) return jsonResponse({ ok: false, error: "NOT_FOUND" }, 404);
@@ -1416,10 +1728,17 @@ export class ConversationsManager {
         this.harness = undefined;
       }
 
-      // Delete ONLY conversation messages and conversation Harness state.
+      // Delete ONLY conversation messages, stream events, and conversation Harness state.
       // Never touches policies, proposals, Designs, or external records.
       this.exec(
         `DELETE FROM pi_conv_messages
+         WHERE conversation_id = ? AND site_scope = ? AND actor_id = ?`,
+        conversationId,
+        identity.siteScope,
+        identity.actorId,
+      );
+      this.exec(
+        `DELETE FROM pi_conv_stream_events
          WHERE conversation_id = ? AND site_scope = ? AND actor_id = ?`,
         conversationId,
         identity.siteScope,
@@ -1431,6 +1750,17 @@ export class ConversationsManager {
         conversationId,
         identity.siteScope,
         identity.actorId,
+      );
+      // An orphan must not recreate a terminal event on a later status read.
+      this.exec(
+        `UPDATE pi_conv_consumed_requests SET state = 'uncertain'
+         WHERE conversation_id = ? AND site_scope = ? AND actor_id = ? AND state = 'pending'`,
+        conversationId, identity.siteScope, identity.actorId,
+      );
+      this.exec(
+        `UPDATE pi_conv_receipts SET state = 'uncertain', error_code = 'INTERRUPTED', updated_at = ?
+         WHERE conversation_id = ? AND site_scope = ? AND actor_id = ? AND state = 'pending'`,
+        this.now(), conversationId, identity.siteScope, identity.actorId,
       );
       this.exec(
         `UPDATE pi_conv_receipts
@@ -1475,7 +1805,7 @@ export class ConversationsManager {
       }
 
       return jsonResponse({ ok: true, deleted: true, conversationId });
-    });
+    }).finally(() => this.deleting.delete(conversationId));
   }
 
   private async handleSetPolicy(body: Record<string, unknown>, identity: SiteMcpIdentity): Promise<Response> {
@@ -1574,22 +1904,21 @@ export class ConversationsManager {
     }
   }
 
+  private async receiptError(
+    status: "expired" | "missing", identity: SiteMcpIdentity, requestId: string,
+  ): Promise<Response> {
+    if (status === "expired") await this.syncReceiptAlarm();
+    const expired = status === "expired" || this.lookupConsumedRequest(identity.siteScope, identity.actorId, requestId);
+    return jsonResponse({ ok: false, error: expired ? "RECEIPT_EXPIRED" : "RECEIPT_NOT_FOUND" }, 404);
+  }
+
   private async handleStatus(body: Record<string, unknown>, identity: SiteMcpIdentity): Promise<Response> {
     const requestId = body.requestId;
     if (typeof requestId !== "string" || !REQUEST_ID_RE.test(requestId)) {
       return jsonResponse({ ok: false, error: "INVALID_REQUEST" }, 400);
     }
     const found = this.loadAndReconcileReceipt(identity.siteScope, identity.actorId, requestId);
-    if (found.status === "missing") {
-      if (this.lookupConsumedRequest(identity.siteScope, identity.actorId, requestId)) {
-        return jsonResponse({ ok: false, error: "RECEIPT_EXPIRED" }, 404);
-      }
-      return jsonResponse({ ok: false, error: "RECEIPT_NOT_FOUND" }, 404);
-    }
-    if (found.status === "expired") {
-      await this.syncReceiptAlarm();
-      return jsonResponse({ ok: false, error: "RECEIPT_EXPIRED" }, 404);
-    }
+    if (found.status !== "active") return this.receiptError(found.status, identity, requestId);
     // Status returns ONLY status metadata — never prompt, draft, or reply text.
     return jsonResponse({
       ok: true,
@@ -1609,47 +1938,206 @@ export class ConversationsManager {
     }
 
     const found = this.loadAndReconcileReceipt(identity.siteScope, identity.actorId, requestId);
-    if (found.status === "missing") {
-      if (this.lookupConsumedRequest(identity.siteScope, identity.actorId, requestId)) {
-        return jsonResponse({ ok: false, error: "RECEIPT_EXPIRED" }, 404);
-      }
-      return jsonResponse({ ok: false, error: "RECEIPT_NOT_FOUND" }, 404);
-    }
-    if (found.status === "expired") {
-      await this.syncReceiptAlarm();
-      return jsonResponse({ ok: false, error: "RECEIPT_EXPIRED" }, 404);
-    }
+    if (found.status !== "active") return this.receiptError(found.status, identity, requestId);
     if (body.conversationId !== undefined && found.row.conversation_id !== body.conversationId) {
       return jsonResponse({ ok: false, error: "CONVERSATION_MISMATCH" }, 409);
     }
 
     const receipt = formatReceipt(found.row);
-    let message: ConversationMessageView | undefined;
-    if (found.row.state === "completed" && found.row.assistant_message_id) {
-      const msgRows = this.exec(
-        `SELECT message_id, conversation_id, site_scope, actor_id, request_id, role,
-                content, navigation_json, fallbacks_json, tool_calls_json, model, created_at
-         FROM pi_conv_messages
-         WHERE message_id = ? AND conversation_id = ? AND site_scope = ? AND actor_id = ?`,
-        found.row.assistant_message_id,
-        found.row.conversation_id,
-        identity.siteScope,
-        identity.actorId,
-      ) as unknown as MessageRow[];
-      const msgRow = msgRows[0];
-      if (msgRow) {
-        const signal = AbortSignal.timeout(10_000);
-        const hasHints = Boolean(msgRow.navigation_json && msgRow.navigation_json !== "[]");
-        const discoveredPluginSlugs = await this.loadDiscoveredPluginsForNavigation(identity, hasHints, signal);
-        message = await this.formatMessageRow(msgRow, identity, discoveredPluginSlugs, signal);
-      }
-    }
-
+    const message = await this.loadCompletedMessage(found.row, identity, AbortSignal.timeout(10_000));
     return jsonResponse({
       ok: true,
       recovered: true,
       receipt,
       ...(message ? { message } : {}),
+    });
+  }
+
+  private async loadCompletedMessage(
+    row: ReceiptRow,
+    identity: SiteMcpIdentity,
+    signal: AbortSignal,
+  ): Promise<ConversationMessageView | undefined> {
+    if (row.state !== "completed" || !row.assistant_message_id) return undefined;
+    const msgRows = this.exec(
+      `SELECT message_id, conversation_id, site_scope, actor_id, request_id, role,
+              content, navigation_json, fallbacks_json, tool_calls_json, model, created_at
+       FROM pi_conv_messages
+       WHERE message_id = ? AND conversation_id = ? AND site_scope = ? AND actor_id = ?`,
+      row.assistant_message_id,
+      row.conversation_id,
+      identity.siteScope,
+      identity.actorId,
+    ) as unknown as MessageRow[];
+    const msgRow = msgRows[0];
+    if (!msgRow) return undefined;
+    const hasHints = Boolean(msgRow.navigation_json && msgRow.navigation_json !== "[]");
+    const discoveredPluginSlugs = await this.loadDiscoveredPluginsForNavigation(identity, hasHints, signal);
+    return this.formatMessageRow(msgRow, identity, discoveredPluginSlugs, signal);
+  }
+
+  private async handlePollEvents(body: Record<string, unknown>, identity: SiteMcpIdentity): Promise<Response> {
+    const requestId = body.requestId;
+    const sinceSeq = body.sinceSeq === undefined ? 0 : body.sinceSeq;
+    if (typeof requestId !== "string" || !REQUEST_ID_RE.test(requestId) ||
+        typeof sinceSeq !== "number" || !Number.isSafeInteger(sinceSeq) || sinceSeq < 0) {
+      return jsonResponse({ ok: false, error: "INVALID_REQUEST" }, 400);
+    }
+
+    const found = this.loadAndReconcileReceipt(identity.siteScope, identity.actorId, requestId);
+    if (found.status !== "active") return this.receiptError(found.status, identity, requestId);
+
+    const { events, lastSeq } = this.readStreamEvents(
+      found.row.receipt_key,
+      identity.siteScope,
+      identity.actorId,
+      sinceSeq,
+    );
+    const done = found.row.state !== "pending";
+    const message = done ? await this.loadCompletedMessage(found.row, identity, AbortSignal.timeout(10_000)) : undefined;
+
+    return jsonResponse({
+      ok: true,
+      requestId: found.row.request_id,
+      conversationId: found.row.conversation_id,
+      state: found.row.state,
+      ...(found.row.error_code ? { errorCode: found.row.error_code } : {}),
+      lastSeq,
+      done,
+      events,
+      receipt: formatReceipt(found.row),
+      ...(message ? { message } : {}),
+    });
+  }
+
+  private cancelInFlightTurn(turn: InFlightTurn): RecoveryReceiptView | undefined {
+    if (turn.cancelled || turn.closing) return;
+    const receipt = this.settleError(turn, "cancelled", "CANCELLED");
+    turn.cancelled = true;
+    turn.controller.abort(new Error("CANCELLED"));
+    return receipt;
+  }
+
+  private async handleCancel(body: Record<string, unknown>, identity: SiteMcpIdentity): Promise<Response> {
+    const requestId = body.requestId;
+    if (typeof requestId !== "string" || !REQUEST_ID_RE.test(requestId)) {
+      return jsonResponse({ ok: false, error: "INVALID_REQUEST" }, 400);
+    }
+
+    const found = this.loadAndReconcileReceipt(identity.siteScope, identity.actorId, requestId);
+    if (found.status !== "active") {
+      const consumed = this.lookupConsumedRequest(identity.siteScope, identity.actorId, requestId);
+      if (!consumed) return jsonResponse({ ok: false, error: "RECEIPT_NOT_FOUND" }, 404);
+      const running = this.inFlight.get(consumed.consumed_key);
+      const cancelled = consumed.state === "pending" && !!running;
+      if (cancelled) this.cancelInFlightTurn(running);
+      return jsonResponse({
+        ok: true, cancelled, requestId, conversationId: consumed.conversation_id,
+        state: cancelled ? "cancelled" : consumed.state,
+      });
+    }
+    const running = found.row.state === "pending" ? this.inFlight.get(found.row.receipt_key) : undefined;
+    const receipt = (running && this.cancelInFlightTurn(running)) ?? formatReceipt(found.row);
+    return jsonResponse({
+      ok: true, cancelled: !!running, requestId, conversationId: found.row.conversation_id,
+      state: receipt.state, receipt,
+    });
+  }
+
+  async handleStream(request: Request): Promise<Response> {
+    this.ensureSchema();
+    const url = new URL(request.url);
+    const params = url.searchParams;
+    const siteScope = parseIdentityField(params.get("siteScope"));
+    const actorId = parseIdentityField(params.get("actorId"));
+    const requestId = params.get("requestId");
+    const rawSinceSeq = params.get("sinceSeq") ?? request.headers.get("last-event-id");
+    const rawTimeoutMs = params.get("timeoutMs");
+
+    if (
+      !siteScope ||
+      !actorId ||
+      typeof requestId !== "string" ||
+      !REQUEST_ID_RE.test(requestId)
+    ) {
+      return jsonResponse({ ok: false, error: "INVALID_REQUEST" }, 400);
+    }
+
+    let sinceSeq = 0;
+    if (rawSinceSeq !== null) {
+      if (!/^\d+$/.test(rawSinceSeq)) {
+        return jsonResponse({ ok: false, error: "INVALID_REQUEST" }, 400);
+      }
+      const parsed = Number(rawSinceSeq);
+      if (!Number.isSafeInteger(parsed) || parsed < 0) {
+        return jsonResponse({ ok: false, error: "INVALID_REQUEST" }, 400);
+      }
+      sinceSeq = parsed;
+    }
+
+    let timeoutMs = DEFAULT_SSE_TIMEOUT_MS;
+    if (rawTimeoutMs !== null) {
+      if (!/^\d+$/.test(rawTimeoutMs)) {
+        return jsonResponse({ ok: false, error: "INVALID_REQUEST" }, 400);
+      }
+      const parsed = Number(rawTimeoutMs);
+      if (!Number.isSafeInteger(parsed) || parsed < MIN_SSE_TIMEOUT_MS || parsed > MAX_DEADLINE_WINDOW_MS) {
+        return jsonResponse({ ok: false, error: "INVALID_REQUEST" }, 400);
+      }
+      timeoutMs = parsed;
+    }
+
+    const found = this.loadAndReconcileReceipt(siteScope, actorId, requestId);
+    if (found.status !== "active") return this.receiptError(found.status, { siteScope, actorId }, requestId);
+
+    const receiptRow = found.row;
+    const receiptKey = receiptRow.receipt_key;
+    const conversationId = receiptRow.conversation_id;
+    const { events: backlog } = this.readStreamEvents(receiptKey, siteScope, actorId, sinceSeq);
+    // No await between reading SQLite and subscribing: a live append cannot
+    // slip through the replay/live boundary. A disconnect only stops delivery.
+    timeoutMs = Math.min(timeoutMs, receiptRow.expires_at - this.now());
+    const listeners = this.streamListeners;
+    let cleanup = () => {};
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const send = (ev: StreamEventView) => {
+          controller.enqueue(UTF8_ENCODER.encode(formatSseFrame(ev, requestId, conversationId)));
+        };
+        for (const event of backlog) send(event);
+        if (receiptRow.state !== "pending" || request.signal.aborted) {
+          controller.close();
+          return;
+        }
+        const close = () => {
+          cleanup();
+          controller.close();
+        };
+        const listener: StreamListener = event => {
+          if (event && event.seq > sinceSeq) send(event);
+          if (!event || isTerminalStreamEventKind(event.kind)) close();
+        };
+        const set = listeners.get(receiptKey) ?? new Set<StreamListener>();
+        set.add(listener);
+        listeners.set(receiptKey, set);
+        const timer = setTimeout(close, timeoutMs);
+        request.signal.addEventListener("abort", close, { once: true });
+        cleanup = () => {
+          clearTimeout(timer);
+          request.signal.removeEventListener("abort", close);
+          set.delete(listener);
+          if (!set.size) listeners.delete(receiptKey);
+        };
+      },
+      cancel() { cleanup(); },
+    });
+
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-store",
+      },
     });
   }
 
@@ -1669,6 +2157,7 @@ export class ConversationsManager {
     const docsLookup = body.docsLookup ?? false;
     const progressiveDisclosure = body.progressiveDisclosure ?? true;
     const maxTurns = body.maxTurns ?? DEFAULT_MAX_TURNS;
+    const asyncMode = body.async === undefined ? false : body.async;
 
     let systemExtra: string | undefined;
     if (body.system !== undefined) {
@@ -1697,6 +2186,7 @@ export class ConversationsManager {
       receiptTtlMs > MAX_RECEIPT_TTL_MS ||
       typeof docsLookup !== "boolean" ||
       typeof progressiveDisclosure !== "boolean" ||
+      typeof asyncMode !== "boolean" ||
       typeof maxTurns !== "number" ||
       !Number.isSafeInteger(maxTurns) ||
       maxTurns < 1 ||
@@ -1717,13 +2207,13 @@ export class ConversationsManager {
     if (!deadline) return jsonResponse({ ok: false, error: "INVALID_REQUEST" }, 400);
     if (deadline.signal.aborted) return jsonResponse({ ok: false, error: "TIMEOUT" }, 408);
 
-    return this.enqueue(async () => {
+    // A miss must be synchronous: there must be no yield between the final
+    // idempotency check and writing the receipt and consumed marker.
+    const checkExisting = (): Response | Promise<Response> | undefined => {
+      if (this.deleting.has(conversationId)) return jsonResponse({ ok: false, error: "NOT_FOUND" }, 404);
       const convRow = this.lookupOwnedConversation(conversationId, identity.siteScope, identity.actorId);
       if (!convRow) return jsonResponse({ ok: false, error: "NOT_FOUND" }, 404);
 
-      const receiptKey = makeReceiptKey(identity.siteScope, identity.actorId, requestId);
-
-      // Idempotency check BEFORE any model call, tool call, or write.
       const existing = this.loadAndReconcileReceipt(identity.siteScope, identity.actorId, requestId);
 
       if (existing.status === "active") {
@@ -1731,34 +2221,35 @@ export class ConversationsManager {
           return jsonResponse({ ok: false, error: "CONVERSATION_MISMATCH" }, 409);
         }
         const receipt = formatReceipt(existing.row);
-        let message: ConversationMessageView | undefined;
-        if (existing.row.state === "completed" && existing.row.assistant_message_id) {
-          const msgRows = this.exec(
-            `SELECT message_id, conversation_id, site_scope, actor_id, request_id, role,
-                    content, navigation_json, fallbacks_json, tool_calls_json, model, created_at
-             FROM pi_conv_messages
-             WHERE message_id = ? AND conversation_id = ? AND site_scope = ? AND actor_id = ?`,
-            existing.row.assistant_message_id,
-            conversationId,
+        if (asyncMode && existing.row.state === "pending") {
+          const { lastSeq } = this.readStreamEvents(
+            existing.row.receipt_key,
             identity.siteScope,
             identity.actorId,
-          ) as unknown as MessageRow[];
-          if (msgRows[0]) {
-            const hasHints = Boolean(msgRows[0].navigation_json && msgRows[0].navigation_json !== "[]");
-            const discoveredPluginSlugs = await this.loadDiscoveredPluginsForNavigation(
-              identity,
-              hasHints,
-              deadline.signal,
-            );
-            message = await this.formatMessageRow(msgRows[0], identity, discoveredPluginSlugs, deadline.signal);
-          }
+            0,
+            1,
+          );
+          return jsonResponse(
+            {
+              ok: true,
+              accepted: true,
+              reused: true,
+              conversationId,
+              requestId,
+              state: "pending",
+              seq: Math.max(1, lastSeq),
+              receipt,
+            },
+            202,
+          );
         }
-        return jsonResponse({
-          ok: true,
-          reused: true,
-          receipt,
-          ...(message ? { message } : {}),
-        });
+        const pending = this.inFlight.get(existing.row.receipt_key);
+        if (existing.row.state === "pending" && pending?.promise) {
+          return pending.promise.then(() => checkExisting() ?? jsonResponse({ ok: false }, 409));
+        }
+        return this.loadCompletedMessage(existing.row, identity, deadline.signal).then(message =>
+          jsonResponse({ ok: true, reused: true, receipt, ...(message ? { message } : {}) }),
+        );
       }
 
       // Durable consumed-request check (retained independently of receipt TTL
@@ -1792,29 +2283,46 @@ export class ConversationsManager {
         return jsonResponse({ ok: false, error: "RECEIPT_EXPIRED" }, 409);
       }
 
-      if (deadline.signal.aborted) {
-        return jsonResponse({ ok: false, error: "TIMEOUT" }, 408);
-      }
+      return undefined;
+    };
 
-      const resolvedGrant = await this.resolveModels({
-        binding,
-        actor: identity.actorId,
-        scope: grant.scope,
-        id: grant.id,
-        providerId: grant.providerId,
-        modelId: grant.modelId,
-        signal: deadline.signal,
-      });
-      if (!resolvedGrant.ok) {
-        return jsonResponse(
-          { ok: false, error: resolvedGrant.reason === "timeout" ? "TIMEOUT" : "GRANT_INVALID" },
-          resolvedGrant.reason === "timeout" ? 408 : 403,
-        );
-      }
+    const preCheck = checkExisting();
+    if (preCheck) return preCheck;
 
-      const now = this.now();
-      const expiresAt = now + receiptTtlMs;
+    const resolvedGrant = await this.resolveModels({
+      binding,
+      actor: identity.actorId,
+      scope: grant.scope,
+      id: grant.id,
+      providerId: grant.providerId,
+      modelId: grant.modelId,
+      signal: deadline.signal,
+    });
+    if (!resolvedGrant.ok) {
+      return jsonResponse(
+        { ok: false, error: resolvedGrant.reason === "timeout" ? "TIMEOUT" : "GRANT_INVALID" },
+        resolvedGrant.reason === "timeout" ? 408 : 403,
+      );
+    }
 
+    // Re-verify ownership and idempotency synchronously after async grant resolution
+    // so concurrent requests with the same requestId can never double-admit.
+    if (deadline.signal.aborted) return jsonResponse({ ok: false, error: "TIMEOUT" }, 408);
+    const postCheck = checkExisting();
+    if (postCheck) return postCheck;
+
+    const convRow = this.lookupOwnedConversation(conversationId, identity.siteScope, identity.actorId);
+    if (!convRow) return jsonResponse({ ok: false, error: "NOT_FOUND" }, 404);
+
+    const receiptKey = makeReceiptKey(identity.siteScope, identity.actorId, requestId);
+    const now = this.now();
+    const expiresAt = now + receiptTtlMs;
+
+    const inFlightTurn: InFlightTurn = {
+      receiptKey, requestId, conversationId, siteScope: identity.siteScope, actorId: identity.actorId,
+      expiresAt, controller: new AbortController(), cancelled: false, closing: false,
+    };
+    this.ctx.storage.transactionSync(() => {
       // Persist short-lived status receipt AND durable consumed-request marker
       // BEFORE crossing model or tool boundary. Contains ZERO prompt, draft, or
       // reply text.
@@ -1843,154 +2351,263 @@ export class ConversationsManager {
         conversationId,
         now,
       );
-      await this.syncReceiptAlarm();
-      this.inFlight.add(receiptKey);
 
-      try {
-        if (this.onAfterPendingReceipt) {
-          await this.onAfterPendingReceipt({ requestId, conversationId });
-        }
-
-        const harness = await this.openHarness();
-        const harnessConvId = Number(convRow.harness_conversation_id) as ConversationId;
-        const conversation = await harness.conversation(harnessConvId, BACKGROUND_CONTEXT);
-        if (!conversation) {
-          this.markReceiptFailed(receiptKey, "CONVERSATION_UNAVAILABLE");
-          return jsonResponse({ ok: false, error: "CONVERSATION_UNAVAILABLE" }, 502);
-        }
-
-        // Abort any orphaned tasks left behind by a prior crashed run BEFORE
-        // activating live models so nothing from an interrupted run can replay.
-        const inspection = await harness.inspect(BACKGROUND_CONTEXT);
-        const hasOrphaned = inspection.tasks.some(t => t.record.conversationId === harnessConvId);
-        if (hasOrphaned) {
-          await conversation.abort(BACKGROUND_CONTEXT);
-        }
-
-        // Discover live MCP tools and filter through current persisted policy.
-        const { effective: policy } = this.getPolicies(identity.siteScope, identity.actorId);
-        let discovery: ScopedDiscoveryResult | undefined;
-        let discoveryFailed = false;
-        if (this.siteMcp) {
-          try {
-            discovery = await discoverScopedTools(this.siteMcp, identity, policy, deadline.signal);
-          } catch {
-            discoveryFailed = true;
-            discovery = undefined;
-          }
-        }
-
-        // Optional turn-level public docs lookup (reusing docs-lookup.ts).
-        let docsResult: DocsLookupResult | undefined;
-        if (docsLookup) {
-          docsResult = await lookupPublicDocs(prompt, {
-            knownVersions,
-            signal: deadline.signal,
-            deadlineAt: deadline.deadlineAt,
-            fetchImpl: this.docsFetch,
-          });
-          if (deadline.signal.aborted) {
-            this.markReceiptUncertain(receiptKey, "TIMEOUT");
-            return jsonResponse({ ok: false, error: "TIMEOUT" }, 408);
-          }
-        }
-
-        // Install fresh extension with current policy-filtered tools (zero plugin-specific code).
-        const extension = this.buildExtension(discovery, progressiveDisclosure);
-        this.registry.install(extension);
-
-        // Configure conversation agent for this turn (reset modelTools so removed/off tools
-        // never persist across turns, and progressive disclosure starts clean).
-        await conversation.configure(
-          {
-            model: { provider: grant.providerId, modelId: grant.modelId },
-            extensions: [extension],
-            modelTools: null,
-            maxTurns,
-          },
-          BACKGROUND_CONTEXT,
-        );
-
-        const activeTurn: ActiveTurn = {
-          harnessConversationId: harnessConvId,
-          conversationId,
-          requestId,
-          identity,
-          models: resolvedGrant.models,
-          signal: deadline.signal,
-          deadlineAt: deadline.deadlineAt,
-          progressiveDisclosure,
-          knownVersions,
-          discovery,
-          docsResult,
-          onDemandDocsResults: [],
-          navigationHints: [],
-          navigationFallbacks: [],
-          toolCalls: [],
-          observedRevisions: new Map(),
-          systemExtra,
-        };
-        this.active = activeTurn;
-
-        const waitCtx = withAbortSignal(deadline.signal, BACKGROUND_CONTEXT);
-        const submission = await conversation.submit(
-          {
-            type: "input",
-            content: prompt,
-            requestId,
-            whenBusy: "reject",
-          },
-          BACKGROUND_CONTEXT,
-        );
-        const settled = await submission.wait(waitCtx);
-
-        if (settled.status !== "done" || settled.type !== "input") {
-          const reason = settled.status === "unanswered" ? settled.reason : "MODEL_FAILED";
-          if (reason === "interrupted" || reason === "aborted") {
-            const receipt = this.markReceiptUncertain(receiptKey, "INTERRUPTED");
-            return jsonResponse({ ok: false, error: "INTERRUPTED", receipt }, 503);
-          }
-          const receipt = this.markReceiptFailed(receiptKey, "MODEL_FAILED");
-          return jsonResponse({ ok: false, error: "MODEL_FAILED", receipt }, 502);
-        }
-
-        const answerId: EntryId = settled.answer;
-        const answerEntry = await conversation.commit(
-          tx => tx.entry(AssistantEntry, answerId),
-          BACKGROUND_CONTEXT,
-        );
-        const firstMessage = answerEntry?.model?.[0];
-        const rawReply =
-          firstMessage?.role === "assistant" ? extractAssistantText(firstMessage.content) : "";
-        if (!rawReply) {
-          const receipt = this.markReceiptFailed(receiptKey, "EMPTY_REPLY");
-          return jsonResponse({ ok: false, error: "EMPTY_REPLY", receipt }, 502);
-        }
-
-        const effectiveDocsResult = docsResult ?? activeTurn.onDemandDocsResults.at(-1);
-        const reply = effectiveDocsResult ? appendDocsNotice(rawReply, effectiveDocsResult) : rawReply;
-        const responseModel =
-          firstMessage?.role === "assistant" && "model" in firstMessage && typeof firstMessage.model === "string"
-            ? firstMessage.model
-            : grant.modelId;
-
-        const completedAt = this.now();
-        const userMessageId = `msg_${crypto.randomUUID().replaceAll("-", "")}`;
-        const assistantMessageId = `msg_${crypto.randomUUID().replaceAll("-", "")}`;
-
+      if (asyncMode) {
+        this.insertUserMessage(inFlightTurn, prompt, now);
         this.exec(
-          `INSERT INTO pi_conv_messages
-            (message_id, conversation_id, site_scope, actor_id, request_id, role,
-             content, navigation_json, fallbacks_json, tool_calls_json, model, created_at)
-           VALUES (?, ?, ?, ?, ?, 'user', ?, NULL, NULL, NULL, NULL, ?)`,
-          userMessageId,
+          `UPDATE pi_conv_conversations
+           SET updated_at = ?
+           WHERE conversation_id = ? AND site_scope = ? AND actor_id = ?`,
+          now,
           conversationId,
           identity.siteScope,
           identity.actorId,
-          requestId,
-          prompt,
-          now,
         );
+      }
+
+      this.appendStreamEvent(inFlightTurn, "status", { state: "pending", phase: "accepted" });
+    });
+    // Register before yielding: status, duplicates and cancel bypass the Harness queue.
+    this.inFlight.set(receiptKey, inFlightTurn);
+    const scheduled = this.syncReceiptAlarm().then(() => true, () => {
+      this.settleError(inFlightTurn, "failed", "ALARM_UNAVAILABLE");
+      return false;
+    });
+    // A queued turn can reach its deadline while another turn is running.
+    // Publish that outcome immediately rather than waiting for the queue.
+    const onTimeout = () => {
+      if (!inFlightTurn.cancelled && !inFlightTurn.closing) {
+        this.settleError(inFlightTurn, "uncertain", "TIMEOUT");
+      }
+    };
+    if (asyncMode) deadline.signal.addEventListener("abort", onTimeout, { once: true });
+    // Reserve the queue position and completion promise before the alarm
+    // await. Concurrent synchronous duplicates wait for this same turn.
+    const execution = this.enqueue(async () => {
+      if (!await scheduled) return jsonResponse({ ok: false, error: "ALARM_UNAVAILABLE" }, 503);
+      return this.executeTurn({
+        convRow, identity, grant, prompt, docsLookup, progressiveDisclosure, maxTurns, systemExtra,
+        knownVersions, resolvedModels: resolvedGrant.models, deadline, inFlightTurn, createdAt: now,
+        userMessagePersisted: asyncMode,
+      });
+    }).finally(() => {
+      deadline.signal.removeEventListener("abort", onTimeout);
+      this.inFlight.delete(receiptKey);
+    });
+    inFlightTurn.promise = execution;
+    if (!asyncMode || !await scheduled) return execution;
+    const background = execution.then(() => {}, () => {});
+    this.ctx.waitUntil?.(background);
+    return jsonResponse({
+      ok: true, accepted: true, conversationId, requestId, state: "pending", seq: 1,
+      receipt: { requestId, conversationId, state: "pending", createdAt: now, updatedAt: now, expiresAt },
+    }, 202);
+  }
+
+  private insertUserMessage(turn: StreamTarget, prompt: string, createdAt: number): void {
+    this.exec(
+      `INSERT INTO pi_conv_messages
+        (message_id, conversation_id, site_scope, actor_id, request_id, role, content, created_at)
+       VALUES (?, ?, ?, ?, ?, 'user', ?, ?)`,
+      `msg_${crypto.randomUUID().replaceAll("-", "")}`,
+      turn.conversationId, turn.siteScope, turn.actorId, turn.requestId, prompt, createdAt,
+    );
+  }
+
+  private async executeTurn(params: {
+    convRow: ConversationRow;
+    identity: SiteMcpIdentity;
+    grant: GrantRef;
+    prompt: string;
+    docsLookup: boolean;
+    progressiveDisclosure: boolean;
+    maxTurns: number;
+    systemExtra?: string;
+    knownVersions: KnownVersions;
+    resolvedModels: Models;
+    deadline: { signal: AbortSignal; deadlineAt: number };
+    inFlightTurn: InFlightTurn;
+    createdAt: number;
+    userMessagePersisted: boolean;
+  }): Promise<Response> {
+    const {
+      convRow,
+      identity,
+      grant,
+      prompt,
+      docsLookup,
+      progressiveDisclosure,
+      maxTurns,
+      systemExtra,
+      knownVersions,
+      resolvedModels,
+      deadline,
+      inFlightTurn,
+      createdAt,
+      userMessagePersisted,
+    } = params;
+    const { conversationId, requestId, receiptKey, expiresAt } = inFlightTurn;
+
+    if (inFlightTurn.closing) {
+      return jsonResponse({ ok: false, error: "INTERRUPTED" }, 503);
+    }
+    if (inFlightTurn.cancelled) {
+      return jsonResponse({ ok: false, error: "CANCELLED" }, 409);
+    }
+    if (deadline.signal.aborted) {
+      const receipt = this.settleError(inFlightTurn, "uncertain", "TIMEOUT");
+      return jsonResponse({ ok: false, error: "TIMEOUT", receipt }, 408);
+    }
+
+    const turnSignal = AbortSignal.any([deadline.signal, inFlightTurn.controller.signal]);
+    let conversation: Awaited<ReturnType<Harness["conversation"]>> | undefined;
+
+    try {
+      await this.onAfterPendingReceipt?.({ requestId, conversationId });
+      turnSignal.throwIfAborted();
+      this.appendStreamEvent(inFlightTurn, "status", { state: "pending", phase: "running" });
+
+      const harness = await this.openHarness();
+      const harnessConvId = Number(convRow.harness_conversation_id) as ConversationId;
+      conversation = await harness.conversation(harnessConvId, BACKGROUND_CONTEXT);
+      if (!conversation) {
+        if (inFlightTurn.closing || inFlightTurn.cancelled) {
+          return jsonResponse({ ok: false, error: inFlightTurn.cancelled ? "CANCELLED" : "INTERRUPTED" }, 503);
+        }
+        this.settleError(inFlightTurn, "failed", "CONVERSATION_UNAVAILABLE");
+        return jsonResponse({ ok: false, error: "CONVERSATION_UNAVAILABLE" }, 502);
+      }
+
+      // Abort any orphaned tasks left behind by a prior crashed run BEFORE
+      // activating live models so nothing from an interrupted run can replay.
+      const inspection = await harness.inspect(BACKGROUND_CONTEXT);
+      const hasOrphaned = inspection.tasks.some(t => t.record.conversationId === harnessConvId);
+      if (hasOrphaned) {
+        await conversation.abort(BACKGROUND_CONTEXT);
+      }
+
+      turnSignal.throwIfAborted();
+      // Discover live MCP tools and filter through current persisted policy.
+      const { effective: policy } = this.getPolicies(identity.siteScope, identity.actorId);
+      let discovery: ScopedDiscoveryResult | undefined;
+      let discoveryFailed = false;
+      if (this.siteMcp) {
+        try {
+          discovery = await discoverScopedTools(this.siteMcp, identity, policy, turnSignal);
+        } catch {
+          discoveryFailed = true;
+          discovery = undefined;
+        }
+      }
+
+      turnSignal.throwIfAborted();
+
+      // Optional turn-level public docs lookup (reusing docs-lookup.ts).
+      let docsResult: DocsLookupResult | undefined;
+      if (docsLookup) {
+        docsResult = await lookupPublicDocs(prompt, {
+          knownVersions,
+          signal: turnSignal,
+          deadlineAt: deadline.deadlineAt,
+          fetchImpl: this.docsFetch,
+        });
+        turnSignal.throwIfAborted();
+      }
+
+      // Install fresh extension with current policy-filtered tools (zero plugin-specific code).
+      const extension = this.buildExtension(discovery, progressiveDisclosure);
+      this.registry.install(extension);
+
+      // Configure conversation agent for this turn (reset modelTools so removed/off tools
+      // never persist across turns, and progressive disclosure starts clean).
+      await conversation.configure(
+        {
+          model: { provider: grant.providerId, modelId: grant.modelId },
+          extensions: [extension],
+          modelTools: null,
+          maxTurns,
+        },
+        BACKGROUND_CONTEXT,
+      );
+
+      turnSignal.throwIfAborted();
+      const streamingModels = wrapModelsForStreaming(resolvedModels, turnSignal, delta =>
+        this.emitTextDeltas(inFlightTurn, delta),
+      );
+
+      const activeTurn: ActiveTurn = {
+        harnessConversationId: harnessConvId,
+        inFlightTurn,
+        identity,
+        models: streamingModels,
+        signal: turnSignal,
+        deadlineAt: deadline.deadlineAt,
+        progressiveDisclosure,
+        knownVersions,
+        discovery,
+        docsResult,
+        onDemandDocsResults: [],
+        navigationHints: [],
+        navigationFallbacks: [],
+        toolCalls: [],
+        blockedToolCalls: new Set(),
+        observedRevisions: new Map(),
+        systemExtra,
+      };
+      this.active = activeTurn;
+
+      const waitCtx = withAbortSignal(turnSignal, BACKGROUND_CONTEXT);
+      const submission = await conversation.submit(
+        {
+          type: "input",
+          content: prompt,
+          requestId,
+          whenBusy: "reject",
+        },
+        BACKGROUND_CONTEXT,
+      );
+      const settled = await submission.wait(waitCtx);
+
+      turnSignal.throwIfAborted();
+
+      if (settled.status !== "done" || settled.type !== "input") {
+        const reason = settled.status === "unanswered" ? settled.reason : "MODEL_FAILED";
+        if (reason === "interrupted" || reason === "aborted") {
+          const receipt = this.settleError(inFlightTurn, "uncertain", "INTERRUPTED");
+          return jsonResponse({ ok: false, error: "INTERRUPTED", receipt }, 503);
+        }
+        const receipt = this.settleError(inFlightTurn, "failed", "MODEL_FAILED");
+        return jsonResponse({ ok: false, error: "MODEL_FAILED", receipt }, 502);
+      }
+
+      const answerId: EntryId = settled.answer;
+      const answerEntry = await conversation.commit(
+        tx => tx.entry(AssistantEntry, answerId),
+        BACKGROUND_CONTEXT,
+      );
+      const firstMessage = answerEntry?.model?.[0];
+      const rawReply =
+        firstMessage?.role === "assistant" ? extractAssistantText(firstMessage.content) : "";
+
+      turnSignal.throwIfAborted();
+
+      if (!rawReply) {
+        const receipt = this.settleError(inFlightTurn, "failed", "EMPTY_REPLY");
+        return jsonResponse({ ok: false, error: "EMPTY_REPLY", receipt }, 502);
+      }
+
+      const effectiveDocsResult = docsResult ?? activeTurn.onDemandDocsResults.at(-1);
+      const reply = effectiveDocsResult ? appendDocsNotice(rawReply, effectiveDocsResult) : rawReply;
+      const responseModel =
+        firstMessage?.role === "assistant" && "model" in firstMessage && typeof firstMessage.model === "string"
+          ? firstMessage.model
+          : grant.modelId;
+
+      const completedAt = this.now();
+      const assistantMessageId = `msg_${crypto.randomUUID().replaceAll("-", "")}`;
+
+      this.ctx.storage.transactionSync(() => {
+        if (!userMessagePersisted) this.insertUserMessage(inFlightTurn, prompt, createdAt);
         this.exec(
           `INSERT INTO pi_conv_messages
             (message_id, conversation_id, site_scope, actor_id, request_id, role,
@@ -2031,105 +2648,92 @@ export class ConversationsManager {
            WHERE consumed_key = ?`,
           receiptKey,
         );
-
-        const receipt: RecoveryReceiptView = {
-          requestId,
-          conversationId,
+        this.appendStreamEvent(inFlightTurn, "done", {
           state: "completed",
-          createdAt: now,
-          updatedAt: completedAt,
-          expiresAt,
-        };
-        const message: ConversationMessageView = {
-          id: assistantMessageId,
-          role: "assistant",
-          content: reply,
-          requestId,
+          messageId: assistantMessageId,
           model: responseModel,
-          ...(activeTurn.navigationHints.length > 0 ? { navigationHints: activeTurn.navigationHints } : {}),
-          ...(activeTurn.navigationFallbacks.length > 0
-            ? { navigationFallbacks: activeTurn.navigationFallbacks }
-            : {}),
-          ...(activeTurn.toolCalls.length > 0 ? { toolCalls: activeTurn.toolCalls } : {}),
-          createdAt: completedAt,
-        };
-
-        return jsonResponse({
-          ok: true,
-          reused: false,
-          receipt,
-          message,
-          progressiveDisclosure,
-          ...(discoveryFailed ? { toolsDiscoveryStatus: "unavailable" } : {}),
-          discoveredPlugins: activeTurn.discovery?.plugins.map(p => ({
-            plugin: p.plugin,
-            mode: p.mode,
-            toolCount: p.tools.length,
-          })) ?? [],
+          ...(activeTurn.navigationHints.length > 0 ? { hasNavigationHints: true } : {}),
         });
-      } catch {
-        const aborted = deadline.signal.aborted;
-        const receipt = aborted
-          ? this.markReceiptUncertain(receiptKey, "TIMEOUT")
-          : this.markReceiptUncertain(receiptKey, "INTERRUPTED");
-        if (aborted) {
-          return jsonResponse({ ok: false, error: "TIMEOUT", receipt }, 408);
-        }
-        return jsonResponse({ ok: false, error: "INTERRUPTED", receipt }, 503);
-      } finally {
-        this.inFlight.delete(receiptKey);
-        this.active = undefined;
+      });
+
+      const receipt: RecoveryReceiptView = {
+        requestId,
+        conversationId,
+        state: "completed",
+        createdAt,
+        updatedAt: completedAt,
+        expiresAt,
+      };
+      const message: ConversationMessageView = {
+        id: assistantMessageId,
+        role: "assistant",
+        content: reply,
+        requestId,
+        model: responseModel,
+        ...(activeTurn.navigationHints.length > 0 ? { navigationHints: activeTurn.navigationHints } : {}),
+        ...(activeTurn.navigationFallbacks.length > 0
+          ? { navigationFallbacks: activeTurn.navigationFallbacks }
+          : {}),
+        ...(activeTurn.toolCalls.length > 0 ? { toolCalls: activeTurn.toolCalls } : {}),
+        createdAt: completedAt,
+      };
+
+      return jsonResponse({
+        ok: true,
+        reused: false,
+        receipt,
+        message,
+        progressiveDisclosure,
+        ...(discoveryFailed ? { toolsDiscoveryStatus: "unavailable" } : {}),
+        discoveredPlugins: activeTurn.discovery?.plugins.map(p => ({
+          plugin: p.plugin,
+          mode: p.mode,
+          toolCount: p.tools.length,
+        })) ?? [],
+      });
+    } catch {
+      if (inFlightTurn.closing) {
+        return jsonResponse({ ok: false, error: "INTERRUPTED" }, 503);
       }
+      if (inFlightTurn.cancelled) {
+        await conversation?.abort(BACKGROUND_CONTEXT).catch(() => {});
+        return jsonResponse({ ok: false, error: "CANCELLED" }, 409);
+      }
+      const timedOut = deadline.signal.aborted;
+      if (timedOut) {
+        await conversation?.abort(BACKGROUND_CONTEXT).catch(() => {});
+      }
+      const receipt = timedOut
+        ? this.settleError(inFlightTurn, "uncertain", "TIMEOUT")
+        : this.settleError(inFlightTurn, "uncertain", "INTERRUPTED");
+      if (timedOut) {
+        return jsonResponse({ ok: false, error: "TIMEOUT", receipt }, 408);
+      }
+      return jsonResponse({ ok: false, error: "INTERRUPTED", receipt }, 503);
+    } finally {
+      this.active = undefined;
+    }
+  }
+
+  private settleError(
+    turn: StreamTarget,
+    state: "uncertain" | "failed" | "cancelled",
+    errorCode: string,
+  ): RecoveryReceiptView | undefined {
+    return this.ctx.storage.transactionSync(() => {
+      const rows = this.exec(
+        `UPDATE pi_conv_receipts SET state = ?, error_code = ?, updated_at = ?
+         WHERE receipt_key = ? AND state = 'pending' RETURNING *`,
+        state, errorCode, this.now(), turn.receiptKey,
+      );
+      this.exec(
+        `UPDATE pi_conv_consumed_requests SET state = ? WHERE consumed_key = ? AND state = 'pending'`,
+        state, turn.receiptKey,
+      );
+      const row = rows[0] as unknown as ReceiptRow | undefined;
+      if (!row) return undefined;
+      this.appendStreamEvent(turn, state === "cancelled" ? "cancelled" : "error", { state, errorCode });
+      return formatReceipt(row);
     });
-  }
-
-  private markReceiptFailed(receiptKey: string, errorCode: string): RecoveryReceiptView | undefined {
-    const now = this.now();
-    this.exec(
-      `UPDATE pi_conv_receipts
-       SET state = 'failed', error_code = ?, updated_at = ?
-       WHERE receipt_key = ?`,
-      errorCode,
-      now,
-      receiptKey,
-    );
-    this.exec(
-      `UPDATE pi_conv_consumed_requests
-       SET state = 'failed'
-       WHERE consumed_key = ?`,
-      receiptKey,
-    );
-    const rows = this.exec(
-      `SELECT receipt_key, request_id, conversation_id, site_scope, actor_id,
-              state, error_code, assistant_message_id, created_at, updated_at, expires_at
-       FROM pi_conv_receipts WHERE receipt_key = ?`,
-      receiptKey,
-    ) as unknown as ReceiptRow[];
-    return rows[0] ? formatReceipt(rows[0]) : undefined;
-  }
-
-  private markReceiptUncertain(receiptKey: string, errorCode: string): RecoveryReceiptView | undefined {
-    const now = this.now();
-    this.exec(
-      `UPDATE pi_conv_receipts
-       SET state = 'uncertain', error_code = ?, updated_at = ?
-       WHERE receipt_key = ?`,
-      errorCode,
-      now,
-      receiptKey,
-    );
-    this.exec(
-      `UPDATE pi_conv_consumed_requests
-       SET state = 'uncertain'
-       WHERE consumed_key = ?`,
-      receiptKey,
-    );
-    const rows = this.exec(
-      `SELECT receipt_key, request_id, conversation_id, site_scope, actor_id,
-              state, error_code, assistant_message_id, created_at, updated_at, expires_at
-       FROM pi_conv_receipts WHERE receipt_key = ?`,
-      receiptKey,
-    ) as unknown as ReceiptRow[];
-    return rows[0] ? formatReceipt(rows[0]) : undefined;
   }
 }

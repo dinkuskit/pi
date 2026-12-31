@@ -157,6 +157,7 @@ test("bundled Worker gates /conversations behind timingSafeEqual bearer and keep
   // Missing or wrong bearer fails closed with 401 before DO lookup.
   for (const badAuth of [null, "", "Bearer", "Bearer wrong", "Basic sample"]) {
     const res = await w.post("/conversations", { action: "list", siteScope: SITE_A, actorId: ACTOR_A }, badAuth);
+    assert.equal((await w.get("/conversations/stream", badAuth)).status, 401);
     assert.equal(res.status, 401);
     assert.equal(res.headers.get("www-authenticate"), "Bearer");
     assert.deepEqual(res.json, { ok: false, error: "UNAUTHORIZED" });
@@ -164,6 +165,8 @@ test("bundled Worker gates /conversations behind timingSafeEqual bearer and keep
 
   // Method & body checks on /conversations.
   assert.equal((await w.get("/conversations")).status, 405);
+  assert.equal((await w.post("/conversations/stream", {})).status, 405);
+  assert.equal((await w.get("/conversations/stream")).status, 400);
   assert.equal((await w.post("/conversations", "not-json")).status, 400);
 
   // Existing /health and opt-in /durable/read-task remain 100% backwards-compatible.
@@ -500,5 +503,88 @@ test("bundled Miniflare SQLite DO: live stock EmDash 1.8.0 MCP tools, progressiv
     assert.deepEqual(reread.structuredContent, { id: "note-1", revision: "r1", title: "First light" });
   } finally {
     await w.mf.dispose();
+  }
+});
+
+test("bundled Worker: SSE delivers partial text before completion; polling and cancellation share one log", { timeout: 15_000 }, async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), "pi-conv-stream-"));
+  const gates = [Promise.withResolvers(), Promise.withResolvers()];
+  let calls = 0;
+  const w = startWorker({
+    dataDir,
+    async outboundService(request) {
+      const gate = gates[calls++];
+      const { model } = await request.json();
+      const wire = await anthropicTextResponse(model, "Live text").text();
+      const end = wire.indexOf("event: content_block_stop");
+      const encoder = new TextEncoder();
+      const body = new ReadableStream({
+        async start(controller) {
+          controller.enqueue(encoder.encode(wire.slice(0, end)));
+          await gate.promise;
+          controller.enqueue(encoder.encode(wire.slice(end)));
+          controller.close();
+        },
+      });
+      return new Response(body, { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  t.after(async () => {
+    gates.forEach(gate => gate.resolve());
+    await w.mf.dispose();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  const account = { binding: BINDING, actor: ACTOR_A, scope: "personal" };
+  const listed = await w.post("/pi", { ...account, action: "list" });
+  const started = await w.post("/pi", {
+    ...account, action: "start", providerId: "anthropic", secret: API_KEY, revision: listed.json.revision,
+  });
+  const { id, models } = started.json.active;
+  const grant = { scope: "personal", id, providerId: "anthropic", modelId: models[0] };
+  const owner = { siteScope: SITE_A, actorId: ACTOR_A };
+  const created = await w.post("/conversations", { ...owner, action: "create" });
+  for (const [i, gate] of gates.entries()) {
+    const request = { ...owner, requestId: `live-${i}` };
+    const send = {
+      ...request, action: "send", async: true, prompt: "Start streaming", binding: BINDING,
+      grant, conversationId: created.json.conversation.id,
+    };
+    const accepted = await w.post("/conversations", send);
+    assert.equal(accepted.status, 202, accepted.text);
+    assert.equal(accepted.json.seq, 1);
+    const path = `/conversations/stream?${new URLSearchParams(request)}&sinceSeq=1`;
+    assert.equal((await w.get(path.replace(ACTOR_A, ACTOR_B))).status, 404);
+    const response = await w.mf.dispatchFetch(`https://worker.example${path}`, {
+      headers: { authorization: `Bearer ${WORKER_TOKEN}` },
+    });
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("content-type"), /^text\/event-stream/);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    let text = "";
+    let observed = false;
+    for await (const chunk of response.body) {
+      text += new TextDecoder().decode(chunk);
+      if (observed || !text.includes("Live text")) continue;
+      observed = true;
+      const poll = await w.post("/conversations", { ...request, action: "poll_events", sinceSeq: 1 });
+      assert.equal(poll.json.done, false);
+      assert.equal(poll.json.events.at(-1).payload.delta, "Live text");
+      assert.equal(poll.json.events[0].seq, 2);
+      if (i === 1) {
+        const stop = await w.post("/conversations", { ...request, action: "cancel" });
+        assert.equal(stop.json.cancelled, true);
+      }
+      gate.resolve();
+    }
+    assert.ok(observed, text);
+    assert.doesNotMatch(text, /^id: 1$/m);
+    assert.doesNotMatch(text, new RegExp(`${API_KEY}|${WORKER_TOKEN}|Start streaming`));
+    assert.match(text, i ? /event: cancelled/ : /event: done/);
+    const final = await w.post("/conversations", { ...request, action: "poll_events" });
+    assert.equal(final.json.done, true);
+    assert.equal(final.json.state, i ? "cancelled" : "completed");
+    assert.equal(final.json.message?.content, i ? undefined : "Live text");
+    assert.equal((await w.post("/conversations", send)).json.reused, true);
+    assert.equal(calls, i + 1);
   }
 });
