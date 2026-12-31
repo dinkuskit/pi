@@ -110,7 +110,7 @@ test("public read-only smoke: generic test-order prompt fetches live dinkuskit.c
     rmSync(data, { recursive: true, force: true });
   });
 
-  const { ctx, route, kv } = createHost({
+  const { ctx, route, kv, stored } = createHost({
     httpFetch: (url, init) => mf.dispatchFetch(url, init),
   });
 
@@ -165,7 +165,9 @@ test("public read-only smoke: generic test-order prompt fetches live dinkuskit.c
   assert.match(JSON.stringify(modelCalls[0].system), /https:\/\/dinkuskit\.com\/docs\/store-owners\/test-order/);
 
   // Final reply includes the authoritative live canonical URL and version metadata.
-  const turn = await kv.get("active_turn");
+  const conn = JSON.parse(stored.get("connection").value);
+  const scope = `${encodeURIComponent(ctx.site.url)}:${encodeURIComponent(conn.credentialBinding ?? conn.workerBinding ?? "unbound")}`;
+  const turn = await kv.get(`active_turn:${encodeURIComponent(scope)}:${encodeURIComponent("u1")}`);
   assert.equal(turn.value.status, "completed");
   assert.match(turn.value.lastUpdate, /https:\/\/dinkuskit\.com\/docs\/store-owners\/test-order/);
   assert.match(turn.value.lastUpdate, /Version:/);

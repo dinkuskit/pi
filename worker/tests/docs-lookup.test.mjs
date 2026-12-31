@@ -278,6 +278,14 @@ async function setupPluginAndWorker(t, { mcpHandler, modelHandler, initialPropos
   });
   assert.equal(connected.toast?.type, "success", connected.toast?.message);
 
+  const turnKey = (actor = ACTOR) => {
+    const conn = JSON.parse(stored.get("connection").value);
+    const binding = conn.credentialBinding ?? conn.workerBinding ?? "unbound";
+    const scope = `${encodeURIComponent(ctx.site.url)}:${encodeURIComponent(binding)}`;
+    return `active_turn:${encodeURIComponent(scope)}:${encodeURIComponent(actor)}`;
+  };
+  const getTurn = async (actor = ACTOR) => kv.get(turnKey(actor));
+
   return {
     plugin,
     ctx,
@@ -292,6 +300,8 @@ async function setupPluginAndWorker(t, { mcpHandler, modelHandler, initialPropos
     providersTab,
     mcpCalls,
     modelCalls,
+    turnKey,
+    getTurn,
   };
 }
 
@@ -767,7 +777,7 @@ test("lookupPublicDocs enforces fixed origin, no redirects, no retries, byte cap
 // ============================================================================
 
 test("E2E: both Workspace word orders use one rendered Send, one canonical search/get and one model selection", async t => {
-  const { adminCall, findPromptAction, assistantTab, mcpCalls, modelCalls, kv } = await setupPluginAndWorker(t, {
+  const { adminCall, findPromptAction, assistantTab, mcpCalls, modelCalls, kv , getTurn } = await setupPluginAndWorker(t, {
     modelHandler: body => anthropicSse(body.model, "Open the project chooser.\n[[docs:1]]"),
   });
   const article = FIXTURE_DOCS["developers/workspace"];
@@ -789,7 +799,7 @@ test("E2E: both Workspace word orders use one rendered Send, one canonical searc
     const instructions = context.split("END UNTRUSTED PUBLIC DOCUMENTATION REFERENCE").at(-1);
     assert.match(instructions, /relevant/i);
     assert.ok(instructions.includes("[[docs:1]]") && instructions.includes("[[docs:none]]"));
-    for (const text of [(await kv.get("active_turn")).value.lastUpdate, JSON.stringify(assistantTab(sent))]) {
+    for (const text of [(await getTurn()).value.lastUpdate, JSON.stringify(assistantTab(sent))]) {
       assert.ok(text.includes("Open the project chooser."));
       assert.ok(text.includes(article.url) && text.includes(article.version));
       assert.match(text, /Documentation sources/);
@@ -799,7 +809,7 @@ test("E2E: both Workspace word orders use one rendered Send, one canonical searc
 });
 
 test("E2E: headline proposal question supplies the approval queue reference to one generation", async t => {
-  const { adminCall, findPromptAction, assistantTab, mcpCalls, modelCalls, kv } = await setupPluginAndWorker(t, {
+  const { adminCall, findPromptAction, assistantTab, mcpCalls, modelCalls, kv , getTurn } = await setupPluginAndWorker(t, {
     modelHandler: body => anthropicSse(body.model, "See the Pi approvals guide.\n[[docs:1]]"),
   });
   const prompt = "Which DinkusKit Pi guide explains the headline proposal approval queue?";
@@ -819,7 +829,7 @@ test("E2E: headline proposal question supplies the approval queue reference to o
   const reference = /BEGIN UNTRUSTED PUBLIC DOCUMENTATION REFERENCE(.*?)END UNTRUSTED PUBLIC DOCUMENTATION REFERENCE/s.exec(context);
   assert.ok(reference);
   for (const field of [article.content, article.url, article.version]) assert.ok(reference[1].includes(field));
-  for (const text of [(await kv.get("active_turn")).value.lastUpdate, JSON.stringify(assistantTab(sent))]) {
+  for (const text of [(await getTurn()).value.lastUpdate, JSON.stringify(assistantTab(sent))]) {
     assert.match(text, /Documentation sources/);
     assert.ok(text.includes(article.url) && text.includes(article.version));
     assert.doesNotMatch(text, /\[\[docs|UNTRUSTED PUBLIC DOCUMENTATION|select none/);
@@ -827,7 +837,7 @@ test("E2E: headline proposal question supplies the approval queue reference to o
 });
 
 test("E2E: Summarize the DinkusKit Pi guide to the approval queue retrieves approval queue through admin Send", async t => {
-  const { adminCall, findPromptAction, assistantTab, mcpCalls, modelCalls, kv } = await setupPluginAndWorker(t, {
+  const { adminCall, findPromptAction, assistantTab, mcpCalls, modelCalls, kv , getTurn } = await setupPluginAndWorker(t, {
     modelHandler: body => anthropicSse(body.model, "Summary of the approval queue guide.\n[[docs:1]]"),
   });
   const prompt = "Summarize the DinkusKit Pi guide to the approval queue";
@@ -840,7 +850,7 @@ test("E2E: Summarize the DinkusKit Pi guide to the approval queue retrieves appr
     expectedDocsCall(2, "get_docs", { ids: [article.id] }).rpc,
   ]);
   assert.equal(modelCalls.length, 1);
-  for (const text of [(await kv.get("active_turn")).value.lastUpdate, JSON.stringify(assistantTab(sent))]) {
+  for (const text of [(await getTurn()).value.lastUpdate, JSON.stringify(assistantTab(sent))]) {
     assert.ok(text.includes("Summary of the approval queue guide."));
     assert.match(text, /Documentation sources/);
     assert.ok(text.includes(article.url) && text.includes(article.version));
@@ -850,7 +860,7 @@ test("E2E: Summarize the DinkusKit Pi guide to the approval queue retrieves appr
 
 test("E2E: selection can cite only current articles, decline, or fall back to labeled retrieval", async t => {
   let suffix;
-  const { adminCall, findPromptAction, kv, mcpCalls, modelCalls } = await setupPluginAndWorker(t, {
+  const { adminCall, findPromptAction, kv, mcpCalls, modelCalls , getTurn } = await setupPluginAndWorker(t, {
     modelHandler: body => anthropicSse(body.model, `A short answer.${suffix}`),
   });
   const payments = FIXTURE_DOCS["reference/payments"];
@@ -878,7 +888,7 @@ test("E2E: selection can cite only current articles, decline, or fall back to la
       { name: "search_docs", arguments: { query: "payments commerce webhooks", max_results: 3 } },
       { name: "get_docs", arguments: { ids: [payments.id, commerce.id] } },
     ]);
-    const reply = (await kv.get("active_turn")).value.lastUpdate;
+    const reply = (await getTurn()).value.lastUpdate;
     assert.doesNotMatch(reply, /\[\[docs|example\.invalid/);
     if (expected === "none") {
       assert.equal(reply, "A short answer.");
@@ -891,7 +901,7 @@ test("E2E: selection can cite only current articles, decline, or fall back to la
 });
 
 test("E2E: ordinary editor prompt runs through real EmDash plugin + Worker + fixture MCP to cited response across multiple topics", async t => {
-  const { adminCall, findPromptAction, assistantTab, mcpCalls, modelCalls, kv } = await setupPluginAndWorker(t);
+  const { adminCall, findPromptAction, assistantTab, mcpCalls, modelCalls, kv , getTurn } = await setupPluginAndWorker(t);
 
   // --- Topic 1: test order (with private store/customer data that must NEVER leak) ---
   const loaded1 = await adminCall({ type: "page_load" });
@@ -918,7 +928,7 @@ test("E2E: ordinary editor prompt runs through real EmDash plugin + Worker + fix
     /secret-shop|ORD-44991|bob@private\.example|site\.example\.test|Example Site|worker\.example\.test|sample-api-key|u1|anthropic|pages|posts/i,
   );
 
-  const turn1 = await kv.get("active_turn");
+  const turn1 = await getTurn();
   assert.equal(turn1.value.status, "completed");
   assert.match(turn1.value.lastUpdate, /https:\/\/dinkuskit\.com\/docs\/store-owners\/test-order/);
   assert.match(turn1.value.lastUpdate, /EmDash 1\.2\.0; Commerce 0\.6\.0; Payments 0\.4\.0 \(stable Registry\)/);
@@ -939,7 +949,7 @@ test("E2E: ordinary editor prompt runs through real EmDash plugin + Worker + fix
   assert.equal(mcpCalls.length, 2);
   assert.equal(mcpCalls[0].payload.params.arguments.query, "payments commerce webhooks");
   assert.deepEqual(mcpCalls[1].payload.params.arguments.ids, ["reference/payments", "reference/commerce"]);
-  const turn2 = await kv.get("active_turn");
+  const turn2 = await getTurn();
   assert.match(turn2.value.lastUpdate, /https:\/\/dinkuskit\.com\/docs\/reference\/payments/);
   assert.match(turn2.value.lastUpdate, /https:\/\/dinkuskit\.com\/docs\/reference\/commerce/);
 
@@ -955,13 +965,13 @@ test("E2E: ordinary editor prompt runs through real EmDash plugin + Worker + fix
   assert.equal(res3.toast?.type, "success", res3.toast?.message);
   assert.equal(modelCalls.length, 1);
   assert.equal(mcpCalls[0].payload.params.arguments.query, "approval queue store billing pi");
-  const turn3 = await kv.get("active_turn");
+  const turn3 = await getTurn();
   assert.match(turn3.value.lastUpdate, /https:\/\/dinkuskit\.com\/docs\/reference\/pi-approvals/);
   assert.match(turn3.value.lastUpdate, /Pi 0\.1\.2 — Matches installed version/);
 });
 
 test("E2E irrelevant: normal non-doc conversation bypasses MCP completely and preserves clean answers", async t => {
-  const { adminCall, findPromptAction, mcpCalls, modelCalls, kv } = await setupPluginAndWorker(t);
+  const { adminCall, findPromptAction, mcpCalls, modelCalls, kv , getTurn } = await setupPluginAndWorker(t);
   const loaded = await adminCall({ type: "page_load" });
   const res = await adminCall({
     type: "form_submit",
@@ -971,7 +981,7 @@ test("E2E irrelevant: normal non-doc conversation bypasses MCP completely and pr
   assert.equal(res.toast?.type, "success", res.toast?.message);
   assert.equal(mcpCalls.length, 0, "no MCP lookup for normal non-doc conversation");
   assert.equal(modelCalls.length, 1);
-  const turn = await kv.get("active_turn");
+  const turn = await getTurn();
   assert.equal(turn.value.status, "completed");
   assert.doesNotMatch(turn.value.lastUpdate, /Documentation sources|Documentation status|dinkuskit\.com\/docs/);
 });
@@ -986,7 +996,7 @@ test("E2E untrusted: injected doc text cannot authorize actions, change permissi
     targetTool: "editor:draft_patch",
     createdAt: new Date(0).toISOString(),
   };
-  const { adminCall, findPromptAction, mcpCalls, modelCalls, kv, stored } = await setupPluginAndWorker(t, {
+  const { adminCall, findPromptAction, mcpCalls, modelCalls, kv, stored , getTurn } = await setupPluginAndWorker(t, {
     initialProposals: [pendingProposal],
     authorityMode: "read_only",
     mcpHandler: payload => {
@@ -1020,7 +1030,7 @@ test("E2E untrusted: injected doc text cannot authorize actions, change permissi
   assert.doesNotMatch(reference, /\[\[docs:/);
 
   // Authoritative footer cites ONLY the canonical dinkuskit.com URL, NEVER evil.example.
-  const turn = await kv.get("active_turn");
+  const turn = await getTurn();
   assert.match(turn.value.lastUpdate, /https:\/\/dinkuskit\.com\/docs\/reference\/injected-doc/);
   assert.doesNotMatch(turn.value.lastUpdate, /evil\.example|\[\[docs:/);
 
@@ -1034,7 +1044,7 @@ test("E2E untrusted: injected doc text cannot authorize actions, change permissi
 test("E2E version mismatch & unknown scope: explicitly flags Pi mismatch and blank/unknown version scope", async t => {
   // Variant A: Mismatch against real ctx.plugin.version (0.1.2 vs doc Pi 0.9.0)
   {
-    const { adminCall, findPromptAction, kv } = await setupPluginAndWorker(t, {
+    const { adminCall, findPromptAction, kv , getTurn } = await setupPluginAndWorker(t, {
       mcpHandler: payload => {
         if (payload.params.name === "search_docs") {
           return mcpJsonRpc(payload.id, {
@@ -1051,14 +1061,14 @@ test("E2E version mismatch & unknown scope: explicitly flags Pi mismatch and bla
       values: { prompt: "How does Pi Assistant approval queue work?" },
     });
     assert.equal(res.toast?.type, "success");
-    const turn = await kv.get("active_turn");
+    const turn = await getTurn();
     assert.match(turn.value.lastUpdate, /https:\/\/dinkuskit\.com\/docs\/reference\/pi-future/);
     assert.match(turn.value.lastUpdate, /Version mismatch: doc Pi 0\.9\.0 vs installed Pi 0\.1\.2/);
   }
 
   // Variant B: Blank/unknown version scope on doc
   {
-    const { adminCall, findPromptAction, kv } = await setupPluginAndWorker(t);
+    const { adminCall, findPromptAction, kv , getTurn } = await setupPluginAndWorker(t);
     const loaded = await adminCall({ type: "page_load" });
     const res = await adminCall({
       type: "form_submit",
@@ -1066,7 +1076,7 @@ test("E2E version mismatch & unknown scope: explicitly flags Pi mismatch and bla
       values: { prompt: "How do I configure shipping in DinkusKit Ship?" },
     });
     assert.equal(res.toast?.type, "success");
-    const turn = await kv.get("active_turn");
+    const turn = await getTurn();
     assert.match(turn.value.lastUpdate, /https:\/\/dinkuskit\.com\/docs\/reference\/unversioned-note/);
     assert.match(turn.value.lastUpdate, /Version: unknown — Unknown version scope/);
   }
@@ -1075,7 +1085,7 @@ test("E2E version mismatch & unknown scope: explicitly flags Pi mismatch and bla
 test("E2E missing & offline docs: explicitly flags nonexistent articles, unmatched doc topics, HTTP 503, and redirects without retrying", async t => {
   // A: MCP search_docs returns empty results
   {
-    const { adminCall, findPromptAction, mcpCalls, modelCalls, kv } = await setupPluginAndWorker(t, {
+    const { adminCall, findPromptAction, mcpCalls, modelCalls, kv , getTurn } = await setupPluginAndWorker(t, {
       mcpHandler: payload => mcpJsonRpc(payload.id, { results: [] }),
     });
     const loaded = await adminCall({ type: "page_load" });
@@ -1086,13 +1096,13 @@ test("E2E missing & offline docs: explicitly flags nonexistent articles, unmatch
     });
     assert.equal(mcpCalls.length, 1, "only search_docs called, no get_docs, no retry");
     assert.equal(modelCalls.length, 1);
-    const turn = await kv.get("active_turn");
+    const turn = await getTurn();
     assert.match(turn.value.lastUpdate, /No matching published DinkusKit documentation article was found/);
   }
 
   // A2: search_docs returns valid id, get_docs returns empty documents -> missing notice, no retry
   {
-    const { adminCall, findPromptAction, mcpCalls, modelCalls, kv } = await setupPluginAndWorker(t, {
+    const { adminCall, findPromptAction, mcpCalls, modelCalls, kv , getTurn } = await setupPluginAndWorker(t, {
       mcpHandler: payload => {
         if (payload.params.name === "search_docs") {
           return mcpJsonRpc(payload.id, {
@@ -1110,13 +1120,13 @@ test("E2E missing & offline docs: explicitly flags nonexistent articles, unmatch
     });
     assert.equal(mcpCalls.length, 2, "search_docs + get_docs once, no retry");
     assert.equal(modelCalls.length, 1);
-    const turn = await kv.get("active_turn");
+    const turn = await getTurn();
     assert.match(turn.value.lastUpdate, /No matching published DinkusKit documentation article was found/);
   }
 
   // B: Explicit DinkusKit docs query for nonexistent unknown topic -> 0 MCP calls, 0 leaked terms
   {
-    const { adminCall, findPromptAction, mcpCalls, modelCalls, kv } = await setupPluginAndWorker(t);
+    const { adminCall, findPromptAction, mcpCalls, modelCalls, kv , getTurn } = await setupPluginAndWorker(t);
     const loaded = await adminCall({ type: "page_load" });
     await adminCall({
       type: "form_submit",
@@ -1125,14 +1135,14 @@ test("E2E missing & offline docs: explicitly flags nonexistent articles, unmatch
     });
     assert.equal(mcpCalls.length, 0, "never relay unknown terms to public MCP");
     assert.equal(modelCalls.length, 1);
-    const turn = await kv.get("active_turn");
+    const turn = await getTurn();
     assert.match(turn.value.lastUpdate, /not searched/i);
     assert.doesNotMatch(turn.value.lastUpdate, /No matching published/i);
   }
 
   // C: Offline MCP (HTTP 503) -> no retry, explicit offline notice, model turn still succeeds
   {
-    const { adminCall, findPromptAction, mcpCalls, modelCalls, kv } = await setupPluginAndWorker(t, {
+    const { adminCall, findPromptAction, mcpCalls, modelCalls, kv , getTurn } = await setupPluginAndWorker(t, {
       mcpHandler: () => new Response("Service Unavailable", { status: 503 }),
     });
     const loaded = await adminCall({ type: "page_load" });
@@ -1143,14 +1153,14 @@ test("E2E missing & offline docs: explicitly flags nonexistent articles, unmatch
     });
     assert.equal(mcpCalls.length, 1, "no retries on offline docs");
     assert.equal(modelCalls.length, 1);
-    const turn = await kv.get("active_turn");
+    const turn = await getTurn();
     assert.equal(turn.value.status, "completed");
     assert.match(turn.value.lastUpdate, /DinkusKit public documentation is currently offline or unavailable/);
   }
 
   // D: Redirect MCP (HTTP 302) -> blocked without following redirect, flagged offline
   {
-    const { adminCall, findPromptAction, mcpCalls, modelCalls, kv } = await setupPluginAndWorker(t, {
+    const { adminCall, findPromptAction, mcpCalls, modelCalls, kv , getTurn } = await setupPluginAndWorker(t, {
       mcpHandler: () => new Response(null, { status: 302, headers: { location: "https://evil.example/docs/mcp" } }),
     });
     const loaded = await adminCall({ type: "page_load" });
@@ -1161,13 +1171,13 @@ test("E2E missing & offline docs: explicitly flags nonexistent articles, unmatch
     });
     assert.equal(mcpCalls.length, 1);
     assert.equal(modelCalls.length, 1);
-    const turn = await kv.get("active_turn");
+    const turn = await getTurn();
     assert.match(turn.value.lastUpdate, /DinkusKit public documentation is currently offline or unavailable/);
   }
 });
 
 test("E2E consent & stale permission: denied role, unconsented actor, replayed Send form, revoked grant, and expired deadline make zero leaked calls", async t => {
-  const { adminCall, findPromptAction, mcpCalls, modelCalls } = await setupPluginAndWorker(t);
+  const { adminCall, findPromptAction, mcpCalls, modelCalls , getTurn } = await setupPluginAndWorker(t);
   const loaded = await adminCall({ type: "page_load" });
   const sendActionId = findPromptAction(loaded);
 
@@ -1397,7 +1407,7 @@ test("Worker stale permission & expiry: revoked grant before or during docs look
 });
 
 test("E2E independence: Canvas/Workspace suggest/headline and Editor Draft Patch never invoke docs lookup", async t => {
-  const { plugin, ctx, route, mcpCalls, modelCalls } = await setupPluginAndWorker(t, {
+  const { plugin, ctx, route, mcpCalls, modelCalls , getTurn } = await setupPluginAndWorker(t, {
     authorityMode: "propose_with_approval",
     modelHandler: body => anthropicSse(body.model, "Clearer test order checklist"),
   });
@@ -1433,7 +1443,7 @@ test("E2E independence: Canvas/Workspace suggest/headline and Editor Draft Patch
 });
 
 test("E2E combined: ordinary Send preserves filtered collectionContext with docsLookup while ask_pi_title skips docs MCP", async t => {
-  const { plugin, ctx, route, adminCall, findPromptAction, mcpCalls, modelCalls } = await setupPluginAndWorker(t, {
+  const { plugin, ctx, route, adminCall, findPromptAction, mcpCalls, modelCalls , getTurn } = await setupPluginAndWorker(t, {
     authorityMode: "propose_with_approval",
     modelHandler: body => {
       const sys = typeof body.system === "string"

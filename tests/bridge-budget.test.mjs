@@ -120,6 +120,12 @@ function makeConnection(overrides = {}) {
   };
 }
 
+const TEST_SITE_SCOPE = `${encodeURIComponent("https://site.example.test")}:${encodeURIComponent("binding-1234567890123456")}`;
+const turnKeyFor = (actor = "u1") =>
+  `active_turn:${encodeURIComponent(TEST_SITE_SCOPE)}:${encodeURIComponent(actor)}`;
+const copyKeyFor = (actor = "u1") =>
+  `reply_copy:${encodeURIComponent(TEST_SITE_SCOPE)}:${encodeURIComponent(actor)}`;
+
 function findAskAgentAction(page) {
   const panel = page.blocks.find(b => b.type === "tab").panels[0];
   return panel.blocks[0].columns[0].find(b => b.block_id === "pi-prompt-form").submit.action_id;
@@ -310,7 +316,7 @@ test("ask_agent stays <= 25 calls even under discovery outage, CAS contention on
       sendCasFailures += 1;
       return { applied: false };
     }
-    if (key === "active_turn" && val.status === "completed" && turnCasFailures < 2) {
+    if (key === turnKeyFor() && val.status === "completed" && turnCasFailures < 2) {
       turnCasFailures += 1;
       return { applied: false };
     }
@@ -329,10 +335,10 @@ test("ask_agent stays <= 25 calls even under discovery outage, CAS contention on
   assert.equal(sendCasFailures, 2);
   assert.equal(turnCasFailures, 2);
   assert.ok(calls <= 25, `expected <= 25 calls on worst-case ask_agent, got ${calls}`);
-  const turn = await host.ctx.kv.get("active_turn");
+  const turn = await host.ctx.kv.get(turnKeyFor());
   assert.equal(turn.status, "completed");
   assert.ok(typeof turn.operationId === "string" && turn.operationId.length > 0);
-  const copy = await host.ctx.kv.get("reply_copy:u1");
+  const copy = await host.ctx.kv.get(copyKeyFor());
   assert.equal(copy.text.length, 70_000);
 });
 
@@ -362,7 +368,7 @@ test("ask_agent crash-resume: persistent intent with operationId reconciles acro
   // Simulate mid-invocation crash right after active_turn intent + http.fetch billed turn (post-turn write aborted).
   const origMutate = host.ctx.kv.compareAndSet;
   host.ctx.kv.compareAndSet = async (key, rev, val) => {
-    if (key === "active_turn" && val.status === "completed") {
+    if (key === turnKeyFor() && val.status === "completed") {
       throw new Error("Simulated isolate crash after billing");
     }
     return origMutate(key, rev, val);
@@ -376,12 +382,12 @@ test("ask_agent crash-resume: persistent intent with operationId reconciles acro
   assert.equal(modelCalls, 1);
   host.ctx.kv.compareAndSet = origMutate;
 
-  const storedIntent = await host.ctx.kv.get("active_turn");
+  const storedIntent = await host.ctx.kv.get(turnKeyFor());
   assert.equal(storedIntent.status, "running");
   assert.equal(storedIntent.operationId, actionId.split(".")[2]);
 
   // Simulate deadline expiry before reload/resume -> reload reconciles to Outcome unconfirmed with 0 model calls.
-  await host.ctx.kv.set("active_turn", { ...storedIntent, deadlineAt: Date.now() - 1 });
+  await host.ctx.kv.set(turnKeyFor(), { ...storedIntent, deadlineAt: Date.now() - 1 });
   const reloaded = await withBridgeBudget(host.ctx, mCtx => admin(host.route({ type: "page_load" }), mCtx));
   assert.match(JSON.stringify(reloaded.result.blocks), /Outcome unconfirmed/);
   assert.equal(modelCalls, 1);
@@ -422,7 +428,7 @@ test("ask_agent boundary+1 contention on post-turn CAS fails gracefully without 
   // Force ALL post-turn active_turn CAS attempts to lose (bounded at 3 attempts, 6 calls + 1 copy = 7 <= 8 reserved).
   const origCas = host.ctx.kv.compareAndSet;
   host.ctx.kv.compareAndSet = async (key, rev, val) => {
-    if (key === "active_turn" && val.status === "completed") {
+    if (key === turnKeyFor() && val.status === "completed") {
       return { applied: false };
     }
     return origCas(key, rev, val);

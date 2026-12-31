@@ -22,8 +22,9 @@ Pin both `emdash` and `@emdash-cms/cloudflare` to **1.8.0** and keep the
 
 ## Try a headline
 
-Open **Pi Assistant → Assistant & Live Steer**. Other editors can see your
-prompt and the reply. Use sample text.
+Open **Pi Assistant → Assistant & Live Steer**. Ordinary prompts and replies
+stay private to your EmDash account on this site and Worker connection, while
+proposals submitted for review are shared in the approval queue.
 
 > Shorten “Learn to photograph autumn landscapes in one weekend” to five words.
 > Keep the focus on beginners.
