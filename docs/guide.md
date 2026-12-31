@@ -101,11 +101,19 @@ and [local verification](../proof/storehero/PROOF.md).
 
 ### Connect a provider
 
-1. An administrator configures `PI_WORKER_TOKEN` on a dedicated
-   [companion Worker](../worker/README.md) and saves the same value with
-   its HTTPS URL in EmDash. When a token is provided, setup checks
-   connectivity before saving. For a same-account `workers.dev` URL,
-   check [Worker routing](https://developers.cloudflare.com/workers/previews/resources/#service-bindings)
+1. An administrator deploys a dedicated [companion Worker](../worker/README.md)
+   on their Cloudflare account using Wrangler and sets a private `PI_WORKER_TOKEN`:
+
+   ```sh
+   git clone https://github.com/dinkuskit/pi.git && cd pi/worker
+   npm ci && npx wrangler secret put PI_WORKER_TOKEN && npx wrangler deploy
+   ```
+
+   Then paste the deployed `https://...workers.dev` URL and the matching
+   `PI_WORKER_TOKEN` into **Step 2 — Connect your Worker** on the **Pi Assistant**
+   page in EmDash. When a token is provided, setup verifies connectivity before
+   saving. For a same-account `workers.dev` URL, check
+   [Worker routing](https://developers.cloudflare.com/workers/previews/resources/#service-bindings)
    on the **calling** EmDash host. Cloudflare recommends
    `global_fetch_strictly_public` there to avoid error 1042. Check the
    impact on other requests from the host before changing that flag.

@@ -1,6 +1,6 @@
 # DinkusKit Pi
 
-Review suggested edits or ask for a better headline in [EmDash](https://github.com/emdash-cms/emdash).
+Meet Pi — your site assistant for any [EmDash](https://github.com/emdash-cms/emdash) CMS site (blogs, magazines, portfolios, docs, or stores). Ask about your content, draft copy, or explore visual designs. Nothing goes live without your approval.
 Pi is experimental. You can use it without a store, Workspace or Canvas.
 
 ## Get Pi
@@ -10,24 +10,38 @@ In EmDash **Plugins**, an administrator can install **DinkusKit Pi**
 covers installation, a first headline and a local test with a simulated reply.
 
 - **Review proposals** with the plugin alone. The shared queue works without a model.
-- **Ask Pi for wording** after an administrator connects a dedicated
+- **Ask Pi for wording** after an administrator deploys a dedicated companion
   [Cloudflare Worker](https://github.com/dinkuskit/pi/blob/main/worker/README.md)
-  and you [select a provider and model](https://github.com/dinkuskit/pi/blob/main/docs/guide.md#connect-a-provider).
-  The Worker stores provider credentials. Your provider may charge for requests.
+  with Wrangler (`npx wrangler secret put PI_WORKER_TOKEN && npx wrangler deploy` inside `worker/`),
+  connects it on the **Pi Assistant** page, and you
+  [connect your AI account](https://github.com/dinkuskit/pi/blob/main/docs/guide.md#connect-a-provider).
+  The companion Worker runs separately on your Cloudflare account so it never affects your site's uptime or checkout. It stores provider credentials, and your provider may charge for requests.
 
 Pin both `emdash` and `@emdash-cms/cloudflare` to **1.8.0** and keep the
 [30-subrequest sandbox limit](https://github.com/dinkuskit/pi/blob/main/docs/guide.md#host-requirements).
 
 ## Try a headline
 
-Open **Pi Assistant → Assistant & Live Steer**. Other editors can see your
-prompt and the reply. Use sample text.
+Open **Pi Assistant → Assistant & Live Steer**. Ordinary prompts and replies
+stay private to your EmDash account on this site and Worker connection, while
+proposals submitted for review are shared in the approval queue.
 
 > Shorten “Learn to photograph autumn landscapes in one weekend” to five words.
 > Keep the focus on beginners.
 
 With a personal connection, choose **Send to Pi**. Check the reply before
 using it. Sending a prompt leaves the page untouched.
+
+## Change a Page title
+
+In a saved Page’s editor sidebar, open **Change this… · Page title** and
+choose **Use current title**. Review the title and instruction, then **Send**.
+Compare the suggestion or **Discard** it. This panel cannot apply, save or
+publish. Keep typing while EmDash autosaves. Your instruction stays in this
+tab until Send; a reload loses it. If the title changes, choose **Use current
+title** again, review it, then **Send**. If delivery is uncertain, check your
+provider before you acknowledge the warning and send another request. See [access, data shared and the offline
+walkthrough](https://github.com/dinkuskit/pi/blob/main/proof/spring/PROOF.md).
 
 ## Review and execution
 

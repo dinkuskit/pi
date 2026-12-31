@@ -49,6 +49,13 @@
         "route": "editor/assistant"
       },
       {
+        "id": "pi-page-title",
+        "title": "Change this… · Page title",
+        "route": "editor/assistant",
+        "collections": ["pages"],
+        "draft": { "read": { "fields": ["title"] } }
+      },
+      {
         "id": "pi-draft-assistant",
         "title": "Pi Draft Patch",
         "route": "editor/assistant",
