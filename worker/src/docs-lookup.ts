@@ -22,8 +22,11 @@ export const PUBLIC_DOCS_URL_PREFIX = "https://dinkuskit.com/docs/";
 
 const MAX_SEARCH_RESULTS_REQUEST = 3;
 const MAX_DOCS_TO_FETCH = 2;
-const MAX_SEARCH_RESPONSE_BYTES = 32 * 1024;
-const MAX_GET_DOCS_RESPONSE_BYTES = 64 * 1024;
+const MAX_SEARCH_RESPONSE_BYTES = 128 * 1024;
+// Live 2-doc MCP get_docs responses carry both content[].text and
+// structuredContent (~146 KiB total); cap raw transport at 512 KiB while
+// keeping injected LLM context tightly bounded by MAX_TOTAL_DOCS_CONTEXT_CHARS.
+const MAX_GET_DOCS_RESPONSE_BYTES = 512 * 1024;
 const MAX_DOCS_BUDGET_MS = 4_000;
 const MAX_QUERY_TERMS = 4;
 const MAX_QUERY_LENGTH = 80;
@@ -53,16 +56,29 @@ export type DocsQueryPlan =
   | { kind: "unmatched_docs_request" }
   | { kind: "search"; query: string; terms: readonly string[] };
 
+const LOOKUP_FAILURE_NOTICES = {
+  size_limit: "The documentation response exceeded the size limit.",
+  timeout: "The documentation lookup timed out.",
+  invalid_schema: "The documentation response had an unexpected format.",
+  redirect: "The documentation lookup stopped at a redirect.",
+  http_status: "The documentation endpoint rejected the request.",
+};
+
+type LookupFailure = keyof typeof LOOKUP_FAILURE_NOTICES | "network" | "server_error";
+
 export type DocsLookupResult =
   | { status: "skipped" }
   | { status: "unrecognized" }
   | { status: "not_found"; query: string; reason: "no_search_results" | "no_documents" }
-  | {
-      status: "offline";
-      query: string;
-      reason: "network" | "http_status" | "redirect" | "timeout" | "invalid_schema" | "size_limit";
-    }
+  | { status: "offline"; query: string; reason: "network" | "server_error" }
+  | { status: "unavailable"; query: string; reason: keyof typeof LOOKUP_FAILURE_NOTICES }
   | { status: "ok"; query: string; documents: readonly ValidatedDoc[] };
+
+function lookupFailure(query: string, reason: LookupFailure): DocsLookupResult {
+  return reason === "network" || reason === "server_error"
+    ? { status: "offline", query, reason }
+    : { status: "unavailable", query, reason };
+}
 
 interface VocabularyEntry {
   readonly term: string;
@@ -374,9 +390,10 @@ function sanitizeDocBody(value: unknown, maxChars: number): string {
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, ""))
     .trim();
   if (cleaned.length <= maxChars) return cleaned;
-  const slice = cleaned.slice(0, maxChars);
+  const suffix = "\n[... excerpt truncated]";
+  const slice = cleaned.slice(0, maxChars - suffix.length);
   const lastBreak = Math.max(slice.lastIndexOf("\n\n"), slice.lastIndexOf("\n"));
-  return (lastBreak > maxChars * 0.6 ? slice.slice(0, lastBreak) : slice).trimEnd() + "\n[... excerpt truncated]";
+  return (lastBreak > maxChars * 0.6 ? slice.slice(0, lastBreak) : slice).trimEnd() + suffix;
 }
 
 export function evaluateVersionScope(
@@ -548,7 +565,7 @@ async function callDocsMcp(
   signal: AbortSignal,
 ): Promise<
   | { ok: true; structuredContent: Record<string, unknown> }
-  | { ok: false; reason: "network" | "http_status" | "redirect" | "timeout" | "invalid_schema" | "size_limit" }
+  | { ok: false; reason: LookupFailure }
 > {
   if (signal.aborted) return { ok: false, reason: "timeout" };
   let response: Response;
@@ -582,7 +599,7 @@ async function callDocsMcp(
     try {
       await response.body?.cancel();
     } catch {}
-    return { ok: false, reason: "http_status" };
+    return { ok: false, reason: response.status >= 500 && response.status < 600 ? "server_error" : "http_status" };
   }
   const contentType = (response.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase();
   if (contentType !== "application/json") {
@@ -636,12 +653,12 @@ export async function lookupPublicDocs(
 
   const now = Date.now();
   if (options.signal?.aborted || (options.deadlineAt !== undefined && options.deadlineAt <= now)) {
-    return { status: "offline", query: plan.query, reason: "timeout" };
+    return lookupFailure(plan.query, "timeout");
   }
 
   const remaining = options.deadlineAt !== undefined ? Math.max(0, options.deadlineAt - now) : MAX_DOCS_BUDGET_MS;
   if (remaining <= 0) {
-    return { status: "offline", query: plan.query, reason: "timeout" };
+    return lookupFailure(plan.query, "timeout");
   }
   const requestedTimeout =
     typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
@@ -665,12 +682,12 @@ export async function lookupPublicDocs(
     docsSignal,
   );
   if (!search.ok) {
-    return { status: "offline", query: plan.query, reason: search.reason };
+    return lookupFailure(plan.query, search.reason);
   }
 
   const rawResults = search.structuredContent.results;
   if (!Array.isArray(rawResults)) {
-    return { status: "offline", query: plan.query, reason: "invalid_schema" };
+    return lookupFailure(plan.query, "invalid_schema");
   }
   if (rawResults.length === 0) {
     return { status: "not_found", query: plan.query, reason: "no_search_results" };
@@ -697,7 +714,7 @@ export async function lookupPublicDocs(
   }
 
   if (selectedIds.length === 0) {
-    return { status: "offline", query: plan.query, reason: "invalid_schema" };
+    return lookupFailure(plan.query, "invalid_schema");
   }
 
   // Step 2: get_docs for only the top validated canonical article IDs.
@@ -710,12 +727,12 @@ export async function lookupPublicDocs(
     docsSignal,
   );
   if (!fetched.ok) {
-    return { status: "offline", query: plan.query, reason: fetched.reason };
+    return lookupFailure(plan.query, fetched.reason);
   }
 
   const rawDocs = fetched.structuredContent.documents;
   if (!Array.isArray(rawDocs)) {
-    return { status: "offline", query: plan.query, reason: "invalid_schema" };
+    return lookupFailure(plan.query, "invalid_schema");
   }
   if (rawDocs.length === 0) {
     return { status: "not_found", query: plan.query, reason: "no_documents" };
@@ -764,7 +781,7 @@ export async function lookupPublicDocs(
   }
 
   if (documents.length === 0) {
-    return { status: "offline", query: plan.query, reason: "invalid_schema" };
+    return lookupFailure(plan.query, "invalid_schema");
   }
 
   return { status: "ok", query: plan.query, documents };
@@ -797,6 +814,10 @@ export function formatDocsSystemContext(result: DocsLookupResult | undefined): s
       "Public DinkusKit documentation lookup status: No matching published documentation article was found for this topic.",
       "Do not invent documentation links, article titles, or plugin version numbers. Explicitly state that no matching published DinkusKit doc was found.",
     ].join("\n");
+  }
+
+  if (result.status === "unavailable") {
+    return `${LOOKUP_FAILURE_NOTICES[result.reason]} State this limitation. Do not claim verification or invent documentation links or plugin versions.`;
   }
 
   if (result.status === "offline") {
@@ -858,6 +879,8 @@ export function appendDocsNotice(reply: string, result: DocsLookupResult | undef
     footer = `${label}:\n${lines.join("\n")}`;
   } else if (result.status === "unrecognized") {
     footer = `Documentation status: ${UNRECOGNIZED_NOTICE}`;
+  } else if (result.status === "unavailable") {
+    footer = `Documentation status: ${LOOKUP_FAILURE_NOTICES[result.reason]} This reply could not verify against published docs.`;
   } else if (result.status === "not_found") {
     footer = "Documentation status: No matching published DinkusKit documentation article was found for this topic.";
   } else {

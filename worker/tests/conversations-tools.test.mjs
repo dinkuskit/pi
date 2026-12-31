@@ -60,6 +60,17 @@ function createSqliteDoStorage(dbPath) {
       alarmAt = null;
       alarmHistory.push({ op: "delete" });
     },
+    transactionSync(closure) {
+      db.exec("SAVEPOINT receipt");
+      try {
+        const result = closure();
+        db.exec("RELEASE receipt");
+        return result;
+      } catch (error) {
+        db.exec("ROLLBACK TO receipt; RELEASE receipt");
+        throw error;
+      }
+    },
     async transaction(closure) {
       db.exec("BEGIN");
       try {
@@ -419,6 +430,7 @@ function createHarnessTestEnv(t, { site, nowFn, docsFetch, onAfterPendingReceipt
   let grantValid = true;
   let activeStore = createSqliteDoStorage(dbPath);
   let manager;
+  const background = [];
 
   function buildModels() {
     const faux = fauxProvider();
@@ -426,9 +438,9 @@ function createHarnessTestEnv(t, { site, nowFn, docsFetch, onAfterPendingReceipt
     models.setProvider(faux.provider);
     const model = faux.getModel();
     faux.setResponses(
-      modelSteps.map(step => request => {
+      modelSteps.map(step => (request, options) => {
         requests.push(structuredClone(request));
-        return step(request);
+        return step(request, options);
       }),
     );
     return { models, model };
@@ -438,6 +450,7 @@ function createHarnessTestEnv(t, { site, nowFn, docsFetch, onAfterPendingReceipt
     if (path !== dbPath) {
       activeStore = createSqliteDoStorage(path);
     }
+    activeStore.ctx.waitUntil = promise => background.push(promise);
     manager = new ConversationsManager(
       activeStore.ctx,
       {},
@@ -493,6 +506,11 @@ function createHarnessTestEnv(t, { site, nowFn, docsFetch, onAfterPendingReceipt
     grant,
     restart,
     requests,
+    background,
+    stream(params, init) {
+      return manager.handleStream(new Request(`https://worker.example/conversations/stream?${new URLSearchParams(params)}`, init));
+    },
+    prune: () => manager.pruneExpiredReceipts(),
     get db() {
       return activeStore.db;
     },
@@ -1462,12 +1480,14 @@ test("cold-wake EmDashPiDurableAgent.alarm() prunes expired receipts without cre
     ["req-alarm-2"],
   );
   assert.equal(sharedStore.alarmAt, sent2.receipt.expiresAt);
+  assert.deepEqual(sharedStore.db.prepare("SELECT DISTINCT request_id FROM pi_conv_stream_events").all().map(r => r.request_id), ["req-alarm-2"]);
 
   // Expire receipt 2, fire alarm() -> prunes receipt 2 and deletes alarm cleanly!
   sharedStore.db.prepare("UPDATE pi_conv_receipts SET expires_at = ? WHERE request_id = ?").run(Date.now() - 100, "req-alarm-2");
   await sharedAgent.alarm();
   assert.deepEqual(sharedStore.db.prepare("SELECT request_id FROM pi_conv_receipts").all(), []);
   assert.equal(sharedStore.alarmAt, null);
+  assert.deepEqual(sharedStore.db.prepare("SELECT * FROM pi_conv_stream_events").all(), []);
 });
 
 test("navigation verification fails closed to plain-text fallback when verifier returns 404 or is absent", async t => {
@@ -1902,4 +1922,255 @@ test("plugin access resolution ignores inherited Object.prototype properties for
       ["constructor__propose", false, "PLUGIN_OFF"],
     ],
   );
+});
+
+async function asyncTurn(env) {
+  const owner = { siteScope: SITE_A, actorId: EDITOR_A };
+  const conversationId = (await env.call({ ...owner, action: "create" })).json.conversation.id;
+  const request = { ...owner, requestId: "req-stream" };
+  const send = { ...request, ...env.grant(), conversationId, action: "send", async: true, prompt: "Private question" };
+  const poll = async (sinceSeq = 0) => (await env.call({ ...request, action: "poll_events", sinceSeq })).json;
+  return { request, send, poll };
+}
+
+function sseEvents(text) {
+  return text.split("\n\n").filter(Boolean).map(frame => {
+    const [id, kind, data] = frame.split("\n");
+    const event = JSON.parse(data.slice(6));
+    assert.equal(id, `id: ${event.seq}`);
+    assert.equal(kind, `event: ${event.kind}`);
+    return event;
+  });
+}
+
+test("async admission is atomic; SSE follows the live tool and text events and resumes after restart", async t => {
+  const site = createDynamicMultiPluginSite();
+  const gate = Promise.withResolvers();
+  const env = createHarnessTestEnv(t, { site, onAfterPendingReceipt: () => gate.promise });
+  const { request, send, poll } = await asyncTurn(env);
+  const answer = "There are two mugs in stock.";
+  env.setSteps([
+    () => fauxAssistantMessage([fauxToolCall("inventory__get_item", { id: "sku-1" })], { stopReason: "toolUse" }),
+    () => fauxAssistantMessage(answer),
+  ]);
+  let stream;
+  try {
+    const payload = { ...send, progressiveDisclosure: false, siteToken: "test-site-token" };
+    const sends = await Promise.all([env.call(payload), env.call(payload)]);
+    assert.deepEqual(sends.map(r => r.status), [202, 202]);
+    assert.equal(sends.filter(r => r.json.reused).length, 1);
+    assert.equal(env.background.length, 1);
+    const accepted = sends.find(r => !r.json.reused).json;
+    assert.deepEqual(accepted, {
+      ok: true, accepted: true, conversationId: send.conversationId, requestId: request.requestId,
+      seq: 1, state: "pending", receipt: accepted.receipt,
+    });
+    assert.equal(accepted.receipt.state, "pending");
+    assert.equal(env.db.prepare("SELECT state FROM pi_conv_consumed_requests").get().state, "pending");
+    assert.deepEqual(env.db.prepare("SELECT content FROM pi_conv_messages").all().map(m => m.content), [send.prompt]);
+    assert.equal(env.requests.length, 0);
+    const pending = await poll();
+    assert.equal(pending.done, false);
+    assert.equal(pending.lastSeq, 1);
+    assert.deepEqual(pending.events.map(e => e.kind), ["status"]);
+    assert.equal((await poll(-1)).ok, false);
+    assert.equal((await env.stream({ ...request, sinceSeq: "2.1" })).status, 400);
+    const timed = await env.stream({ ...request, sinceSeq: 1, timeoutMs: 100 });
+    assert.equal(await timed.text(), "");
+    stream = await env.stream({ ...request, sinceSeq: 1 });
+    assert.equal(stream.headers.get("cache-control"), "no-store");
+    assert.match(stream.headers.get("content-type"), /^text\/event-stream/);
+  } finally {
+    gate.resolve();
+  }
+  const frames = sseEvents(await stream.text());
+  await Promise.all(env.background);
+  const completed = await poll();
+  assert.equal(completed.state, "completed", JSON.stringify(completed.events));
+  assert.equal(completed.message.content, answer);
+  assert.equal(completed.done, true);
+  assert.equal(completed.lastSeq, completed.events.length);
+  assert.deepEqual(completed.events.map(e => e.seq), completed.events.map((_, i) => i + 1));
+  assert.deepEqual(completed.events.slice(1), frames.map(({ requestId, conversationId, ...event }) => event));
+  assert.deepEqual(frames.filter(e => e.kind !== "text_delta").map(e => e.kind), ["status", "tool_start", "tool_done", "done"]);
+  assert.equal(frames.find(e => e.kind === "tool_done").payload.status, "ok");
+  assert.equal(frames.filter(e => e.kind === "text_delta").map(e => e.payload.delta).join(""), answer);
+  assert.doesNotMatch(JSON.stringify(frames), /sku-1|test-site-token|Private question|Ceramic Mug/);
+  assert.deepEqual((await poll(2)).events, completed.events.slice(2));
+  await env.restart();
+  const replay = await env.stream(request, { headers: { "Last-Event-ID": "2" } });
+  assert.deepEqual(sseEvents(await replay.text()), frames.slice(1));
+  assert.deepEqual((await poll(completed.lastSeq)).events, []);
+  assert.equal((await env.call({ ...request, action: "cancel" })).json.cancelled, false);
+  assert.equal((await env.call(send)).json.message.content, answer);
+  assert.equal(env.requests.length, 2);
+  assert.equal(site.state.toolCalls.length, 1);
+  await env.call({ ...request, action: "delete", conversationId: send.conversationId });
+  assert.deepEqual(env.db.prepare("SELECT * FROM pi_conv_stream_events").all(), []);
+  assert.equal((await poll()).message, undefined);
+});
+
+test("only the owner can observe or cancel a running turn; queued cancellation never dispatches", async t => {
+  const env = createHarnessTestEnv(t);
+  const { request, send, poll } = await asyncTurn(env);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  env.setSteps([async (_, options) => {
+    entered.resolve(options.signal);
+    await release.promise;
+    return fauxAssistantMessage("Late text must not win");
+  }]);
+  assert.equal((await env.call(send)).status, 202);
+  const signal = await entered.promise;
+  const stream = await env.stream(request);
+  try {
+    for (const other of [{ actorId: EDITOR_B }, { siteScope: SITE_B }]) {
+      assert.equal((await env.stream({ ...request, ...other })).status, 404);
+      for (const action of ["cancel", "poll_events"]) {
+        assert.equal((await env.call({ ...request, ...other, action })).status, 404);
+      }
+    }
+    assert.equal(signal.aborted, false);
+    const queued = { ...send, requestId: "req-queued" };
+    assert.equal((await env.call(queued)).status, 202);
+    assert.equal((await env.call({ ...queued, action: "cancel" })).json.cancelled, true);
+    const cancelled = await env.call({ ...request, action: "cancel" });
+    assert.equal(cancelled.json.cancelled, true);
+    assert.equal(cancelled.json.receipt.state, "cancelled");
+    assert.equal(signal.aborted, true);
+    assert.equal(sseEvents(await stream.text()).at(-1).kind, "cancelled");
+  } finally {
+    release.resolve();
+  }
+  await Promise.all(env.background);
+  await env.restart();
+  assert.equal((await env.call({ ...request, action: "cancel" })).json.cancelled, false);
+  const final = await poll();
+  assert.equal(final.state, "cancelled");
+  assert.equal(final.done, true);
+  assert.deepEqual(final.events.map(e => e.kind), ["status", "status", "cancelled"]);
+  assert.equal(final.message, undefined);
+  assert.equal((await env.call(send)).json.reused, true);
+  assert.deepEqual(env.db.prepare("SELECT state FROM pi_conv_consumed_requests").all().map(r => r.state), ["cancelled", "cancelled"]);
+  env.advanceClock(300_001);
+  assert.equal(env.prune(), 2);
+  assert.deepEqual(env.db.prepare("SELECT * FROM pi_conv_stream_events").all(), []);
+  assert.equal((await env.stream(request)).status, 404);
+  assert.equal((await env.call(send)).status, 409);
+  assert.equal(env.requests.length, 1);
+});
+
+test("restart reconciles an async snapshot once, including pre-cancellation CHECK constraints", async t => {
+  const env = createHarnessTestEnv(t);
+  const { request, send, poll } = await asyncTurn(env);
+  const snapshot = join(env.dir, "async-snapshot.sqlite");
+  await env.restart(env.dbPath, { onAfterPendingReceipt: () => env.snapshotTo(snapshot) });
+  env.setSteps([() => fauxAssistantMessage("original only")]);
+  assert.equal((await env.call(send)).status, 202);
+  await Promise.all(env.background);
+  await env.restart(snapshot);
+  for (const table of ["pi_conv_receipts", "pi_conv_consumed_requests"]) {
+    const { sql } = env.db.prepare("SELECT sql FROM sqlite_master WHERE name = ?").get(table);
+    env.db.exec(`ALTER TABLE ${table} RENAME TO old; ${sql.replace(", 'cancelled'", "")};
+      INSERT INTO ${table} SELECT * FROM old; DROP TABLE old;`);
+  }
+  const result = await poll();
+  assert.equal(result.state, "uncertain");
+  assert.equal(result.done, true);
+  assert.equal(result.errorCode, "INTERRUPTED");
+  assert.deepEqual(result.events.map(e => e.kind), ["status", "error"]);
+  assert.equal(result.events.at(-1).payload.errorCode, "INTERRUPTED");
+  assert.equal(env.db.prepare("SELECT state FROM pi_conv_consumed_requests").get().state, "uncertain");
+  assert.equal((await env.call(send)).json.reused, true);
+  assert.equal(sseEvents(await (await env.stream(request)).text()).length, 2);
+  assert.equal(env.requests.length, 1);
+});
+
+test("event cap reserves the terminal slot and recover returns the full private reply", async t => {
+  const env = createHarnessTestEnv(t);
+  const { send, poll } = await asyncTurn(env);
+  const answer = "📝".repeat(6_000);
+  env.setSteps([() => fauxAssistantMessage(answer)]);
+  assert.equal((await env.call({ ...send, deadlineAt: Date.now() + 180_000 })).status, 202);
+  await Promise.all(env.background);
+  const completed = await poll();
+  assert.equal(completed.events.length, 500);
+  assert.equal(completed.events.at(-1).kind, "done");
+  assert.equal(completed.lastSeq, 500);
+  assert.equal(completed.message.content, answer);
+  assert.ok(completed.events.every(event => Buffer.byteLength(JSON.stringify(event.payload)) <= 4_096));
+  assert.deepEqual((await poll(499)).events, completed.events.slice(-1));
+});
+
+test("expired deadlines reject before admission; timeout stops queued work with one safe terminal event", async t => {
+  const gate = Promise.withResolvers();
+  const env = createHarnessTestEnv(t, { onAfterPendingReceipt: () => gate.promise });
+  const { send, request, poll } = await asyncTurn(env);
+  assert.equal((await env.call({ ...send, async: "true" })).status, 400);
+  assert.equal((await env.call({ ...send, deadlineAt: Date.now() - 1 })).status, 408);
+  assert.equal(env.db.prepare("SELECT COUNT(*) AS n FROM pi_conv_consumed_requests").get().n, 0);
+  const first = { ...send, requestId: "earlier" };
+  try {
+    assert.equal((await env.call(first)).status, 202);
+    assert.equal((await env.call({ ...send, deadlineAt: Date.now() + 250 })).status, 202);
+    const stream = await env.stream({ ...request, timeoutMs: 2_000 });
+    const events = sseEvents(await stream.text());
+    assert.deepEqual(events.map(e => e.kind), ["status", "error"]);
+    assert.deepEqual(events.at(-1).payload, { state: "uncertain", errorCode: "TIMEOUT" });
+    assert.equal((await env.call({ ...request, action: "cancel" })).json.cancelled, false);
+  } finally {
+    await env.call({ ...first, action: "cancel" });
+    gate.resolve();
+  }
+  await Promise.all(env.background);
+  assert.equal((await poll()).lastSeq, 2);
+  assert.equal(env.requests.length, 0);
+});
+
+test("a late completion after TTL pruning cannot recreate event rows or replay", async t => {
+  const gate = Promise.withResolvers();
+  const env = createHarnessTestEnv(t, { onAfterPendingReceipt: () => gate.promise });
+  const { send, poll } = await asyncTurn(env);
+  env.setSteps([() => fauxAssistantMessage("After receipt expiry")]);
+  try {
+    assert.equal((await env.call({ ...send, receiptTtlMs: 1_000 })).status, 202);
+    env.advanceClock(1_001);
+    assert.equal(env.prune(), 1);
+    assert.equal((await poll()).error, "RECEIPT_EXPIRED");
+  } finally {
+    gate.resolve();
+  }
+  await Promise.all(env.background);
+  assert.deepEqual(env.db.prepare("SELECT * FROM pi_conv_stream_events").all(), []);
+  assert.equal(env.db.prepare("SELECT state FROM pi_conv_consumed_requests").get().state, "completed");
+  assert.equal((await env.call(send)).status, 409);
+  assert.equal(env.requests.length, 1);
+});
+
+test("model failure ends the log without exposing raw provider diagnostics", async t => {
+  const env = createHarnessTestEnv(t);
+  const { send, poll } = await asyncTurn(env);
+  env.setSteps([() => { throw new Error("private-provider-details"); }]);
+  assert.equal((await env.call(send)).status, 202);
+  await Promise.all(env.background);
+  const result = await poll();
+  assert.equal(result.done, true);
+  assert.equal(result.state, "failed");
+  assert.equal(result.events.at(-1).kind, "error");
+  assert.doesNotMatch(JSON.stringify(result), /private-provider-details|Private question/);
+  assert.equal((await env.call(send)).json.reused, true);
+  assert.equal(env.requests.length, 1);
+});
+
+test("concurrent synchronous duplicates wait for one completed reply", async t => {
+  const env = createHarnessTestEnv(t);
+  const { send } = await asyncTurn(env);
+  env.setSteps([() => fauxAssistantMessage("One answer")]);
+  const sync = { ...send, async: false };
+  const responses = await Promise.all([env.call(sync), env.call(sync)]);
+  assert.deepEqual(responses.map(r => r.status), [200, 200]);
+  assert.equal(responses.filter(r => r.json.reused).length, 1);
+  assert.deepEqual(responses.map(r => r.json.message.content), ["One answer", "One answer"]);
+  assert.equal(env.requests.length, 1);
+  assert.equal(env.background.length, 0);
 });

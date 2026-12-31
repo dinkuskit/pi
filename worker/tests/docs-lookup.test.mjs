@@ -705,7 +705,7 @@ test("lookupPublicDocs enforces fixed origin, no redirects, no retries, byte cap
     },
   });
   assert.equal(redirectCalls, 1);
-  assert.equal(redirected.status, "offline");
+  assert.equal(redirected.status, "unavailable");
   assert.equal(redirected.reason, "redirect");
 
   // 2. Oversized response rejected by byte cap.
@@ -713,14 +713,14 @@ test("lookupPublicDocs enforces fixed origin, no redirects, no retries, byte cap
   const oversized = await lookupPublicDocs("How do I verify a test order?", {
     fetchImpl: async () => {
       oversizedCalls++;
-      return new Response("x".repeat(40 * 1024), {
+      return new Response("x".repeat(128 * 1024 + 1), {
         status: 200,
         headers: { "content-type": "application/json" },
       });
     },
   });
   assert.equal(oversizedCalls, 1);
-  assert.equal(oversized.status, "offline");
+  assert.equal(oversized.status, "unavailable");
   assert.equal(oversized.reason, "size_limit");
 
   // 3. Spoofed URLs and unsolicited get_docs IDs are rejected; at most 2 docs fetched.
@@ -767,8 +767,56 @@ test("lookupPublicDocs enforces fixed origin, no redirects, no retries, byte cap
     },
   });
   assert.equal(timeoutCalls, 1);
-  assert.equal(timedOut.status, "offline");
+  assert.equal(timedOut.status, "unavailable");
   assert.equal(timedOut.reason, "timeout");
+});
+
+test("lookupPublicDocs accepts 150 KiB duplicated MCP output, caps excerpts and rejects >512 KiB", async () => {
+  const articles = [FIXTURE_DOCS["reference/payments"], FIXTURE_DOCS["reference/commerce"]];
+  const structuredContent = { documents: articles.map(doc => ({ ...doc, content: "x".repeat(37 * 1024) })) };
+  const result = { content: [{ type: "text", text: JSON.stringify(structuredContent) }], structuredContent };
+  const rpc = JSON.stringify({ jsonrpc: "2.0", id: 2, result });
+  for (const size of [150 * 1024, 512 * 1024, 512 * 1024 + 1]) {
+    let calls = 0;
+    const lookup = await lookupPublicDocs("Payments and Commerce", {
+      fetchImpl: async () => {
+        if (++calls === 1) {
+          const search = mcpJsonRpc(1, { results: articles.map(doc => ({ ...doc, score: 1 })) });
+          return new Response((await search.text()).padEnd(128 * 1024), { headers: search.headers });
+        }
+        return new Response(rpc.padEnd(size), { headers: { "content-type": "application/json" } });
+      },
+    });
+    assert.equal(calls, 2);
+    if (size <= 512 * 1024) {
+      assert.equal(lookup.status, "ok");
+      assert.deepEqual(lookup.documents.map(d => d.id), articles.map(d => d.id));
+      assert.ok(lookup.documents.reduce((sum, doc) => sum + doc.content.length, 0) <= 5_000);
+    } else {
+      assert.equal(lookup.status, "unavailable");
+      assert.equal(lookup.reason, "size_limit");
+      for (const text of [formatDocsSystemContext(lookup), appendDocsNotice("Answer", lookup)]) {
+        assert.match(text, /exceeded the size limit/);
+        assert.doesNotMatch(text, /offline/i);
+      }
+    }
+  }
+});
+
+test("only network and HTTP 5xx failures describe documentation as offline", async () => {
+  for (const [fetchImpl, notice] of [
+    [() => { throw new Error("network"); }, /offline/i],
+    [() => new Response(null, { status: 503 }), /offline/i],
+    [() => new Response(null, { status: 403 }), /rejected/i],
+    [() => Response.json({}), /unexpected format/i],
+    [undefined, /timed out/i],
+  ]) {
+    const lookup = await lookupPublicDocs("Payments", { fetchImpl, deadlineAt: fetchImpl ? undefined : 0 });
+    for (const text of [formatDocsSystemContext(lookup), appendDocsNotice("Answer", lookup)]) {
+      assert.match(text, notice);
+      assert.equal(/offline/i.test(text), lookup.status === "offline");
+    }
+  }
 });
 
 // ============================================================================
@@ -1158,7 +1206,7 @@ test("E2E missing & offline docs: explicitly flags nonexistent articles, unmatch
     assert.match(turn.value.lastUpdate, /DinkusKit public documentation is currently offline or unavailable/);
   }
 
-  // D: Redirect MCP (HTTP 302) -> blocked without following redirect, flagged offline
+  // D: Redirect MCP (HTTP 302) -> blocked without following redirect, not an outage
   {
     const { adminCall, findPromptAction, mcpCalls, modelCalls, kv , getTurn } = await setupPluginAndWorker(t, {
       mcpHandler: () => new Response(null, { status: 302, headers: { location: "https://evil.example/docs/mcp" } }),
@@ -1172,7 +1220,8 @@ test("E2E missing & offline docs: explicitly flags nonexistent articles, unmatch
     assert.equal(mcpCalls.length, 1);
     assert.equal(modelCalls.length, 1);
     const turn = await getTurn();
-    assert.match(turn.value.lastUpdate, /DinkusKit public documentation is currently offline or unavailable/);
+    assert.match(turn.value.lastUpdate, /stopped at a redirect/);
+    assert.doesNotMatch(turn.value.lastUpdate, /offline/i);
   }
 });
 

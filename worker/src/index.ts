@@ -94,13 +94,20 @@ export class EmDashPiDurableAgent {
       sql?: { exec(query: string, ...bindings: Array<string | number>): { toArray(): Array<Record<string, unknown>> } };
     })?.sql;
     if (!sql) return undefined;
-    const exists = sql.exec(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pi_conv_receipts'",
-    ).toArray();
-    if (exists.length === 0) return undefined;
-    const rows = sql.exec("SELECT MIN(expires_at) AS next_at FROM pi_conv_receipts").toArray();
-    const nextAt = rows[0]?.next_at;
-    return typeof nextAt === "number" && Number.isFinite(nextAt) ? nextAt : undefined;
+    let nextAt: number | undefined;
+    for (const table of ["pi_conv_receipts", "pi_conv_stream_events"]) {
+      const exists = sql.exec(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+        table,
+      ).toArray();
+      if (exists.length === 0) continue;
+      const rows = sql.exec(`SELECT MIN(expires_at) AS next_at FROM ${table}`).toArray();
+      const candidate = rows[0]?.next_at;
+      if (typeof candidate === "number" && Number.isFinite(candidate)) {
+        nextAt = nextAt === undefined ? candidate : Math.min(nextAt, candidate);
+      }
+    }
+    return nextAt;
   }
 
   private pruneExpiredConversationReceipts(): void {
@@ -112,6 +119,7 @@ export class EmDashPiDurableAgent {
       sql?: { exec(query: string, ...bindings: Array<string | number>): { toArray(): unknown[] } };
     })?.sql;
     if (!sql) return;
+    const now = Date.now();
     // Cold wake: no conversation turn is in flight in this isolate, so any
     // pending consumed-request marker from an interrupted run is uncertain.
     const consumedExists = sql.exec(
@@ -120,11 +128,25 @@ export class EmDashPiDurableAgent {
     if (consumedExists.length > 0) {
       sql.exec("UPDATE pi_conv_consumed_requests SET state = 'uncertain' WHERE state = 'pending'");
     }
-    const exists = sql.exec(
+    const receiptsExists = sql.exec(
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pi_conv_receipts'",
     ).toArray();
-    if (exists.length === 0) return;
-    sql.exec("DELETE FROM pi_conv_receipts WHERE expires_at <= ?", Date.now());
+    const eventsExists = sql.exec(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pi_conv_stream_events'",
+    ).toArray();
+    if (eventsExists.length > 0 && receiptsExists.length > 0) {
+      sql.exec(
+        `DELETE FROM pi_conv_stream_events
+         WHERE receipt_key IN (SELECT receipt_key FROM pi_conv_receipts WHERE expires_at <= ?)`,
+        now,
+      );
+    }
+    if (receiptsExists.length > 0) {
+      sql.exec("DELETE FROM pi_conv_receipts WHERE expires_at <= ?", now);
+    }
+    if (eventsExists.length > 0) {
+      sql.exec("DELETE FROM pi_conv_stream_events WHERE expires_at <= ?", now);
+    }
   }
 
   async syncAlarm(update?: { readTaskAt?: number | null; fromAlarm?: boolean }): Promise<void> {
@@ -209,6 +231,16 @@ export class EmDashPiDurableAgent {
         return Response.json({ ok: false }, { status: 503, headers: { "cache-control": "no-store" } });
       }
     }
+    if (url.pathname === "/conversations/stream") {
+      if (request.method !== "GET") return new Response(null, { status: 405, headers: { allow: "GET" } });
+      try {
+        const manager = await this.getConversations();
+        return await manager.handleStream(request);
+      } catch {
+        // Never leak internal SDK, provider, or site error payloads.
+        return Response.json({ ok: false }, { status: 503, headers: { "cache-control": "no-store" } });
+      }
+    }
     return notFound();
   }
 }
@@ -227,7 +259,14 @@ export default {
       if (request.method !== "GET") return new Response(null, { status: 405, headers: { allow: "GET" } });
       return Response.json({ ok: true, service: "dinkus-pi-worker" }, { headers: { "cache-control": "no-store" } });
     }
-    if (pathname !== "/pi" && pathname !== "/durable/read-task" && pathname !== "/conversations") return notFound();
+    if (
+      pathname !== "/pi" &&
+      pathname !== "/durable/read-task" &&
+      pathname !== "/conversations" &&
+      pathname !== "/conversations/stream"
+    ) {
+      return notFound();
+    }
     if (pathname === "/durable/read-task" && env.PI_DURABLE_READ_TASK_ENABLED !== "true") {
       return notFound("DISABLED");
     }

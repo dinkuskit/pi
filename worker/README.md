@@ -183,11 +183,11 @@ and fails closed across editors and sites.
 
 ### Actions
 
-All requests use `POST /conversations` with `action`, `siteScope`, and `actorId`:
+All actions use `POST /conversations` with `action`, `siteScope`, and `actorId`:
 
 - `create` / `list` / `get` / `delete` — Manage private `(siteScope, actorId)`
   conversations. Deleting a conversation removes only that conversation’s
-  messages and Harness state; it never touches policies, proposals, Designs, or
+  messages, stream events and Harness state; it never touches policies, proposals, Designs, or
   external records.
 - `send` — Runs a turn bound to a caller-supplied `requestId` using a verified
   personal or store Pi grant (`POST /pi`). Persists a short-lived TTL-bounded
@@ -209,6 +209,68 @@ All requests use `POST /conversations` with `action`, `siteScope`, and `actorId`
   `manageStore: true`), and inspect compact live MCP tool summaries discovered
   via [discoverTools](src/tool-discovery.ts) against `EMDASH_SITE` /
   `EMDASH_SITE_URL`.
+
+### Asynchronous sends, polling and SSE
+
+`send` remains synchronous by default. Add `"async": true` to the same request
+(including `binding`, `grant`, `conversationId`, `requestId` and `prompt`) to
+return HTTP 202 after validation and storage, without waiting for generation:
+
+```json
+{
+  "ok": true, "accepted": true, "conversationId": "conv_0123456789abcdef0123456789abcdef",
+  "requestId": "turn-1", "state": "pending", "seq": 1,
+  "receipt": {
+    "conversationId": "conv_0123456789abcdef0123456789abcdef", "requestId": "turn-1",
+    "state": "pending", "createdAt": 1700000000000, "updatedAt": 1700000000000,
+    "expiresAt": 1700000300000
+  }
+}
+```
+
+The user message, pending receipt, consumed marker and first `status` event
+are saved together. The Durable Object runs accepted turns serially. The turn
+deadline defaults to 25 seconds; an explicit `deadlineAt` (Unix milliseconds)
+is capped at 180 seconds from admission and includes queue time. A 202 is not
+a guarantee of completion. After an interruption, check the original request
+rather than submitting it again. Reuse after receipt expiry or in another
+conversation returns HTTP 409.
+
+- **Poll:** `POST /conversations` with `{"action":"poll_events","siteScope":"site-a","actorId":"editor-a","requestId":"turn-1","sinceSeq":0}`.
+  Returns `requestId`, `conversationId`, `state`, `lastSeq`, `done` and ordered
+  `events` with `seq > sinceSeq`. Use `lastSeq` as the next cursor. A completed
+  reply includes `message` with freshly verified navigation hints.
+- **Stream:** `GET /conversations/stream?siteScope=site-a&actorId=editor-a&requestId=turn-1&sinceSeq=0`
+  requires the same bearer **header**. Keep credentials out of URLs. The
+  `text/event-stream` response (`Cache-Control: no-store`) replays stored events
+  and follows live changes. Each frame has `id: <seq>`, `event: <kind>` and
+  JSON `data` containing `seq`, `kind`, `payload`, `createdAt`, `requestId` and
+  `conversationId`. Reconnect with `sinceSeq` or, if omitted, `Last-Event-ID`.
+  Streams close on a terminal event, receipt expiry or timeout (default 60 s;
+  `timeoutMs` 100–180000). Disconnecting does not cancel the turn.
+- **Cancel:** `POST /conversations` with `action: "cancel"` and the same
+  `siteScope`, `actorId` and `requestId`. A pending turn is aborted and recorded
+  as `cancelled`; an already terminal turn returns `cancelled: false`. This
+  cannot undo a tool call already made.
+
+`pi_conv_stream_events` stores `status`, `tool_start`, `tool_done` and
+`text_delta` events, ending in `done`, `error` or `cancelled`. Sequences start
+at 1 for each scoped request. Payloads are limited to 4 KiB; up to 500 events
+are stored per turn, reserving the last slot for the terminal event. Treat
+`payload.delta` as provisional private text, not an authoritative answer:
+use `poll_events` or `recover` for the complete message and verified citations.
+Tool events omit arguments and results. Unlike status receipts, the event log
+can contain reply text. It expires with the receipt (`receiptTtlMs` 1000–300000)
+and is removed on conversation deletion. Neither path clears consumed keys.
+
+### Public documentation lookup
+
+The read-only public MCP client accepts up to 128 KiB for `search_docs` and
+512 KiB for `get_docs` (which can carry both text and structured copies).
+At most two documents contribute 5,000 excerpt characters **combined**. Only
+network failures and HTTP 5xx responses are described as offline. Oversized
+responses, timeouts, invalid formats, redirects and other HTTP statuses have
+separate notices. The client does not retry or follow redirects.
 
 ### Live MCP tool & navigation invariants
 
