@@ -661,7 +661,6 @@ export function setupPage(
       title: "Step 1 — Deploy your companion Worker",
       description:
         "Pi runs in its own companion Worker on your Cloudflare account, so it never affects your site's uptime or checkout and works on any EmDash site.",
-      command_line: "npx wrangler secret put PI_WORKER_TOKEN && npx wrangler deploy --config worker/wrangler.jsonc",
       actions: [
         {
           type: "link",
@@ -896,17 +895,28 @@ function renderWorkspace(
 
   const pendingCount = proposals.pending.length + proposals.unreadable;
   const selectedProvider = connection.provider;
-  const statusValue = workerUnavailable
+  const needsWorkerToken = !connection.workerBinding || connection.workerToken === "default";
+  const hasUnconfirmedTurn =
+    activeTurn !== null &&
+    !hasAnswer(activeTurn.status) &&
+    (activeTurn.status === "unconfirmed" ||
+      (activeTurn.deadlineAt !== undefined && activeTurn.deadlineAt <= Date.now()));
+  const effectiveUnavailable = workerUnavailable || hasUnconfirmedTurn;
+  const statusValue = effectiveUnavailable
     ? "Temporarily unavailable"
-    : selectedProvider
-      ? "Ready"
-      : "Connect your AI account";
-  const statusDescription = workerUnavailable
+    : needsWorkerToken
+      ? "Setup required"
+      : selectedProvider
+        ? "Ready"
+        : "Connect your AI account";
+  const statusDescription = effectiveUnavailable
     ? "Your companion Worker could not be reached. Check the connection and try again."
-    : selectedProvider
-      ? `${selectedProvider.scope === "store" ? "Shared site" : "Personal"} · ${selectedProvider.label} (${selectedProvider.authType === "oauth" ? "signed in" : "API key"})`
-      : "Open Providers to sign in or add an API key";
-  const statusTrend = workerUnavailable ? "down" : selectedProvider ? "up" : "neutral";
+    : needsWorkerToken
+      ? "Add a matching PI_WORKER_TOKEN in Collections & Connection to connect an AI account"
+      : selectedProvider
+        ? `${selectedProvider.scope === "store" ? "Shared site" : "Personal"} · ${selectedProvider.label} (${selectedProvider.authType === "oauth" ? "signed in" : "API key"})`
+        : "Open Providers to sign in or add an API key";
+  const statusTrend = effectiveUnavailable ? "down" : selectedProvider ? "up" : "neutral";
   const blocks: Block[] = [
     header(HERO_TITLE),
     context(HERO_SUBTITLE),
@@ -941,13 +951,19 @@ function renderWorkspace(
     },
   ];
 
-  if (!selectedProvider && !providerView && !workerUnavailable) {
+  if (!selectedProvider && !providerView && !effectiveUnavailable) {
     blocks.push(
-      banner(
-        "alert",
-        "Connect your AI account",
-        "Open Providers to sign in with your own AI account or connect a shared site API key.",
-      ),
+      needsWorkerToken
+        ? banner(
+            "alert",
+            "Worker token required",
+            "Pi settings are saved, but a matching PI_WORKER_TOKEN is required before you can connect an AI account.",
+          )
+        : banner(
+            "alert",
+            "Connect your AI account",
+            "Open Providers to sign in with your own AI account or connect a shared site API key.",
+          ),
     );
   }
 
@@ -1438,7 +1454,8 @@ export async function piDurableAdmin(
       enabledCollections,
     };
     nextConnection.workerBinding = randomId();
-    if (workerToken !== "default") {
+    const verifiedWorker = workerToken !== "default";
+    if (verifiedWorker) {
       if (await loadConnection(ctx, route.user?.id)) {
         return renderSetup(true, "The connection changed while saving. Reload and try again.");
       }
@@ -1480,7 +1497,9 @@ export async function piDurableAdmin(
       undefined,
       {
         type: "success",
-        message: "Worker connected. Open Providers to connect your AI account.",
+        message: verifiedWorker
+          ? "Worker connected. Open Providers to connect your AI account."
+          : "Pi settings saved — add a matching PI_WORKER_TOKEN to connect an AI account.",
       },
       undefined,
       undefined,
@@ -1986,6 +2005,7 @@ export async function piDurableAdmin(
         const visible = saved === "stored"
           ? await catchNonBudget(loadActiveTurn(scoped.ctx), updated)
           : null;
+        const turnUnavailable = result.status === "unconfirmed";
         if (visible?.turnId !== turn.turnId) {
           const blocks = answer ? await detachedReply(scoped.ctx, copyKey, answer) : undefined;
           return workspacePage(current, collections, proposals, null, isAdmin, blocks, saved === "unavailable" ? {
@@ -1994,7 +2014,7 @@ export async function piDurableAdmin(
             type: "info", message: answer
               ? "The active task changed. Copy this reply before reloading."
               : `The active task changed. ${result.reply}`,
-          });
+          }, undefined, undefined, 0, undefined, awaitingDiscoveryConfirmation, turnUnavailable);
         }
         if (answer && copyKey && replyPart(result.reply).length < result.reply.length) {
           try {
@@ -2010,7 +2030,8 @@ export async function piDurableAdmin(
           result.status === "completed"
             ? { type: "success", message: "Pi Assistant responded." }
             : { type: "info", message: result.status === "truncated" ? "The response was truncated." :
-              result.status === "interrupted" ? "Partial reply saved." : result.reply });
+              result.status === "interrupted" ? "Partial reply saved." : result.reply },
+          undefined, undefined, 0, undefined, awaitingDiscoveryConfirmation, turnUnavailable);
       });
     } finally {
       postTurn.release();

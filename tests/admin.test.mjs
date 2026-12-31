@@ -45,7 +45,18 @@ test("renders Meet Pi first-run setup with standalone Wrangler guidance, plain-E
   assert.ok(colsBlock);
   const emptyCard = colsBlock.columns[0].find(b => b.type === "empty");
   assert.ok(emptyCard);
-  assert.match(emptyCard.command_line ?? "", /wrangler deploy/);
+  assert.equal(emptyCard.command_line, undefined);
+  assert.doesNotMatch(serializedInitial, /--config worker\/wrangler\.jsonc/);
+  const deployCode = colsBlock.columns[0].find(b => b.type === "code");
+  assert.ok(deployCode);
+  assert.equal(deployCode.language, "bash");
+  assert.equal(
+    deployCode.code,
+    [
+      "git clone https://github.com/dinkuskit/pi.git && cd pi/worker",
+      "npm ci && npx wrangler secret put PI_WORKER_TOKEN && npx wrangler deploy",
+    ].join("\n"),
+  );
   assert.equal(emptyCard.actions[0].type, "link");
   assert.equal(emptyCard.actions[0].label, "Open Worker setup guide");
   assert.equal(
@@ -72,7 +83,8 @@ test("renders Meet Pi first-run setup with standalone Wrangler guidance, plain-E
   assert.ok(checkboxField);
   assert.equal(checkboxField.options.some(o => o.value === "case_studies"), true);
 
-  const connected = await admin(
+  // Saving with a blank token stores local settings only — must NOT claim "Worker connected".
+  const savedUnverified = await admin(
     route({
       type: "form_submit",
       action_id: "save_connection",
@@ -85,10 +97,38 @@ test("renders Meet Pi first-run setup with standalone Wrangler guidance, plain-E
     }),
     ctx,
   );
-  assert.doesNotThrow(() => validateBlockResponse(connected));
-  assert.equal(connected.toast?.type, "success");
-  const stats = connected.blocks.find(b => b.type === "stats");
-  assert.equal(stats?.items[0]?.value, "Connect your AI account");
+  assert.doesNotThrow(() => validateBlockResponse(savedUnverified));
+  assert.equal(savedUnverified.toast?.type, "success");
+  assert.match(savedUnverified.toast?.message ?? "", /Pi settings saved.*PI_WORKER_TOKEN/);
+  assert.doesNotMatch(savedUnverified.toast?.message ?? "", /Worker connected/i);
+  assert.equal(savedUnverified.blocks.find(b => b.type === "stats")?.items[0]?.value, "Setup required");
+
+  // Saving with a verified token confirms Worker connectivity and transitions to Connect your AI account.
+  const verifiedHost = createHost({
+    role: 50,
+    collections: [{ slug: "pages", label: "Pages" }],
+    httpFetch: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      return Response.json({ ok: true, scope: body.scope, binding: body.binding, revision: "r1", providers: [] });
+    },
+  });
+  const verified = await admin(
+    verifiedHost.route({
+      type: "form_submit",
+      action_id: "save_connection",
+      values: {
+        workerUrl: "https://pi-assistant.example.workers.dev",
+        workerToken: "verified-token-123",
+        authorityMode: "propose_with_approval",
+        enabledCollections: ["pages"],
+      },
+    }),
+    verifiedHost.ctx,
+  );
+  assert.doesNotThrow(() => validateBlockResponse(verified));
+  assert.equal(verified.toast?.type, "success");
+  assert.match(verified.toast?.message ?? "", /Worker connected/);
+  assert.equal(verified.blocks.find(b => b.type === "stats")?.items[0]?.value, "Connect your AI account");
 });
 
 test("surfaces all four plain-English capability states and hides technical details in Advanced diagnostics", async () => {
@@ -160,6 +200,34 @@ test("surfaces all four plain-English capability states and hides technical deta
   const offlinePage = await piAction(unreachableWorkspace, "pi_list");
   assert.doesNotThrow(() => validateBlockResponse(offlinePage));
   assert.equal(offlinePage.blocks.find(b => b.type === "stats")?.items[0]?.value, "Temporarily unavailable");
+
+  // 6. Temporarily unavailable when a normal Send fails with an unreachable Worker (both immediately and after reload, without retrying).
+  let sendAttempts = 0;
+  const unreachablePrompt = connectedHost(
+    { provider: testSubscription },
+    {
+      httpFetch: async () => {
+        sendAttempts += 1;
+        throw new Error("worker unreachable");
+      },
+    },
+  );
+  const failedPrompt = await ask(unreachablePrompt, "Check my draft");
+  assert.doesNotThrow(() => validateBlockResponse(failedPrompt));
+  assert.equal(failedPrompt.blocks.find(b => b.type === "stats")?.items[0]?.value, "Temporarily unavailable");
+  assert.match(JSON.stringify(failedPrompt.blocks), /Outcome unconfirmed/i);
+
+  const reloadedAfterFailure = await admin(
+    unreachablePrompt.route({ type: "page_load" }),
+    unreachablePrompt.ctx,
+  );
+  assert.doesNotThrow(() => validateBlockResponse(reloadedAfterFailure));
+  assert.equal(
+    reloadedAfterFailure.blocks.find(b => b.type === "stats")?.items[0]?.value,
+    "Temporarily unavailable",
+  );
+  assert.match(JSON.stringify(reloadedAfterFailure.blocks), /Outcome unconfirmed/i);
+  assert.equal(sendAttempts, 1);
 });
 
 test("stores steering notes locally and supports enabled editor collections", async () => {
