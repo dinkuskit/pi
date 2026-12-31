@@ -15,7 +15,7 @@ test("refuses callers below Editor role with valid Block Kit", async () => {
   assert.equal(response.blocks[1].title, "Permission denied");
 });
 
-test("renders 1-Click Deploy to Cloudflare button and dynamic collection toggles on setup", async () => {
+test("renders Meet Pi first-run setup with standalone Wrangler guidance, plain-English access modes, and dynamic collection toggles", async () => {
   const { ctx, route } = createHost({
     role: 50,
     collections: [
@@ -25,19 +25,49 @@ test("renders 1-Click Deploy to Cloudflare button and dynamic collection toggles
   });
   const initial = await admin(route({ type: "page_load" }), ctx);
   assert.doesNotThrow(() => validateBlockResponse(initial));
+
+  const serializedInitial = JSON.stringify(initial.blocks);
+  assert.match(serializedInitial, /Meet Pi — your site assistant/);
+  assert.match(
+    serializedInitial,
+    /Ask about your content, draft copy, or explore visual designs\. Nothing goes live without your approval\./,
+  );
+  assert.match(serializedInitial, /Setup required/);
+  assert.match(serializedInitial, /Any EmDash site/);
+
+  // Jargon and the broken Cloudflare Git Deploy wizard + lying 3-step table must not appear.
+  assert.doesNotMatch(
+    serializedInitial,
+    /Awaiting Worker|Pi Durable \+ SQLite|@earendil-works\/pi-durable on Cloudflare DO|WAITING_FOR_HUMAN|Starting Authority Mode|deploy\.workers\.cloudflare\.com|Set up application|Worker → Domains tab|Toggle Production \*\.workers\.dev ON/,
+  );
+
   const colsBlock = initial.blocks.find(b => b.type === "columns");
   assert.ok(colsBlock);
   const emptyCard = colsBlock.columns[0].find(b => b.type === "empty");
   assert.ok(emptyCard);
+  assert.match(emptyCard.command_line ?? "", /wrangler deploy/);
   assert.equal(emptyCard.actions[0].type, "link");
-  assert.equal(emptyCard.actions[0].label, "1-Click Deploy Pi Worker to Cloudflare");
+  assert.equal(emptyCard.actions[0].label, "Open Worker setup guide");
   assert.equal(
     emptyCard.actions[0].target.url,
-    "https://deploy.workers.cloudflare.com/?url=https://github.com/dinkuskit/pi/tree/main/worker",
+    "https://github.com/dinkuskit/pi/blob/main/worker/README.md",
   );
+  const diagnostics = colsBlock.columns[0].find(b => b.type === "accordion");
+  assert.ok(diagnostics);
+  assert.equal(diagnostics.label, "Advanced diagnostics");
+  assert.equal(diagnostics.default_open, false);
 
   const form = colsBlock.columns[1].find(b => b.type === "form" && b.block_id === "pi-connect-form");
   assert.ok(form);
+  assert.ok(form.fields.find(f => f.action_id === "workerUrl"));
+  assert.ok(form.fields.find(f => f.action_id === "workerToken"));
+  const authorityField = form.fields.find(f => f.action_id === "authorityMode");
+  assert.ok(authorityField);
+  assert.equal(authorityField.label, "Access mode");
+  assert.deepEqual(authorityField.options, [
+    { label: "Read only (inspect and answer)", value: "read_only" },
+    { label: "Suggest changes (always requires your approval)", value: "propose_with_approval" },
+  ]);
   const checkboxField = form.fields.find(f => f.action_id === "enabledCollections");
   assert.ok(checkboxField);
   assert.equal(checkboxField.options.some(o => o.value === "case_studies"), true);
@@ -57,6 +87,79 @@ test("renders 1-Click Deploy to Cloudflare button and dynamic collection toggles
   );
   assert.doesNotThrow(() => validateBlockResponse(connected));
   assert.equal(connected.toast?.type, "success");
+  const stats = connected.blocks.find(b => b.type === "stats");
+  assert.equal(stats?.items[0]?.value, "Connect your AI account");
+});
+
+test("surfaces all four plain-English capability states and hides technical details in Advanced diagnostics", async () => {
+  // 1. Setup required (non-admin and admin) with zero jargon or broken deploy link.
+  for (const role of [40, 50]) {
+    const bare = createHost({ role, collections: [{ slug: "articles", label: "Articles" }] });
+    const page = await admin(bare.route({ type: "page_load" }), bare.ctx);
+    assert.doesNotThrow(() => validateBlockResponse(page));
+    const stats = page.blocks.find(b => b.type === "stats");
+    assert.equal(stats?.items[0]?.value, "Setup required");
+    assert.doesNotMatch(
+      JSON.stringify(page.blocks),
+      /Awaiting Worker|WAITING_FOR_HUMAN|deploy\.workers\.cloudflare\.com/,
+    );
+  }
+
+  // 2. Temporarily unavailable when Worker verification fails during setup.
+  const unreachableSetup = createHost({
+    role: 50,
+    httpFetch: async () => {
+      throw new Error("network unreachable");
+    },
+  });
+  const failedSetup = await admin(
+    unreachableSetup.route({
+      type: "form_submit",
+      action_id: "save_connection",
+      values: {
+        workerUrl: "https://unreachable.example.workers.dev",
+        workerToken: "secret-token",
+        authorityMode: "read_only",
+      },
+    }),
+    unreachableSetup.ctx,
+  );
+  assert.doesNotThrow(() => validateBlockResponse(failedSetup));
+  assert.equal(failedSetup.blocks.find(b => b.type === "stats")?.items[0]?.value, "Temporarily unavailable");
+
+  // 3. Connect your AI account when Worker is connected but no provider is selected yet.
+  const noProviderHost = connectedHost();
+  const awaitingAccount = await admin(noProviderHost.route({ type: "page_load" }), noProviderHost.ctx);
+  assert.doesNotThrow(() => validateBlockResponse(awaitingAccount));
+  assert.equal(awaitingAccount.blocks.find(b => b.type === "stats")?.items[0]?.value, "Connect your AI account");
+  assert.doesNotMatch(
+    JSON.stringify(awaitingAccount.blocks),
+    /Awaiting Worker|WAITING_FOR_HUMAN|deploy\.workers\.cloudflare\.com/,
+  );
+
+  // 4. Ready when Worker and AI account are connected, with diagnostics collapsed in Settings.
+  const readyHost = connectedHost({ provider: testSubscription });
+  const readyPage = await admin(readyHost.route({ type: "page_load" }), readyHost.ctx);
+  assert.doesNotThrow(() => validateBlockResponse(readyPage));
+  assert.equal(readyPage.blocks.find(b => b.type === "stats")?.items[0]?.value, "Ready");
+  const settingsRight = readyPage.blocks.find(b => b.type === "tab").panels[3].blocks[0].columns[1];
+  const settingsDiag = settingsRight.find(b => b.type === "accordion");
+  assert.ok(settingsDiag);
+  assert.equal(settingsDiag.label, "Advanced diagnostics");
+  assert.equal(settingsDiag.default_open, false);
+
+  // 5. Temporarily unavailable when connected Worker becomes unreachable during provider check.
+  const unreachableWorkspace = connectedHost(
+    { provider: testSubscription },
+    {
+      httpFetch: async () => {
+        throw new Error("worker offline");
+      },
+    },
+  );
+  const offlinePage = await piAction(unreachableWorkspace, "pi_list");
+  assert.doesNotThrow(() => validateBlockResponse(offlinePage));
+  assert.equal(offlinePage.blocks.find(b => b.type === "stats")?.items[0]?.value, "Temporarily unavailable");
 });
 
 test("stores steering notes locally and supports enabled editor collections", async () => {

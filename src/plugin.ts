@@ -2,10 +2,10 @@ import type { SandboxedPlugin } from "emdash/plugin";
 import { piDurableAdmin, piDurableEditorPanel, suggestHeadline } from "./admin.js";
 
 /**
- * DinkusKit Pi Registry plugin for any EmDash CMS site: bolts a
- * companion Cloudflare Worker + Durable Object (@earendil-works/pi-durable)
- * next to the site with a 1-click Cloudflare deploy button, BYO Pi model
- * subscriptions, mid-task steering, and configurable content editor panels.
+ * DinkusKit Pi Registry plugin for any EmDash CMS site (blogs, magazines,
+ * portfolios, docs, or stores): connects a site to a standalone companion
+ * Cloudflare Worker + Durable Object with BYO AI subscriptions, approval-gated
+ * suggestions, and configurable content editor panels.
  */
 const plugin: SandboxedPlugin = {
   routes: {

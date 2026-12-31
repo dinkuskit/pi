@@ -1,6 +1,6 @@
 # DinkusKit Pi
 
-Review suggested edits or ask for a better headline in [EmDash](https://github.com/emdash-cms/emdash).
+Meet Pi — your site assistant for any [EmDash](https://github.com/emdash-cms/emdash) CMS site (blogs, magazines, portfolios, docs, or stores). Ask about your content, draft copy, or explore visual designs. Nothing goes live without your approval.
 Pi is experimental. You can use it without a store, Workspace or Canvas.
 
 ## Get Pi
@@ -10,10 +10,12 @@ In EmDash **Plugins**, an administrator can install **DinkusKit Pi**
 covers installation, a first headline and a local test with a simulated reply.
 
 - **Review proposals** with the plugin alone. The shared queue works without a model.
-- **Ask Pi for wording** after an administrator connects a dedicated
+- **Ask Pi for wording** after an administrator deploys a dedicated companion
   [Cloudflare Worker](https://github.com/dinkuskit/pi/blob/main/worker/README.md)
-  and you [select a provider and model](https://github.com/dinkuskit/pi/blob/main/docs/guide.md#connect-a-provider).
-  The Worker stores provider credentials. Your provider may charge for requests.
+  with Wrangler (`npx wrangler secret put PI_WORKER_TOKEN && npx wrangler deploy` inside `worker/`),
+  connects it on the **Pi Assistant** page, and you
+  [connect your AI account](https://github.com/dinkuskit/pi/blob/main/docs/guide.md#connect-a-provider).
+  The companion Worker runs separately on your Cloudflare account so it never affects your site's uptime or checkout. It stores provider credentials, and your provider may charge for requests.
 
 Pin both `emdash` and `@emdash-cms/cloudflare` to **1.8.0** and keep the
 [30-subrequest sandbox limit](https://github.com/dinkuskit/pi/blob/main/docs/guide.md#host-requirements).

@@ -29,8 +29,14 @@ import {
 const EDITOR = 40;
 const ADMIN = 50;
 
-export const ONE_CLICK_DEPLOY_URL =
-  "https://deploy.workers.cloudflare.com/?url=https://github.com/dinkuskit/pi/tree/main/worker";
+export const WORKER_SETUP_DOCS_URL =
+  "https://github.com/dinkuskit/pi/blob/main/worker/README.md";
+
+const HERO_TITLE = "Meet Pi — your site assistant";
+const HERO_SUBTITLE =
+  "Ask about your content, draft copy, or explore visual designs. Nothing goes live without your approval.";
+const ACCESS_MODE_READ_ONLY = "Read only (inspect and answer)";
+const ACCESS_MODE_SUGGEST = "Suggest changes (always requires your approval)";
 
 const NO_MODEL = "Select a Pi model";
 
@@ -597,31 +603,43 @@ export function setupPage(
   discoveryStatus: CollectionDiscovery["status"] = collections.length > 0 ? "ok" : "empty",
   discoveryToken?: string,
   awaitingConfirmation = false,
+  workerUnavailable = false,
 ): BlockResponse {
-  const blocks: Block[] = [header("Pi Assistant")];
+  const blocks: Block[] = [
+    header(HERO_TITLE),
+    context(HERO_SUBTITLE),
+  ];
 
   if (failure) {
-    blocks.push(banner("error", "Could not save Pi connection", failure));
+    blocks.push(
+      banner(
+        "error",
+        workerUnavailable ? "Worker temporarily unavailable" : "Could not save Pi connection",
+        failure,
+      ),
+    );
   }
 
   blocks.push({
     type: "stats",
     items: [
       {
-        label: "Connection Status",
-        value: "Awaiting Worker",
-        description: "Deploy companion Worker in 1 click",
-        trend: "neutral",
+        label: "Status",
+        value: workerUnavailable ? "Temporarily unavailable" : "Setup required",
+        description: workerUnavailable
+          ? "Your companion Worker could not be reached. Check the URL and token."
+          : "Deploy and connect a companion Worker to get started",
+        trend: workerUnavailable ? "down" : "neutral",
       },
       {
-        label: "Durable Runtime",
-        value: "Pi Durable + SQLite",
-        description: "@earendil-works/pi-durable on Cloudflare DO",
+        label: "Works with",
+        value: "Any EmDash site",
+        description: "Blogs, magazines, portfolios, docs, or stores",
       },
       {
-        label: "Safety Posture",
-        value: "Approval Gated",
-        description: "WAITING_FOR_HUMAN cards before edits",
+        label: "Safety",
+        value: "Approval required",
+        description: "Nothing changes or publishes without your review",
         trend: "up",
       },
     ],
@@ -630,7 +648,7 @@ export function setupPage(
   if (!isAdmin) {
     blocks.push(
       context(
-        "Ask an Administrator of this site to deploy and connect the Pi Worker on this page.",
+        "Ask a site Administrator to deploy and connect Pi's companion Worker on this page.",
       ),
     );
     return { blocks };
@@ -640,48 +658,56 @@ export function setupPage(
     {
       type: "empty",
       size: "base",
-      title: "Step 1 — Deploy Companion Worker",
+      title: "Step 1 — Deploy your companion Worker",
       description:
-        "Creates a private Git repo and deploys the serverless Pi Durable SQLite Durable Object to your Cloudflare account.",
+        "Pi runs in its own companion Worker on your Cloudflare account, so it never affects your site's uptime or checkout and works on any EmDash site.",
+      command_line: "npx wrangler secret put PI_WORKER_TOKEN && npx wrangler deploy --config worker/wrangler.jsonc",
       actions: [
         {
           type: "link",
-          label: "1-Click Deploy Pi Worker to Cloudflare",
-          target: { kind: "external", url: ONE_CLICK_DEPLOY_URL },
+          label: "Open Worker setup guide",
+          target: { kind: "external", url: WORKER_SETUP_DOCS_URL },
           appearance: "primary",
         },
       ],
     },
     {
-      type: "table",
-      page_action_id: "setup_steps_noop",
-      columns: [
-        { key: "step", label: "Step", format: "badge" },
-        { key: "screen", label: "Cloudflare Screen" },
-        { key: "action", label: "What to Do", format: "code" },
-      ],
-      rows: [
-        {
-          step: "1. Deploy",
-          screen: "Set up application",
-          action: "Configure the PI_WORKER_TOKEN secret",
-        },
-        {
-          step: "2. Enable URL",
-          screen: "Worker → Domains tab",
-          action: "Toggle Production *.workers.dev ON",
-        },
-        {
-          step: "3. Connect",
-          screen: "EmDash (right column)",
-          action: "Paste https://...workers.dev URL",
-        },
+      type: "code",
+      language: "bash",
+      code: [
+        "git clone https://github.com/dinkuskit/pi.git && cd pi/worker",
+        "npm ci && npx wrangler secret put PI_WORKER_TOKEN && npx wrangler deploy",
+      ].join("\n"),
+    },
+    context(
+      "After Wrangler finishes, paste the deployed https://...workers.dev URL and your PI_WORKER_TOKEN into Step 2.",
+    ),
+    {
+      type: "accordion",
+      label: "Advanced diagnostics",
+      default_open: false,
+      blocks: [
+        fields(
+          ["Status", workerUnavailable ? "Temporarily unavailable" : "Setup required"],
+          [
+            "Collection discovery",
+            discoveryStatus === "ok"
+              ? `${collections.length} collection(s) detected`
+              : discoveryStatus === "empty"
+                ? "No collections found yet"
+                : "Unavailable",
+          ],
+          ["Default access", ACCESS_MODE_READ_ONLY],
+        ),
+        context(
+          "For same-account workers.dev URLs, check that the calling EmDash host enables global_fetch_strictly_public or use a custom domain on your Worker.",
+        ),
       ],
     },
   ];
 
   const rightColumn: Block[] = [
-    header("Step 2 — Connect Worker"),
+    header("Step 2 — Connect your Worker"),
     ...(discoveryStatus !== "ok"
       ? [
           context(
@@ -708,23 +734,26 @@ export function setupPage(
           placeholder: "https://dinkus-pi-worker.your-subdomain.workers.dev",
         },
         {
+          type: "secret_input",
+          action_id: "workerToken",
+          label: "Worker token",
+          placeholder: "Paste the PI_WORKER_TOKEN you set in Wrangler",
+        },
+        {
           type: "select",
           action_id: "authorityMode",
-          label: "Starting Authority Mode",
+          label: "Access mode",
           initial_value: "read_only",
           options: [
-            { label: "Read-only (inspect & answer only)", value: "read_only" },
-            {
-              label: "Propose with WAITING_FOR_HUMAN approval cards",
-              value: "propose_with_approval",
-            },
+            { label: ACCESS_MODE_READ_ONLY, value: "read_only" },
+            { label: ACCESS_MODE_SUGGEST, value: "propose_with_approval" },
           ],
         },
         ...(discoveryStatus === "ok"
           ? [{
               type: "checkbox" as const,
               action_id: "enabledCollections",
-              label: "Enable Editor Side-Panel on Collections",
+              label: "Enable Pi in the editor for collections (optional)",
               initial_value: awaitingConfirmation ? [] : collections.map(col => col.slug),
               options: collections.map(col => ({
                 label: `${col.label} (${col.slug})`,
@@ -732,15 +761,9 @@ export function setupPage(
               })),
             }]
           : []),
-        {
-          type: "secret_input",
-          action_id: "workerToken",
-          label: "Worker token (required for Pi sign-in)",
-          placeholder: "Match PI_WORKER_TOKEN in your Worker",
-        },
       ],
       submit: {
-        label: "Save Pi connection",
+        label: "Connect Worker",
         action_id: discoveryStatus === "ok" && discoveryToken ? `save_connection.${discoveryToken}` : "save_connection",
       },
     },
@@ -861,6 +884,7 @@ function renderWorkspace(
   discoveryStatus: CollectionDiscovery["status"] = collections.length > 0 ? "ok" : "empty",
   discoveryToken?: string,
   awaitingConfirmation = false,
+  workerUnavailable = false,
 ): BlockResponse {
   const modelLabel = connection.provider ? connection.model : NO_MODEL;
   let workerHost = connection.workerUrl;
@@ -872,24 +896,36 @@ function renderWorkspace(
 
   const pendingCount = proposals.pending.length + proposals.unreadable;
   const selectedProvider = connection.provider;
+  const statusValue = workerUnavailable
+    ? "Temporarily unavailable"
+    : selectedProvider
+      ? "Ready"
+      : "Connect your AI account";
+  const statusDescription = workerUnavailable
+    ? "Your companion Worker could not be reached. Check the connection and try again."
+    : selectedProvider
+      ? `${selectedProvider.scope === "store" ? "Shared site" : "Personal"} · ${selectedProvider.label} (${selectedProvider.authType === "oauth" ? "signed in" : "API key"})`
+      : "Open Providers to sign in or add an API key";
+  const statusTrend = workerUnavailable ? "down" : selectedProvider ? "up" : "neutral";
   const blocks: Block[] = [
-    header("Pi Assistant"),
+    header(HERO_TITLE),
+    context(HERO_SUBTITLE),
     {
       type: "stats",
       items: [
         {
-          label: "Provider",
-          value: selectedProvider ? `${selectedProvider.scope === "store" ? "Store" : "Personal"} · ${selectedProvider.label}` : "No provider selected",
-          description: selectedProvider
-            ? `Saved via ${selectedProvider.authType === "oauth" ? "provider sign-in" : "API key"}`
-            : "Open 'Providers' tab to sign in",
-          trend: selectedProvider ? "up" : "down",
+          label: "Status",
+          value: statusValue,
+          description: statusDescription,
+          trend: statusTrend,
         },
         {
-          label: "Pi model",
-          value: modelLabel,
-          description: workerHost,
-          trend: "up",
+          label: "AI model",
+          value: selectedProvider ? modelLabel : "Not selected yet",
+          description: selectedProvider
+            ? "Active model for your prompts"
+            : "Choose a model after signing in",
+          trend: selectedProvider ? "up" : "neutral",
         },
         {
           label: "Approval Queue",
@@ -905,12 +941,12 @@ function renderWorkspace(
     },
   ];
 
-  if (!selectedProvider && !providerView) {
+  if (!selectedProvider && !providerView && !workerUnavailable) {
     blocks.push(
       banner(
         "alert",
-        "Connect a provider",
-        "Open Providers to choose your own connection or store API access.",
+        "Connect your AI account",
+        "Open Providers to sign in with your own AI account or connect a shared site API key.",
       ),
     );
   }
@@ -1027,7 +1063,7 @@ function renderWorkspace(
       size: "base",
       title: "No Pending Approval Cards",
       description:
-        "When Pi Assistant proposes content edits or site actions, WAITING_FOR_HUMAN cards appear here for review.",
+        "When Pi suggests content edits or site actions, review cards appear here for your approval before anything changes.",
     });
   } else {
     approvalBlocks.push(
@@ -1176,18 +1212,37 @@ function renderWorkspace(
             ],
             [
               fields(
-                ["Worker Endpoint", connection.workerUrl],
+                ["Status", statusValue],
                 [
-                  "Provider status",
-                  selectedProvider ? `Signed in (${selectedProvider.label})` : "Not signed in yet",
+                  "AI account",
+                  selectedProvider ? `Connected (${selectedProvider.label})` : "Not connected yet",
                 ],
                 [
-                  "Authority Mode",
+                  "Access mode",
                   connection.authorityMode === "read_only"
-                    ? "Read-only"
-                    : "Propose with WAITING_FOR_HUMAN cards",
+                    ? ACCESS_MODE_READ_ONLY
+                    : ACCESS_MODE_SUGGEST,
                 ],
               ),
+              {
+                type: "accordion",
+                label: "Advanced diagnostics",
+                default_open: false,
+                blocks: [
+                  fields(
+                    ["Worker URL", connection.workerUrl],
+                    ["Worker host", workerHost],
+                    [
+                      "Collection discovery",
+                      discoveryStatus === "ok"
+                        ? `${collections.length} collection(s) detected`
+                        : discoveryStatus === "empty"
+                          ? "No collections found yet"
+                          : "Unavailable",
+                    ],
+                  ),
+                ],
+              },
               {
                 type: "actions",
                 elements: [
@@ -1292,8 +1347,13 @@ export async function piDurableAdmin(
   const discoveryToken = discoveryStatus === "ok"
     ? await computeDiscoveryToken(collections)
     : undefined;
-  const renderSetup = (adminFlag: boolean, failure?: string, confirm = awaitingDiscoveryConfirmation) =>
-    setupPage(adminFlag, collections, failure, discoveryStatus, discoveryToken, confirm);
+  const renderSetup = (
+    adminFlag: boolean,
+    failure?: string,
+    confirm = awaitingDiscoveryConfirmation,
+    workerUnavailable = false,
+  ) =>
+    setupPage(adminFlag, collections, failure, discoveryStatus, discoveryToken, confirm, workerUnavailable);
   const workspacePage = (
     conn: PiDurableConnection,
     cols: Array<{ slug: string; label: string }>,
@@ -1307,7 +1367,8 @@ export async function piDurableAdmin(
     replyOffset = 0,
     savedCopyId?: string,
     confirm = awaitingDiscoveryConfirmation,
-  ) => renderWorkspace(editor, conn, cols, props, turn, adminFlag, replyBlocks, toast, providerView, defaultTab, replyOffset, savedCopyId, discoveryStatus, discoveryToken, confirm);
+    workerUnavailable = false,
+  ) => renderWorkspace(editor, conn, cols, props, turn, adminFlag, replyBlocks, toast, providerView, defaultTab, replyOffset, savedCopyId, discoveryStatus, discoveryToken, confirm, workerUnavailable);
   const isAdmin = role >= ADMIN;
   const event = parseInteraction(route.input);
   if (!event) {
@@ -1386,7 +1447,12 @@ export async function piDurableAdmin(
         if (!Array.isArray(check.providers)) throw new Error("Incompatible Worker");
       } catch (error) {
         rethrowIfBudgetExhausted(error);
-        return renderSetup(true, "Could not verify the Worker. Check the URL and token. For same-account workers.dev addresses, check the EmDash host’s global_fetch_strictly_public setting.");
+        return renderSetup(
+          true,
+          "Could not verify the Worker. Check the URL and token. For same-account workers.dev addresses, check the EmDash host’s global_fetch_strictly_public setting.",
+          awaitingDiscoveryConfirmation,
+          true,
+        );
       }
     }
     // This form is for first setup only. Recheck on every CAS retry so
@@ -1414,7 +1480,7 @@ export async function piDurableAdmin(
       undefined,
       {
         type: "success",
-        message: "Worker settings saved. Open Providers to connect an account.",
+        message: "Worker connected. Open Providers to connect your AI account.",
       },
       undefined,
       undefined,
@@ -1591,8 +1657,9 @@ export async function piDurableAdmin(
   const activeTurn = asking ? null : await loadActiveTurn(ctx);
   if (isAdmin && route.user?.id && event.type === "form_submit" && event.action_id.startsWith("worker_token_")) {
     const token = cleanText(event.values.workerToken, 300);
-    const failure = () => workspacePage(connection, collections, proposals, activeTurn, isAdmin,
-      undefined, { type: "error", message: "Could not verify the new Worker token. Reload and check the settings." });
+    const failure = (workerUnavailable = false) => workspacePage(connection, collections, proposals, activeTurn, isAdmin,
+      undefined, { type: "error", message: "Could not verify the new Worker token. Reload and check the settings." },
+      undefined, undefined, 0, undefined, awaitingDiscoveryConfirmation, workerUnavailable);
     if (!token || event.action_id !== "worker_token_" + (connection.workerBinding ?? "legacy")) return failure();
     const next = { ...connection, workerToken: token, workerBinding: randomId(),
       credentialBinding: connection.credentialBinding ?? connection.workerBinding };
@@ -1608,13 +1675,13 @@ export async function piDurableAdmin(
         { type: "success", message: "Worker token updated." });
     } catch (error) {
       rethrowIfBudgetExhausted(error);
-      return failure();
+      return failure(true);
     }
   }
   if ((event.type === "block_action" || event.type === "form_submit") && event.action_id.startsWith("pi_")) {
     const actor = route.user?.id;
-    const failure = (message: string) => workspacePage(connection, collections, proposals, activeTurn, isAdmin,
-      undefined, { type: "error", message }, undefined, 1);
+    const failure = (message: string, workerUnavailable = false) => workspacePage(connection, collections, proposals, activeTurn, isAdmin,
+      undefined, { type: "error", message }, undefined, 1, 0, undefined, awaitingDiscoveryConfirmation, workerUnavailable);
     if (!actor) return failure("Sign in before connecting a provider.");
     if (event.type === "form_submit" && /^pi_(store_)?key\./.test(event.action_id) &&
         !cleanText(event.values.secret, 4096)) {
@@ -1668,7 +1735,10 @@ export async function piDurableAdmin(
         selection === undefined && event.action_id !== "pi_store_logout" ? undefined : { type: "success", message }, view, 1);
     } catch (error) {
       rethrowIfBudgetExhausted(error);
-      return failure("Could not confirm the provider. Reopen Providers and check your Worker connection.");
+      const isFormValidation =
+        error instanceof Error &&
+        /^(Changed|Invalid store action|Select a provider|Invalid action|Change model again|Expired prompt|Catalog changed|Incomplete response|Sign-out not confirmed)$/.test(error.message);
+      return failure("Could not confirm the provider. Reopen Providers and check your Worker connection.", !isFormValidation);
     }
   }
 
@@ -2129,7 +2199,7 @@ async function checkAskPiTitleEligibility(
     return { ok: false, message: "Only Editors and Administrators can use Pi Assistant." };
   }
   if (connection.authorityMode !== "propose_with_approval") {
-    return { ok: false, message: "Draft patch proposals require Propose with WAITING_FOR_HUMAN approval cards authority mode." };
+    return { ok: false, message: `Draft patch proposals require "${ACCESS_MODE_SUGGEST}" access mode.` };
   }
   if (!connection.enabledCollections.includes(collection)) {
     return { ok: false, message: `Pi Assistant collaboration is currently disabled for the "${collection}" collection.` };
@@ -2185,7 +2255,7 @@ async function renderEntryPanel(
   if (extra) blocks.push(...extra);
   if (!canProposeDraft) {
     blocks.push(
-      context("Site authority is Read-only. Draft patch proposals require an Administrator to enable Propose with WAITING_FOR_HUMAN approval cards."),
+      context(`Site access is Read only. Draft patch proposals require an Administrator to enable "${ACCESS_MODE_SUGGEST}".`),
     );
   }
   const proposals = entryProposalBlocks(collection, entryId, locale, queue, canProposeDraft);
@@ -2470,8 +2540,8 @@ export async function piDurableEditorPanel(
       blocks: [
         banner(
           "default",
-          "Pi not connected",
-          "Open the Pi Assistant page in the sidebar to deploy and connect your Worker first.",
+          "Setup required",
+          "Open the Pi Assistant page in the sidebar to deploy and connect your companion Worker first.",
         ),
       ],
     };
@@ -2484,7 +2554,7 @@ export async function piDurableEditorPanel(
   const entryId = ui?.entry?.id ?? "current";
   const entryLocale = typeof ui?.entry?.locale === "string" ? ui.entry.locale : "";
   const canProposeDraft = connection.authorityMode === "propose_with_approval";
-  const readOnlyError = "Draft patch proposals require Propose with WAITING_FOR_HUMAN approval cards authority mode.";
+  const readOnlyError = `Draft patch proposals require "${ACCESS_MODE_SUGGEST}" access mode.`;
 
   if (!collection) {
     return {

@@ -1,9 +1,22 @@
 # Companion Cloudflare Worker
 
-Deploy one Worker per store. Set a unique, private `PI_WORKER_TOKEN`
-and configure the matching value in EmDash. Use a value without surrounding
-whitespace. Keep the SQLite object binding and the checked-in Node
-compatibility flag. No local CLI or terminal is needed.
+Deploy one companion Worker per EmDash site (blogs, magazines, portfolios,
+docs, or stores). It runs in its own Cloudflare Worker on your account so it
+never affects your site's uptime or checkout.
+
+## Quick deploy with Wrangler
+
+```sh
+git clone https://github.com/dinkuskit/pi.git && cd pi/worker
+npm ci
+npx wrangler secret put PI_WORKER_TOKEN
+npx wrangler deploy
+```
+
+Set a unique, private `PI_WORKER_TOKEN` (no surrounding whitespace) and paste
+the deployed `https://...workers.dev` URL and matching token into the
+**Pi Assistant** setup page in EmDash. Keep the SQLite Durable Object binding
+and the checked-in `nodejs_compat` flag.
 
 Every request requires `Authorization: Bearer <PI_WORKER_TOKEN>`.
 An absent, blank or placeholder (`default`) configuration returns `401`,
