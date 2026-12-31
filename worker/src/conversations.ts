@@ -525,6 +525,13 @@ export class ConversationsManager {
 
   private ensureSchema(): void {
     if (this.schemaReady) return;
+    // Both state tables, their indexes and the new event log must upgrade as
+    // one unit. A failed migration leaves the old schema ready for a retry.
+    this.ctx.storage.transactionSync(() => this.initializeSchema());
+    this.schemaReady = true;
+  }
+
+  private initializeSchema(): void {
     this.exec(`
       CREATE TABLE IF NOT EXISTS pi_conv_conversations (
         conversation_id TEXT PRIMARY KEY,
@@ -639,16 +646,10 @@ export class ConversationsManager {
         updated_at INTEGER NOT NULL
       )
     `);
-    this.schemaReady = true;
   }
 
-  private atomic<T>(operation: () => T): T {
-    const { storage } = this.ctx;
-    return typeof storage.transactionSync === "function" ? storage.transactionSync(operation) : operation();
-  }
-
-  // SQLite cannot extend a CHECK constraint in place. Replace the original
-  // table atomically, keeping every consumed key; ensureSchema rebuilds indexes.
+  // SQLite cannot extend a CHECK constraint in place. Copy every column,
+  // including consumed keys, before swapping tables inside the schema transaction.
   private ensureStateTable(
     table: "pi_conv_receipts" | "pi_conv_consumed_requests",
     schema: string,
@@ -657,14 +658,14 @@ export class ConversationsManager {
     const ddl = this.exec("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", table)[0]?.sql;
     if (!ddl) {
       this.exec(`CREATE TABLE ${table} (${schema})`);
-    } else if (typeof ddl === "string" && /CHECK/i.test(ddl) && !ddl.includes("'cancelled'")) {
-      this.atomic(() => {
-        this.exec(`CREATE TABLE ${table}_v2 (${schema})`);
-        this.exec(`INSERT INTO ${table}_v2 (${columns}) SELECT ${columns} FROM ${table}`);
-        this.exec(`DROP TABLE ${table}`);
-        this.exec(`ALTER TABLE ${table}_v2 RENAME TO ${table}`);
-      });
+      return;
     }
+    const states = typeof ddl === "string" && /CHECK\s*\(\s*state\s+IN\s*\(([^)]*)\)/i.exec(ddl)?.[1];
+    if (!states || states.includes("'cancelled'")) return;
+    this.exec(`CREATE TABLE ${table}_v2 (${schema})`);
+    this.exec(`INSERT INTO ${table}_v2 (${columns}) SELECT ${columns} FROM ${table}`);
+    this.exec(`DROP TABLE ${table}`);
+    this.exec(`ALTER TABLE ${table}_v2 RENAME TO ${table}`);
   }
 
   private enqueue<T>(operation: () => Promise<T>): Promise<T> {
@@ -2321,7 +2322,7 @@ export class ConversationsManager {
       receiptKey, requestId, conversationId, siteScope: identity.siteScope, actorId: identity.actorId,
       expiresAt, controller: new AbortController(), cancelled: false, closing: false,
     };
-    this.atomic(() => {
+    this.ctx.storage.transactionSync(() => {
       // Persist short-lived status receipt AND durable consumed-request marker
       // BEFORE crossing model or tool boundary. Contains ZERO prompt, draft, or
       // reply text.
@@ -2605,7 +2606,7 @@ export class ConversationsManager {
       const completedAt = this.now();
       const assistantMessageId = `msg_${crypto.randomUUID().replaceAll("-", "")}`;
 
-      this.atomic(() => {
+      this.ctx.storage.transactionSync(() => {
         if (!userMessagePersisted) this.insertUserMessage(inFlightTurn, prompt, createdAt);
         this.exec(
           `INSERT INTO pi_conv_messages
@@ -2719,7 +2720,7 @@ export class ConversationsManager {
     state: "uncertain" | "failed" | "cancelled",
     errorCode: string,
   ): RecoveryReceiptView | undefined {
-    return this.atomic(() => {
+    return this.ctx.storage.transactionSync(() => {
       const rows = this.exec(
         `UPDATE pi_conv_receipts SET state = ?, error_code = ?, updated_at = ?
          WHERE receipt_key = ? AND state = 'pending' RETURNING *`,

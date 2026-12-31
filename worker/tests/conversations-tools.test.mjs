@@ -420,7 +420,7 @@ function createDynamicMultiPluginSite({ allowedSite = SITE_A } = {}) {
   return { state, adapter };
 }
 
-function createHarnessTestEnv(t, { site, nowFn, docsFetch, onAfterPendingReceipt } = {}) {
+function createHarnessTestEnv(t, { site, nowFn, docsFetch, onAfterPendingReceipt, seed } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "pi-conv-test-"));
   const dbPath = join(dir, "do.sqlite");
   let clock = 1_700_000_000_000;
@@ -470,6 +470,7 @@ function createHarnessTestEnv(t, { site, nowFn, docsFetch, onAfterPendingReceipt
     return manager;
   }
 
+  seed?.(activeStore.db, now());
   openManager();
 
   t.after(async () => {
@@ -2060,7 +2061,7 @@ test("only the owner can observe or cancel a running turn; queued cancellation n
   assert.equal(env.requests.length, 1);
 });
 
-test("restart reconciles an async snapshot once, including pre-cancellation CHECK constraints", async t => {
+test("restart reconciles an async snapshot once", async t => {
   const env = createHarnessTestEnv(t);
   const { request, send, poll } = await asyncTurn(env);
   const snapshot = join(env.dir, "async-snapshot.sqlite");
@@ -2069,11 +2070,6 @@ test("restart reconciles an async snapshot once, including pre-cancellation CHEC
   assert.equal((await env.call(send)).status, 202);
   await Promise.all(env.background);
   await env.restart(snapshot);
-  for (const table of ["pi_conv_receipts", "pi_conv_consumed_requests"]) {
-    const { sql } = env.db.prepare("SELECT sql FROM sqlite_master WHERE name = ?").get(table);
-    env.db.exec(`ALTER TABLE ${table} RENAME TO old; ${sql.replace(", 'cancelled'", "")};
-      INSERT INTO ${table} SELECT * FROM old; DROP TABLE old;`);
-  }
   const result = await poll();
   assert.equal(result.state, "uncertain");
   assert.equal(result.done, true);
@@ -2173,4 +2169,170 @@ test("concurrent synchronous duplicates wait for one completed reply", async t =
   assert.deepEqual(responses.map(r => r.json.message.content), ["One answer", "One answer"]);
   assert.equal(env.requests.length, 1);
   assert.equal(env.background.length, 0);
+});
+
+// Frozen pre-streaming layout, independent of the manager's current DDL.
+const legacyOwner = { siteScope: SITE_A, actorId: EDITOR_A };
+const legacyConversation = "conv_00000000000000000000000000000042";
+function seedLegacyConversations(db, now) {
+  db.exec(`
+    CREATE TABLE pi_conv_conversations (
+      conversation_id TEXT PRIMARY KEY, harness_conversation_id INTEGER NOT NULL,
+      site_scope TEXT NOT NULL, actor_id TEXT NOT NULL, title TEXT NOT NULL,
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX pi_conv_conversations_owner_idx ON pi_conv_conversations (site_scope, actor_id, updated_at DESC);
+    CREATE TABLE pi_conv_messages (
+      message_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, site_scope TEXT NOT NULL,
+      actor_id TEXT NOT NULL, request_id TEXT, role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+      content TEXT NOT NULL, navigation_json TEXT, fallbacks_json TEXT, tool_calls_json TEXT,
+      model TEXT, created_at INTEGER NOT NULL
+    );
+    CREATE INDEX pi_conv_messages_conv_idx ON pi_conv_messages (conversation_id, site_scope, actor_id);
+    CREATE INDEX pi_conv_messages_req_idx ON pi_conv_messages (site_scope, actor_id, conversation_id, request_id);
+    CREATE TABLE pi_conv_receipts (
+      receipt_key TEXT PRIMARY KEY, request_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
+      site_scope TEXT NOT NULL, actor_id TEXT NOT NULL,
+      state TEXT NOT NULL CHECK (state IN ('pending', 'completed', 'failed', 'uncertain')),
+      error_code TEXT, assistant_message_id TEXT, created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+    );
+    CREATE INDEX pi_conv_receipts_owner_idx ON pi_conv_receipts (site_scope, actor_id, request_id);
+    CREATE INDEX pi_conv_receipts_expires_idx ON pi_conv_receipts (expires_at);
+    CREATE TABLE pi_conv_consumed_requests (
+      consumed_key TEXT PRIMARY KEY, request_id TEXT NOT NULL, site_scope TEXT NOT NULL,
+      actor_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
+      state TEXT NOT NULL CHECK (state IN ('pending', 'completed', 'failed', 'uncertain')),
+      consumed_at INTEGER NOT NULL
+    );
+    CREATE INDEX pi_conv_consumed_owner_idx ON pi_conv_consumed_requests (site_scope, actor_id, request_id);
+    CREATE TABLE pi_conv_policies (
+      policy_key TEXT PRIMARY KEY, site_scope TEXT NOT NULL, actor_id TEXT NOT NULL,
+      policy_json TEXT NOT NULL, updated_at INTEGER NOT NULL
+    );
+  `);
+  const owner = `${SITE_A}\0${EDITOR_A}`;
+  db.prepare("INSERT INTO pi_conv_conversations VALUES (?, 42, ?, ?, 'Earlier conversation', ?, ?)")
+    .run(legacyConversation, SITE_A, EDITOR_A, now - 100, now);
+  const insertMessage = db.prepare(`INSERT INTO pi_conv_messages VALUES
+    (?, ?, ?, ?, 'old-completed', ?, ?, NULL, NULL, NULL, ?, ?)`);
+  insertMessage.run("msg_user", legacyConversation, SITE_A, EDITOR_A, "user", "Earlier question", null, now - 100);
+  insertMessage.run("msg_reply", legacyConversation, SITE_A, EDITOR_A, "assistant", "Earlier reply", "faux", now);
+  const policy = { defaultMode: "view", plugins: { inventory: "off" }, disabledTools: ["canvas__get_design"] };
+  db.prepare("INSERT INTO pi_conv_policies VALUES (?, ?, ?, ?, ?)")
+    .run(`actor:${owner}`, SITE_A, EDITOR_A, JSON.stringify(policy), now);
+  for (const state of ["pending", "completed", "failed", "uncertain", "expired"]) {
+    const id = `old-${state}`;
+    const key = `${owner}\0${id}`;
+    db.prepare("INSERT INTO pi_conv_consumed_requests VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(key, id, SITE_A, EDITOR_A, legacyConversation, state === "expired" ? "completed" : state, now - 100);
+    if (state === "expired") continue; // A durable marker whose receipt was already pruned.
+    db.prepare("INSERT INTO pi_conv_receipts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(key, id, legacyConversation, SITE_A, EDITOR_A, state, state === "failed" ? "MODEL_FAILED" : null,
+        state === "completed" ? "msg_reply" : null, now - 100, now, now + 60_000);
+  }
+}
+
+function legacyRows(db) {
+  const tables = ["conversations", "messages", "policies", "receipts", "consumed_requests"];
+  return Object.fromEntries(tables.map(table => [table, db.prepare(`SELECT * FROM pi_conv_${table} ORDER BY 1`).all()]));
+}
+
+test("pre-streaming SQLite upgrade preserves every row and supports cancellation, restart and cold alarm pruning", async t => {
+  const env = createHarnessTestEnv(t, { seed: seedLegacyConversations });
+  const before = legacyRows(env.db);
+  const schema = name => env.db.prepare("SELECT sql FROM sqlite_master WHERE name = ?").get(name)?.sql;
+  assert.equal(schema("pi_conv_stream_events"), undefined);
+  const stateTables = ["pi_conv_receipts", "pi_conv_consumed_requests"];
+  for (const table of stateTables) {
+    assert.throws(() => env.db.exec(`UPDATE ${table} SET state = 'cancelled'`), /CHECK constraint failed/);
+  }
+
+  const previous = { ...legacyOwner, conversationId: legacyConversation };
+  const history = await env.call({ ...previous, action: "get" });
+  assert.deepEqual(legacyRows(env.db), before);
+  assert.equal(history.json.conversation.title, "Earlier conversation");
+  assert.deepEqual(history.json.messages.map(m => m.content), ["Earlier question", "Earlier reply"]);
+  const policy = await env.call({ ...legacyOwner, action: "get_policy" });
+  assert.equal(policy.json.policy.plugins.inventory, "off");
+  assert.deepEqual(policy.json.policy.disabledTools, ["canvas__get_design"]);
+  for (const table of stateTables) assert.match(schema(table), /'cancelled'/);
+  for (const index of ["receipts_owner", "receipts_expires", "consumed_owner", "stream_events_owner", "stream_events_expires"]) {
+    assert.match(schema(`pi_conv_${index}_idx`), /CREATE INDEX/);
+  }
+  assert.deepEqual(env.db.prepare("SELECT * FROM pi_conv_stream_events").all(), []);
+  const version = () => env.db.prepare("PRAGMA schema_version").get().schema_version;
+  const upgradedVersion = version();
+  await env.restart();
+  const duplicate = { ...previous, ...env.grant(), action: "send", prompt: "Do not run again" };
+  const reused = await env.call({ ...duplicate, requestId: "old-completed" });
+  assert.equal(reused.json.reused, true);
+  assert.equal(reused.json.message.content, "Earlier reply");
+  assert.equal(version(), upgradedVersion, "reopening must not rebuild the upgraded tables");
+  assert.deepEqual(legacyRows(env.db), before);
+  const expired = await env.call({ ...duplicate, requestId: "old-expired" });
+  assert.equal(expired.status, 409);
+  assert.equal(expired.json.error, "REQUEST_ALREADY_COMPLETED");
+  assert.equal(env.requests.length, 0);
+
+  const { request, send, poll } = await asyncTurn(env);
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  env.setSteps([async () => {
+    started.resolve();
+    await release.promise;
+    return fauxAssistantMessage("Late reply");
+  }]);
+  try {
+    assert.equal((await env.call({ ...send, receiptTtlMs: 1_000 })).status, 202);
+    await started.promise;
+    const cancelled = await env.call({ ...request, action: "cancel" });
+    assert.equal(cancelled.json.cancelled, true);
+    assert.equal(cancelled.json.receipt.state, "cancelled");
+  } finally {
+    release.resolve();
+  }
+  await Promise.all(env.background);
+  await env.restart();
+  const final = await poll();
+  assert.equal(final.state, "cancelled");
+  assert.equal(final.done, true);
+  assert.deepEqual(final.events.map(e => e.kind), ["status", "status", "cancelled"]);
+  for (const table of stateTables) {
+    assert.equal(env.db.prepare(`SELECT state FROM ${table} WHERE request_id = ?`).get(request.requestId).state, "cancelled");
+  }
+  // Run the actual cold alarm against the upgraded file just past the new TTL.
+  const cold = createSqliteDoStorage(env.dbPath);
+  const clock = t.mock.method(Date, "now", () => final.receipt.expiresAt + 1);
+  try {
+    await new EmDashPiDurableAgent(cold.ctx, {}).alarm();
+    assert.equal(cold.alarmAt, before.receipts[0].expires_at);
+  } finally {
+    clock.mock.restore();
+    cold.close();
+  }
+  assert.deepEqual(env.db.prepare("SELECT * FROM pi_conv_stream_events").all(), []);
+  assert.equal((await poll()).error, "RECEIPT_EXPIRED");
+  const replay = await env.call(send);
+  assert.equal(replay.status, 409);
+  assert.equal(replay.json.state, "cancelled");
+  assert.equal((await env.call({ ...duplicate, requestId: "old-completed" })).json.message.content, "Earlier reply");
+  assert.equal(env.requests.length, 1);
+});
+
+test("a late schema error rolls back both legacy table swaps and indexes, then retries cleanly", async t => {
+  const env = createHarnessTestEnv(t, { seed: seedLegacyConversations });
+  // Force a name collision after both swaps, when the event index is created.
+  env.db.exec("CREATE TABLE pi_conv_stream_events_owner_idx (id INTEGER)");
+  const schema = () => env.db.prepare("SELECT name, sql FROM sqlite_master ORDER BY name").all();
+  const beforeSchema = schema();
+  const beforeRows = legacyRows(env.db);
+  const list = { ...legacyOwner, action: "list" };
+  await assert.rejects(env.call(list), /pi_conv_stream_events_owner_idx/);
+  assert.deepEqual(schema(), beforeSchema);
+  assert.deepEqual(legacyRows(env.db), beforeRows);
+  env.db.exec("DROP TABLE pi_conv_stream_events_owner_idx");
+  assert.equal((await env.call(list)).json.conversations[0].id, legacyConversation);
+  assert.deepEqual(legacyRows(env.db), beforeRows);
+  assert.equal(env.db.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
 });
