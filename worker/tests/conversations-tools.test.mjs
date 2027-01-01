@@ -12,7 +12,9 @@ import {
   createSiteMcpAdapter,
   effectivePluginMode,
   evaluateToolPolicy,
+  isValidPluginSlug,
   mergePolicies,
+  parsePluginSlug,
   parsePolicyInput,
 } from "../src/mcp-tools.ts";
 import { PUBLIC_DOCS_ORIGIN } from "../src/docs-lookup.ts";
@@ -2453,4 +2455,39 @@ test("a late schema error rolls back both legacy table swaps and indexes, then r
   for (const row of beforeRows.messages) row.attachments_json = null;
   assert.deepEqual(legacyRows(env.db), beforeRows);
   assert.equal(env.db.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
+});
+
+test("parsePluginSlug and policy inputs accept EmDash Registry plugin IDs with single underscores while rejecting double underscores", () => {
+  assert.equal(isValidPluginSlug("r_gshdrqaldna3r7sn"), true);
+  assert.equal(isValidPluginSlug("dinkus-workspace"), true);
+  assert.equal(isValidPluginSlug("r__double"), false);
+  assert.equal(isValidPluginSlug("_leading"), false);
+  assert.equal(parsePluginSlug("r_gshdrqaldna3r7sn__dinkus_catalog_list"), "r_gshdrqaldna3r7sn");
+  assert.equal(parsePluginSlug("dinkus-workspace__workspace_projects_list"), "dinkus-workspace");
+  assert.equal(parsePluginSlug("content_list"), "emdash");
+  assert.equal(parsePluginSlug("_bad__tool"), "unknown");
+
+  const parsed = parsePolicyInput({
+    defaultMode: "view",
+    plugins: { r_gshdrqaldna3r7sn: "view", "dinkus-workspace": "suggest" },
+  });
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.policy.plugins.r_gshdrqaldna3r7sn, "view");
+  assert.equal(parsed.policy.plugins["dinkus-workspace"], "suggest");
+
+  const invalid = parsePolicyInput({ plugins: { r__bad: "view" } });
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.error, "INVALID_PLUGIN_SLUG");
+
+  const decision = evaluateToolPolicy(
+    { name: "r_gshdrqaldna3r7sn__dinkus_catalog_list", description: "List products", parameters: {} },
+    parsed.policy,
+    { r_gshdrqaldna3r7sn__dinkus_catalog_list: "read" },
+  );
+  assert.deepEqual(decision, {
+    allowed: true,
+    plugin: "r_gshdrqaldna3r7sn",
+    effect: "read",
+    mode: "view",
+  });
 });
