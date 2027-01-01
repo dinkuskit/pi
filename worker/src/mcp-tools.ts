@@ -23,7 +23,7 @@
  */
 import { discoverTools, type Tool } from "./tool-discovery.ts";
 
-const PLUGIN_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const PLUGIN_SLUG_RE = /^(?!.*__)[a-z0-9][a-z0-9_-]{0,62}$/;
 const TOOL_NAME_RE = /^[A-Za-z0-9_.-]{1,128}$/;
 const FILTER_KEY_RE = /^[a-zA-Z0-9_.-]{1,40}$/;
 const CONTROL_CHAR_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
