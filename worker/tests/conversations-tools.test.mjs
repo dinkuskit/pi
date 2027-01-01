@@ -1934,6 +1934,119 @@ async function asyncTurn(env) {
   return { request, send, poll };
 }
 
+// One-pixel raster fixtures, in the same order as the expected model blocks.
+const images = [
+  { type: "image", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR42mNgAAAAAgAB5Sfe/AAAAABJRU5ErkJggg==" },
+  { type: "image", mimeType: "image/jpeg", data: "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AP7//2Q==" },
+  { type: "image", mimeType: "image/webp", data: "UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoBAAEAAUAmJaQAA3AA/v02aAA=" },
+  { type: "image", mimeType: "image/gif", data: "R0lGODdhAQABAIEAAAAAAAAAAAAAAAAAACwAAAAAAQABAAAIBAABBAQAOw==" },
+];
+
+for (const asyncMode of [false, true]) {
+  test(`${asyncMode ? "async 202" : "sync"} attachments reach each model request, not the next turn or SQLite`, async t => {
+    const env = createHarnessTestEnv(t);
+    const { request, send, poll } = await asyncTurn(env);
+    const file = { type: "text", name: " notes]\n[2026.txt ", text: "A private note: café\n📝" };
+    const attachments = [{ ...images[0], name: "screen.png" }, file, ...images.slice(1)];
+    const expected = [
+      { type: "text", text: send.prompt }, images[0],
+      { type: "text", text: `[Attached file: notes 2026.txt]\n${file.text}` },
+      ...images.slice(1),
+    ];
+    const metadata = [
+      { type: "image", name: "screen.png", mimeType: "image/png", bytes: 67 },
+      { type: "text", name: "notes 2026.txt", mimeType: "text/plain", bytes: Buffer.byteLength(file.text) },
+      { type: "image", name: "image-2", mimeType: "image/jpeg", bytes: 160 },
+      { type: "image", name: "image-3", mimeType: "image/webp", bytes: 44 },
+      { type: "image", name: "image-4", mimeType: "image/gif", bytes: 43 },
+    ];
+    env.setSteps([
+      () => fauxAssistantMessage(fauxToolCall("pi_inspect_tool", { plugin: "inventory" }), { stopReason: "toolUse" }),
+      () => fauxAssistantMessage("Reviewed."),
+    ]);
+    const sent = await env.call({ ...send, async: asyncMode, attachments });
+    assert.equal(sent.status, asyncMode ? 202 : 200);
+    const stored = env.db.prepare("SELECT content, attachments_json FROM pi_conv_messages WHERE role = 'user'").get();
+    assert.equal(stored.content, send.prompt);
+    assert.deepEqual(JSON.parse(stored.attachments_json), metadata);
+    await Promise.all(env.background);
+    assert.equal((await poll()).state, "completed");
+    assert.equal(env.requests.length, 2);
+    for (const req of env.requests) {
+      assert.deepEqual(req.messages.findLast(m => m.role === "user").content, expected);
+    }
+    for (const table of ["messages", "receipts", "consumed_requests", "harness_entries", "harness_submissions", "stream_events"]) {
+      const rows = env.db.prepare(`SELECT * FROM pi_conv_${table}`).all();
+      if (table === "receipts" || table === "consumed_requests") assert.equal(rows.length, 1);
+      const dump = JSON.stringify(rows);
+      for (const { data } of images) assert.ok(!dump.includes(data), table);
+      assert.ok(!dump.includes("A private note"), table);
+    }
+    await env.restart();
+    const history = await env.call({ ...request, action: "get", conversationId: send.conversationId });
+    assert.deepEqual(history.json.messages[0].attachments, metadata);
+    assert.equal(history.json.messages[1].attachments, undefined);
+    env.setSteps([() => fauxAssistantMessage("Next reply.")]);
+    assert.equal((await env.call({ ...send, async: false, requestId: "next", prompt: "Next question" })).status, 200);
+    const users = env.requests.at(-1).messages.filter(m => m.role === "user");
+    assert.deepEqual(users.map(m => m.content), [send.prompt, "Next question"]);
+  });
+}
+
+function sizedImage(bytes) {
+  const data = Buffer.alloc(bytes);
+  Buffer.from(images[0].data, "base64").copy(data);
+  return { ...images[0], data: data.toString("base64") };
+}
+
+test("malformed and oversized attachments fail before admission in both send modes", async t => {
+  const env = createHarnessTestEnv(t);
+  const { send } = await asyncTurn(env);
+  const png = images[0];
+  const file = { type: "text", name: "a.txt", text: "é" };
+  const limit = 4 * 1024 * 1024;
+  const full = sizedImage(limit);
+  const invalid = [
+    null, {}, [null], ["file"], [{}], [{ type: "audio" }],
+    ...["image/svg+xml", "text/html", "image/tiff", "image/png;foo", "image/jpeg", null].map(mimeType => [{ ...png, mimeType }]),
+    ...[null, "", "AAAA", "P HN2Zz4=", "PHN2Zz4=", png.data.slice(1), `${png.data}====`,
+      png.data.replace("A", "!"), png.data.replace("g==", "h==")].map(data => [{ ...png, data }]),
+    [{ ...png, text: "unexpected" }], [{ ...png, name: 1 }], Array(5).fill(png),
+    [{ ...file, name: " \n " }], [{ ...file, name: "n".repeat(121) }], [{ ...file, text: 1 }],
+    [{ ...file, mimeType: {} }], [{ ...file, text: "x".repeat(32_001) }], Array(9).fill(file),
+    [sizedImage(limit + 1)], [full, full, png], [full, sizedImage(limit - 1), file],
+  ];
+  for (const asyncMode of [false, true]) {
+    for (const [index, attachments] of invalid.entries()) {
+      const res = await env.call({ ...send, async: asyncMode, attachments });
+      assert.equal(res.status, 400, `invalid case ${index}`);
+      assert.deepEqual(res.json, { ok: false, error: "INVALID_REQUEST" });
+    }
+  }
+  assert.equal(env.requests.length, 0);
+  assert.equal(env.background.length, 0);
+  for (const table of ["receipts", "consumed_requests", "messages", "stream_events"]) {
+    assert.deepEqual(env.db.prepare(`SELECT * FROM pi_conv_${table}`).all(), []);
+  }
+});
+
+test("inclusive attachment limits: 8 MiB including UTF-8, 4 MiB image, 8 files, 32,000 characters", async t => {
+  const env = createHarnessTestEnv(t);
+  const { send } = await asyncTurn(env);
+  const limit = 4 * 1024 * 1024;
+  const file = { type: "text", name: "a".repeat(120), text: "é".repeat(32_000), mimeType: "text/csv" };
+  const attachments = [sizedImage(limit), sizedImage(limit - 6 * 64_000), ...Array(6).fill(file)];
+  env.setSteps([() => fauxAssistantMessage("Received.")]);
+  assert.equal((await env.call({ ...send, async: false, attachments })).status, 200);
+  const content = env.requests[0].messages.find(m => m.role === "user").content;
+  assert.equal(content.length, 9);
+  assert.equal(content[1].data, attachments[0].data);
+  const row = env.db.prepare("SELECT attachments_json FROM pi_conv_messages WHERE role = 'user'").get();
+  const metadata = JSON.parse(row.attachments_json);
+  assert.equal(metadata.reduce((sum, m) => sum + m.bytes, 0), 8 * 1024 * 1024);
+  assert.equal(metadata.at(-1).mimeType, "text/csv");
+});
+
 function sseEvents(text) {
   return text.split("\n\n").filter(Boolean).map(frame => {
     const [id, kind, data] = frame.split("\n");
@@ -2238,11 +2351,13 @@ function legacyRows(db) {
   return Object.fromEntries(tables.map(table => [table, db.prepare(`SELECT * FROM pi_conv_${table} ORDER BY 1`).all()]));
 }
 
-test("pre-streaming SQLite upgrade preserves every row and supports cancellation, restart and cold alarm pruning", async t => {
+test("pre-streaming SQLite upgrade adds nullable attachments_json, preserves every row and supports cancellation, restart and cold alarm pruning", async t => {
   const env = createHarnessTestEnv(t, { seed: seedLegacyConversations });
   const before = legacyRows(env.db);
   const schema = name => env.db.prepare("SELECT sql FROM sqlite_master WHERE name = ?").get(name)?.sql;
   assert.equal(schema("pi_conv_stream_events"), undefined);
+  assert.doesNotMatch(schema("pi_conv_messages"), /attachments_json/);
+  for (const row of before.messages) row.attachments_json = null;
   const stateTables = ["pi_conv_receipts", "pi_conv_consumed_requests"];
   for (const table of stateTables) {
     assert.throws(() => env.db.exec(`UPDATE ${table} SET state = 'cancelled'`), /CHECK constraint failed/);
@@ -2250,6 +2365,8 @@ test("pre-streaming SQLite upgrade preserves every row and supports cancellation
 
   const previous = { ...legacyOwner, conversationId: legacyConversation };
   const history = await env.call({ ...previous, action: "get" });
+  assert.match(schema("pi_conv_messages"), /attachments_json TEXT/);
+  assert.ok(history.json.messages.every(m => !("attachments" in m)));
   assert.deepEqual(legacyRows(env.db), before);
   assert.equal(history.json.conversation.title, "Earlier conversation");
   assert.deepEqual(history.json.messages.map(m => m.content), ["Earlier question", "Earlier reply"]);
@@ -2333,6 +2450,7 @@ test("a late schema error rolls back both legacy table swaps and indexes, then r
   assert.deepEqual(legacyRows(env.db), beforeRows);
   env.db.exec("DROP TABLE pi_conv_stream_events_owner_idx");
   assert.equal((await env.call(list)).json.conversations[0].id, legacyConversation);
+  for (const row of beforeRows.messages) row.attachments_json = null;
   assert.deepEqual(legacyRows(env.db), beforeRows);
   assert.equal(env.db.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
 });

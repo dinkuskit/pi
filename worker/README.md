@@ -210,6 +210,33 @@ All actions use `POST /conversations` with `action`, `siteScope`, and `actorId`:
   via [discoverTools](src/tool-discovery.ts) against `EMDASH_SITE` /
   `EMDASH_SITE_URL`.
 
+### Attachments on `send`
+
+Keep the required `prompt` and optionally add an `attachments` array to a
+synchronous or asynchronous send. Choose a vision-capable model for images.
+The prompt comes first, then the attachments in array order:
+
+- **Image:** `{ "type": "image", "name": "photo.png", "mimeType": "image/png", "data": "…" }`.
+  `name` is optional. Supply standard padded base64 without whitespace or a
+  data URL prefix. Only `image/png`, `image/jpeg`, `image/webp` and `image/gif`
+  with matching file signatures are accepted. Limit: 4 images, 4 MiB each.
+- **Text:** `{ "type": "text", "name": "notes.txt", "text": "Check the label." }`.
+  Each file becomes a text block headed `[Attached file: notes.txt]` and may
+  contain up to 32,000 characters. Optional `mimeType` is metadata only and
+  defaults to `text/plain`.
+
+Names are limited to 120 characters and sanitized for single-line display.
+Each turn accepts up to 8 attachments totaling at most 8 MiB (decoded images
+plus UTF-8 file text). Invalid attachments return `400 INVALID_REQUEST`
+before consuming the request ID or starting generation.
+
+The Worker sends file contents to the model only for that turn, including
+follow-up requests after tool calls. Reattach files to use them on later
+turns. `get` returns the original prompt and, for messages with attachments,
+only `{ type, name, mimeType, bytes }` per file. Existing messages stay
+unchanged. Receipts and consumed-request markers contain no attachments.
+The assistant may still quote file contents in its saved reply.
+
 ### Asynchronous sends, polling and SSE
 
 `send` remains synchronous by default. Add `"async": true` to the same request
