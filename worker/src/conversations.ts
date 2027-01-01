@@ -24,9 +24,10 @@
  */
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
-import type { Models } from "@earendil-works/pi-ai";
+import type { ImageContent, Models, TextContent } from "@earendil-works/pi-ai";
 import {
   AssistantEntry,
+  GenerationTask,
   Harness,
   ToolTask,
   createRegistry,
@@ -91,6 +92,12 @@ const MAX_IDENTITY_CHARS = 128;
 const MAX_TITLE_CHARS = 120;
 const MAX_PROMPT_CHARS = 4_000;
 const MAX_SYSTEM_CHARS = 4_000;
+const MAX_ATTACHMENTS = 8;
+const MAX_IMAGES = 4;
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+const MAX_FILE_CHARS = 32_000;
+const MAX_FILENAME_CHARS = 120;
 const DEFAULT_RECEIPT_TTL_MS = 300_000;
 const MIN_RECEIPT_TTL_MS = 1_000;
 const MAX_RECEIPT_TTL_MS = 300_000;
@@ -141,10 +148,23 @@ export interface ToolCallSummary {
   status: "ok" | "denied";
 }
 
+interface AttachmentMetadata {
+  type: "image" | "text";
+  name: string;
+  mimeType: string;
+  bytes: number;
+}
+
+interface TurnAttachments {
+  metadata: AttachmentMetadata[];
+  blocks: (TextContent | ImageContent)[];
+}
+
 export interface ConversationMessageView {
   id: string;
   role: "user" | "assistant";
   content: string;
+  attachments?: AttachmentMetadata[];
   requestId?: string;
   model?: string;
   navigationHints?: NavigationHint[];
@@ -218,6 +238,7 @@ type ActiveTurn = {
   inFlightTurn: InFlightTurn;
   identity: SiteMcpIdentity;
   models: Models;
+  attachmentBlocks: TurnAttachments["blocks"];
   signal: AbortSignal;
   deadlineAt: number;
   progressiveDisclosure: boolean;
@@ -282,6 +303,7 @@ type MessageRow = {
   request_id: string | null;
   role: "user" | "assistant";
   content: string;
+  attachments_json: string | null;
   navigation_json: string | null;
   fallbacks_json: string | null;
   tool_calls_json: string | null;
@@ -333,6 +355,77 @@ function parsePrompt(value: unknown): string | undefined {
     return undefined;
   }
   return normalized;
+}
+
+function parseFilename(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length > MAX_FILENAME_CHARS || /[\uD800-\uDFFF]/u.test(value)) {
+    return undefined;
+  }
+  // Keep the file label on one line and prevent names from closing its brackets.
+  const label = value.replace(/[\p{Cc}\p{Cf}\[\]<>\\/]/gu, " ");
+  return sanitizeSingleLine(label, MAX_FILENAME_CHARS) || undefined;
+}
+
+function matchesImageHeader(mimeType: string, header: string): boolean {
+  switch (mimeType) {
+    case "image/png": return header.startsWith("\x89PNG\r\n\x1a\n");
+    case "image/jpeg": return header.startsWith("\xff\xd8\xff");
+    case "image/webp": return header.startsWith("RIFF") && header.slice(8, 12) === "WEBP";
+    case "image/gif": return header.startsWith("GIF87a") || header.startsWith("GIF89a");
+    default: return false;
+  }
+}
+
+function parseImageBytes(data: string, mimeType: string): number | undefined {
+  // Validate canonical padded base64 without allocating a second multi-MiB copy.
+  if (!data.length || data.length % 4 !== 0) return undefined;
+  const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+  const bytes = data.length / 4 * 3 - padding;
+  if (bytes > MAX_IMAGE_BYTES || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) return undefined;
+  const tail = data.slice(-4);
+  if (padding && btoa(atob(tail)) !== tail) return undefined;
+  if (!matchesImageHeader(mimeType, atob(data.slice(0, 16)))) return undefined;
+  return bytes;
+}
+
+function parseAttachments(raw: unknown = []): TurnAttachments | undefined {
+  if (!Array.isArray(raw) || raw.length > MAX_ATTACHMENTS) return undefined;
+  const metadata: AttachmentMetadata[] = [];
+  const blocks: TurnAttachments["blocks"] = [];
+  let images = 0;
+  let total = 0;
+  for (const item of raw) {
+    if (!isPlainRecord(item)) return undefined;
+    const { type, data, text } = item;
+    if (type !== "image" && type !== "text") return undefined;
+    const payloadKey = type === "image" ? "data" : "text";
+    if (Object.keys(item).some(k => k !== "type" && k !== "name" && k !== "mimeType" && k !== payloadKey)) {
+      return undefined;
+    }
+    const name = type === "image" && item.name === undefined ? `image-${images + 1}` : parseFilename(item.name);
+    const mimeType = type === "text" && item.mimeType === undefined ? "text/plain" : parseIdentityField(item.mimeType);
+    if (!name || !mimeType) return undefined;
+
+    let bytes: number;
+    if (type === "image") {
+      if (++images > MAX_IMAGES || typeof data !== "string") return undefined;
+      const size = parseImageBytes(data, mimeType);
+      if (size === undefined) return undefined;
+      bytes = size;
+      blocks.push({ type, data, mimeType });
+    } else {
+      if (
+        typeof text !== "string" || text.length > MAX_FILE_CHARS ||
+        PROMPT_CONTROL_RE.test(text) || /[\uD800-\uDFFF]/u.test(text)
+      ) return undefined;
+      bytes = UTF8_ENCODER.encode(text).length;
+      blocks.push({ type, text: `[Attached file: ${name}]\n${text}` });
+    }
+    total += bytes;
+    if (total > MAX_ATTACHMENT_BYTES) return undefined;
+    metadata.push({ type, name, mimeType, bytes });
+  }
+  return { metadata, blocks };
 }
 
 function parseGrant(raw: unknown): GrantRef | undefined {
@@ -525,8 +618,8 @@ export class ConversationsManager {
 
   private ensureSchema(): void {
     if (this.schemaReady) return;
-    // Both state tables, their indexes and the new event log must upgrade as
-    // one unit. A failed migration leaves the old schema ready for a retry.
+    // Upgrade messages, state tables, indexes and event log as one unit.
+    // A failed migration leaves the old schema ready for a retry.
     this.ctx.storage.transactionSync(() => this.initializeSchema());
     this.schemaReady = true;
   }
@@ -560,9 +653,13 @@ export class ConversationsManager {
         fallbacks_json TEXT,
         tool_calls_json TEXT,
         model TEXT,
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        attachments_json TEXT
       )
     `);
+    if (!this.exec("PRAGMA table_info(pi_conv_messages)").some(column => column.name === "attachments_json")) {
+      this.exec("ALTER TABLE pi_conv_messages ADD COLUMN attachments_json TEXT");
+    }
     this.exec(`
       CREATE INDEX IF NOT EXISTS pi_conv_messages_conv_idx
       ON pi_conv_messages (conversation_id, site_scope, actor_id)
@@ -1252,6 +1349,24 @@ export class ConversationsManager {
       ],
       tools: [inspectTool, lookupDocsTool, suggestNavigationTool, ...dynamicTools],
       hooks: [
+        hook(GenerationTask, {
+          // Enrich only the outbound request, including later tool rounds. A
+          // large image would exceed the Durable Object SQLite row limit if
+          // it were submitted as part of the persistent Harness transcript.
+          beforeRequest: (request, api) => {
+            const current = this.active;
+            if (!current?.attachmentBlocks.length || current.harnessConversationId !== api.conversationId) return;
+            const messages = [...request.messages];
+            const index = messages.findLastIndex(message => message.role === "user");
+            const user = messages[index];
+            if (user?.role !== "user") throw new Error("MISSING_USER_INPUT");
+            const content = typeof user.content === "string"
+              ? [{ type: "text" as const, text: user.content }]
+              : user.content;
+            messages[index] = { ...user, content: [...content, ...current.attachmentBlocks] };
+            return { messages };
+          },
+        }),
         hook(ToolTask, {
           beforeTool: async (call, api) => {
             const current = this.active;
@@ -1360,6 +1475,7 @@ export class ConversationsManager {
     discoveredPluginSlugs?: ReadonlySet<string>,
     signal?: AbortSignal,
   ): Promise<ConversationMessageView> {
+    const attachments = safeJsonParse<AttachmentMetadata[]>(row.attachments_json);
     const rawHints = safeJsonParse<NavigationHint[]>(row.navigation_json);
     const rawFallbacks = safeJsonParse<NavigationFallback[]>(row.fallbacks_json);
     const toolCalls = safeJsonParse<ToolCallSummary[]>(row.tool_calls_json);
@@ -1374,6 +1490,7 @@ export class ConversationsManager {
       id: row.message_id,
       role: row.role,
       content: row.content,
+      ...(attachments?.length ? { attachments } : {}),
       ...(row.request_id ? { requestId: row.request_id } : {}),
       ...(row.model ? { model: row.model } : {}),
       ...(hints.length > 0 ? { navigationHints: hints } : {}),
@@ -1658,7 +1775,7 @@ export class ConversationsManager {
 
     const msgRows = this.exec(
       `SELECT message_id, conversation_id, site_scope, actor_id, request_id, role,
-              content, navigation_json, fallbacks_json, tool_calls_json, model, created_at
+              content, attachments_json, navigation_json, fallbacks_json, tool_calls_json, model, created_at
        FROM pi_conv_messages
        WHERE conversation_id = ? AND site_scope = ? AND actor_id = ?
        ORDER BY rowid ASC`,
@@ -1961,7 +2078,7 @@ export class ConversationsManager {
     if (row.state !== "completed" || !row.assistant_message_id) return undefined;
     const msgRows = this.exec(
       `SELECT message_id, conversation_id, site_scope, actor_id, request_id, role,
-              content, navigation_json, fallbacks_json, tool_calls_json, model, created_at
+              content, attachments_json, navigation_json, fallbacks_json, tool_calls_json, model, created_at
        FROM pi_conv_messages
        WHERE message_id = ? AND conversation_id = ? AND site_scope = ? AND actor_id = ?`,
       row.assistant_message_id,
@@ -2201,6 +2318,8 @@ export class ConversationsManager {
     ) {
       return jsonResponse({ ok: false, error: "INVALID_REQUEST" }, 400);
     }
+    const attachments = parseAttachments(body.attachments);
+    if (!attachments) return jsonResponse({ ok: false, error: "INVALID_REQUEST" }, 400);
     const knownVersions = parseKnownVersions(body.docsVersions);
 
     const deadline = this.deadlineSignal(body.deadlineAt);
@@ -2353,7 +2472,7 @@ export class ConversationsManager {
       );
 
       if (asyncMode) {
-        this.insertUserMessage(inFlightTurn, prompt, now);
+        this.insertUserMessage(inFlightTurn, prompt, now, attachments.metadata);
         this.exec(
           `UPDATE pi_conv_conversations
            SET updated_at = ?
@@ -2386,7 +2505,7 @@ export class ConversationsManager {
     const execution = this.enqueue(async () => {
       if (!await scheduled) return jsonResponse({ ok: false, error: "ALARM_UNAVAILABLE" }, 503);
       return this.executeTurn({
-        convRow, identity, grant, prompt, docsLookup, progressiveDisclosure, maxTurns, systemExtra,
+        convRow, identity, grant, prompt, attachments, docsLookup, progressiveDisclosure, maxTurns, systemExtra,
         knownVersions, resolvedModels: resolvedGrant.models, deadline, inFlightTurn, createdAt: now,
         userMessagePersisted: asyncMode,
       });
@@ -2404,13 +2523,16 @@ export class ConversationsManager {
     }, 202);
   }
 
-  private insertUserMessage(turn: StreamTarget, prompt: string, createdAt: number): void {
+  private insertUserMessage(
+    turn: StreamTarget, prompt: string, createdAt: number, attachments: AttachmentMetadata[],
+  ): void {
     this.exec(
       `INSERT INTO pi_conv_messages
-        (message_id, conversation_id, site_scope, actor_id, request_id, role, content, created_at)
-       VALUES (?, ?, ?, ?, ?, 'user', ?, ?)`,
+        (message_id, conversation_id, site_scope, actor_id, request_id, role, content, created_at, attachments_json)
+       VALUES (?, ?, ?, ?, ?, 'user', ?, ?, ?)`,
       `msg_${crypto.randomUUID().replaceAll("-", "")}`,
       turn.conversationId, turn.siteScope, turn.actorId, turn.requestId, prompt, createdAt,
+      attachments.length ? JSON.stringify(attachments) : null,
     );
   }
 
@@ -2419,6 +2541,7 @@ export class ConversationsManager {
     identity: SiteMcpIdentity;
     grant: GrantRef;
     prompt: string;
+    attachments: TurnAttachments;
     docsLookup: boolean;
     progressiveDisclosure: boolean;
     maxTurns: number;
@@ -2435,6 +2558,7 @@ export class ConversationsManager {
       identity,
       grant,
       prompt,
+      attachments,
       docsLookup,
       progressiveDisclosure,
       maxTurns,
@@ -2540,6 +2664,7 @@ export class ConversationsManager {
         inFlightTurn,
         identity,
         models: streamingModels,
+        attachmentBlocks: attachments.blocks,
         signal: turnSignal,
         deadlineAt: deadline.deadlineAt,
         progressiveDisclosure,
@@ -2607,7 +2732,7 @@ export class ConversationsManager {
       const assistantMessageId = `msg_${crypto.randomUUID().replaceAll("-", "")}`;
 
       this.ctx.storage.transactionSync(() => {
-        if (!userMessagePersisted) this.insertUserMessage(inFlightTurn, prompt, createdAt);
+        if (!userMessagePersisted) this.insertUserMessage(inFlightTurn, prompt, createdAt, attachments.metadata);
         this.exec(
           `INSERT INTO pi_conv_messages
             (message_id, conversation_id, site_scope, actor_id, request_id, role,
