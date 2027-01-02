@@ -6,7 +6,9 @@ import {
 } from "./bridge-budget.js";
 import guidance from "../host/turn-messages.json" with { type: "json" };
 import sectionFields from "../host/section-fields.json" with { type: "json" };
-import { callPi, providerAction, providerBlocks, type Selection } from "./providers.js";
+import {
+  callPi, checkLookups, lookupNote, parseLookups, providerAction, providerBlocks, type Lookups, type Selection,
+} from "./providers.js";
 import { isClaudeSubscription, type ProviderView } from "../worker/src/provider.js";
 import type { Block, BlockResponse, EditorDraftSnapshot } from "@emdash-cms/blocks/server";
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
@@ -65,6 +67,8 @@ export interface ActiveTurn {
   responseModel?: string;
   deadlineAt?: number;
   note?: string;
+  /** What Pi looked up on the site for this answer, or why it could not. */
+  lookups?: Lookups;
 }
 
 /** What the Approval Queue tab can show from the stored proposal record. */
@@ -378,7 +382,7 @@ function reportedModel(value: unknown, requested: string): string {
   return typeof value === "string" && /^[a-zA-Z0-9_./:@-]{1,80}$/.test(value) ? value : requested;
 }
 
-type TurnResult = Pick<ActiveTurn, "status" | "responseModel"> & { reply: string };
+type TurnResult = Pick<ActiveTurn, "status" | "responseModel" | "lookups"> & { reply: string };
 function hasAnswer(status: ActiveTurn["status"] | undefined) {
   return status === "completed" || status === "truncated" || status === "interrupted";
 }
@@ -392,7 +396,10 @@ async function executeModelTurn(
   ctx: PluginContext, connection: PiDurableConnection, actor: string, prompt: string,
   collections: Array<{ slug: string; label: string }>, deadlineAt: number,
   systemOverride?: string,
-  options?: { docsLookup?: boolean; discoveryStatus?: CollectionDiscovery["status"] },
+  options?: {
+    docsLookup?: boolean; discoveryStatus?: CollectionDiscovery["status"];
+    siteLookups?: { siteScope: string; requestId: string };
+  },
 ): Promise<TurnResult> {
   const discoveryStatus = options?.discoveryStatus ?? (collections.length > 0 ? "ok" : "empty");
   const provider = connection.provider;
@@ -414,8 +421,10 @@ async function executeModelTurn(
     const result = await callPi(ctx, connection, actor, {
       action: "turn", prompt, system, deadlineAt, providerId: provider.providerId, id: provider.id, model,
       ...(options?.docsLookup ? { docsLookup: true, ...(pluginVersion ? { docsVersions: { pi: pluginVersion } } : {}) } : {}),
+      ...(options?.siteLookups ? { siteLookups: options.siteLookups } : {}),
     }, provider.scope);
     if (result.id !== provider.id || result.model !== model) return UNCONFIRMED;
+    const lookups = options?.siteLookups ? { lookups: parseLookups(result.lookups) } : {};
     if (result.status === "failed") {
       const reason = result.reason;
       const reply = typeof reason === "string" && Object.hasOwn(guidance.failures, reason)
@@ -427,7 +436,7 @@ async function executeModelTurn(
     if (!result.reply.trim()) return result.status === "truncated" ? {
       status: "failed", reply: guidance.outputLimit, responseModel: model,
     } : UNCONFIRMED;
-    return { status: result.status, reply: result.reply, responseModel: reportedModel(result.responseModel, model) };
+    return { status: result.status, reply: result.reply, responseModel: reportedModel(result.responseModel, model), ...lookups };
   } catch (error) {
     rethrowIfBudgetExhausted(error);
     return UNCONFIRMED;
@@ -1021,7 +1030,15 @@ function renderWorkspace(
       ],
       submit: { label: connection.provider?.scope === "store" ? "Send using store billing" : "Send to Pi", action_id: sendForm(connection, editor) },
     },
+    // The Worker holds one site token for everyone, so an Editor could see
+    // more through it than EmDash shows that Editor.
+    context(isAdmin
+      ? "Pi can use the read-only tools this site allows. It cannot change anything here. What it finds goes to your AI provider."
+      : "Pi answers from what you type. Only Administrators can have it look things up on this site."),
   ];
+  if (isAdmin && !needsWorkerToken) assistantLeft.push({
+    type: "actions", elements: [{ type: "button", label: "Check what Pi can look up", action_id: "check_lookups" }],
+  });
 
   const hasReply = hasAnswer(activeTurn?.status);
   if (savedCopyId && (!hasReply || savedCopyId !== activeTurn?.turnId)) assistantLeft.push({
@@ -1035,6 +1052,7 @@ function renderWorkspace(
   if (activeTurn && hasReply) {
     assistantRight.push(context(`Prompt: ${activeTurn.prompt}`));
   }
+  if (activeTurn?.lookups && hasReply && !replyBlocks) assistantRight.push(context(lookupNote(activeTurn.lookups)));
   const warning = replyWarning(activeTurn?.status);
   if (warning) assistantRight.push(warning);
   if (replyBlocks) {
@@ -1880,6 +1898,13 @@ export async function piDurableAdmin(
       await detachedReply(ctx, copyKey, row.value, offset));
   }
 
+  if (event.type === "block_action" && event.action_id === "check_lookups") {
+    if (!isAdmin || !actorId) return taskError("Only an Administrator can check what Pi can look up.");
+    const message = await catchNonBudget(checkLookups(ctx, connection, actorId, siteIdentity(ctx, route)),
+      "Could not reach the Pi Worker. Check the connection and try again.");
+    return workspacePage(connection, collections, proposals, activeTurn, isAdmin, [banner("default", "Site lookups", message)]);
+  }
+
   if (event.type === "block_action" && event.action_id.startsWith("reply_part_")) {
     if (!actorId || !turnKey) return taskError("Sign in with a valid account to access saved replies.");
     const offset = Number(event.action_id.slice("reply_part_".length));
@@ -2034,7 +2059,10 @@ export async function piDurableAdmin(
         return taskError(reason);
       }
       const result = await executeModelTurn(
-        ctx, current, actorId, prompt, collections, deadlineAt, undefined, { docsLookup: true, discoveryStatus },
+        ctx, current, actorId, prompt, collections, deadlineAt, undefined, {
+          docsLookup: true, discoveryStatus,
+          ...(isAdmin ? { siteLookups: { siteScope: siteIdentity(ctx, route), requestId: turn.turnId } } : {}),
+        },
       );
       const updated: ActiveTurn = {
         ...turn,
@@ -2042,6 +2070,7 @@ export async function piDurableAdmin(
         deadlineAt: undefined,
         lastUpdate: result.reply,
         responseModel: result.responseModel,
+        ...(result.lookups ? { lookups: result.lookups } : {}),
       };
       const answer: RecoveryCopy | undefined = hasAnswer(result.status)
         ? { turnId: turn.turnId, text: result.reply, status: result.status } : undefined;

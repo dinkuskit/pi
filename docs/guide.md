@@ -153,6 +153,33 @@ If only its token changes, use **Collections & Connection → Update
 Worker token**. This verifies the new bearer against the same Worker
 and keeps existing grants reachable. Old provider forms expire.
 
+### Let Pi look things up
+
+An administrator's question on the **Pi Assistant** page can use the
+read-only tools this site allows. Pi never changes anything from that page:
+tools that change, suggest or buy are not offered, whatever the site's
+settings say. Without a connection, the page answers as before and says
+what is missing. Use **Check what Pi can look up** to see the tools. That
+check sends nothing to an AI provider.
+
+1. Connect the Worker to the site with a [service binding or site URL](../worker/README.md#prerequisites).
+2. Create an EmDash API token for the Worker with only the scopes it needs,
+   such as `mcp:tools:<plugin id>`. Never give it `admin`. Save it as the
+   Worker secret `EMDASH_SITE_TOKEN`.
+3. In EmDash, turn on **MCP tools** for each plugin Pi may ask.
+4. The site names the tools that only read, at
+   `POST /_emdash/api/pi/tool-effects`. Anything it does not name stays off.
+
+**Everyone who can use lookups sees what that one token can see.** EmDash
+checks the token's owner, not the person asking, so only Administrators
+get lookups. What Pi finds is sent to that person's AI provider with the
+question. The Worker deletes the question, the lookups and the answer once it
+replies. It keeps a receipt without their text. If the Worker is stopped
+mid-answer, that text can remain in its private storage.
+
+Lookups share the 25 seconds of one answer. If time runs out, ask something
+narrower.
+
 ### How the provider list works
 
 The Worker reads the built-in providers, sign-in methods and model lists
