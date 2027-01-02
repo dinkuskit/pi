@@ -299,6 +299,17 @@ network failures and HTTP 5xx responses are described as offline. Oversized
 responses, timeouts, invalid formats, redirects and other HTTP statuses have
 separate notices. The client does not retry or follow redirects.
 
+### Lookups for the Pi Assistant page (`POST /pi`)
+
+A `turn` may carry `siteLookups: { siteScope, requestId }`. With a site
+connection and at least one `"read"` tool, the Worker answers through the same
+conversation engine and returns `lookups: { status: "used", tools: [{ tool, status }] }`.
+`"suggest"` tools are never offered, whatever the stored policy. The private
+conversation is deleted before the reply. Otherwise nothing has been sent
+yet, and the turn is answered as usual with `lookups.status` set to
+`"not_connected"`, `"none_allowed"`, `"busy"` or `"unavailable"`. A question that
+reached a model is never sent again.
+
 ### Live MCP tool & navigation invariants
 
 - **Site-owned effect contract & read-only start:** Tool effects are NEVER

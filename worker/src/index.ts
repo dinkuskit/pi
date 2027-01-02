@@ -199,8 +199,14 @@ export class EmDashPiDurableAgent {
       const body = await readJsonBody(request);
       if (!body) return new Response(null, { status: 400 });
       try {
-        const native = await this.getNative();
-        const result = await native.handle(body);
+        // The page may ask for the site's read-only tools. Without any, the
+        // same question is answered as before and the reply says why.
+        const lookup = body.action === "turn" && body.siteLookups !== undefined
+          ? await (await this.getConversations()).lookUp(body) : undefined;
+        const result = lookup && "answered" in lookup ? lookup.answered : {
+          ...await (await this.getNative()).handle(body),
+          ...(lookup ? { lookups: { status: lookup.skipped } } : {}),
+        };
         return Response.json(result, { headers: { "cache-control": "no-store" } });
       } catch {
         // SDK errors can contain private provider payloads.

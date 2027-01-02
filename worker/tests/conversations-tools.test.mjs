@@ -515,6 +515,7 @@ function createHarnessTestEnv(t, { site, nowFn, docsFetch, onAfterPendingReceipt
       return manager.handleStream(new Request(`https://worker.example/conversations/stream?${new URLSearchParams(params)}`, init));
     },
     prune: () => manager.pruneExpiredReceipts(),
+    lookUp: body => manager.lookUp(body),
     get db() {
       return activeStore.db;
     },
@@ -2605,4 +2606,95 @@ for (const { name, refuse, status, http } of [
 
 test("a store that answers and grants nothing is still described as having no enabled tools", () => {
   assert.match(formatCompactCapabilitiesPrompt(undefined, true), /none enabled/);
+});
+
+/** What the Worker receives from the Pi Assistant page for one question. */
+function pageTurn(env, change = {}) {
+  const { binding, grant } = env.grant();
+  return {
+    action: "turn", binding, actor: EDITOR_A, scope: grant.scope, id: grant.id, providerId: grant.providerId, model: grant.modelId,
+    prompt: "Which products are low?", system: "You are Pi Assistant in EmDash.", deadlineAt: Date.now() + 20_000,
+    siteLookups: { siteScope: SITE_A, requestId: "turn_1" }, ...change,
+  };
+}
+
+test("a page question uses the site's read-only tools and leaves nothing behind", async t => {
+  const site = createRefusingSite();
+  const env = createHarnessTestEnv(t, { site });
+  env.setSteps([
+    () => fauxAssistantMessage([fauxToolCall("shop__list", {})], { stopReason: "toolUse" }),
+    () => fauxAssistantMessage("Two are low."),
+  ]);
+  const turn = pageTurn(env);
+  const { answered } = await env.lookUp(turn);
+  assert.deepEqual(answered, {
+    ok: true, binding: turn.binding, scope: "personal", id: "grant-1", model: turn.model,
+    status: "completed", reply: "Two are low.", responseModel: answered.responseModel,
+    lookups: { status: "used", tools: [{ tool: "shop__list", status: "ok" }] },
+  });
+  // Looked up once for the turn and once before the call, never a second time up front.
+  assert.deepEqual(site.hits, { list: 2, effects: 2, call: 1 });
+  for (const table of ["conversations", "messages", "stream_events"]) {
+    assert.deepEqual(env.db.prepare(`SELECT * FROM pi_conv_${table}`).all(), [], table);
+  }
+  for (const { name } of env.db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all()) {
+    assert.doesNotMatch(JSON.stringify(env.db.prepare(`SELECT * FROM "${name}"`).all()), /products are low|Two are low/, name);
+  }
+  // The same question cannot reach the model again.
+  assert.deepEqual(await env.lookUp(turn), { answered: { ok: false } });
+  assert.equal(env.requests.length, 2);
+});
+
+for (const { name, refuse = {}, adapter, change, skipped } of [
+  { name: "the Worker has no site connection", adapter: null, skipped: "not_connected" },
+  { name: "the site allows no tools", refuse: { effects: 404 }, skipped: "none_allowed" },
+  { name: "the site is busy", refuse: { list: 429 }, skipped: "busy" },
+  { name: "the site cannot be reached", refuse: { list: 500 }, skipped: "unavailable" },
+  { name: "the site is not named", change: { siteLookups: {} }, skipped: "unavailable" },
+]) {
+  test(`when ${name}, a page question is handed back unsent`, async t => {
+    const site = createRefusingSite();
+    Object.assign(site.refuse, refuse);
+    const env = createHarnessTestEnv(t, { site: adapter === null ? undefined : site });
+    assert.deepEqual(await env.lookUp(pageTurn(env, change)), { skipped });
+    assert.equal(env.requests.length, 0);
+    if (adapter !== null && !change) assert.deepEqual(env.db.prepare("SELECT * FROM pi_conv_receipts").all(), []);
+  });
+}
+
+test("a page question never gets a suggest tool, even where the stored policy allows it", async t => {
+  const site = createDynamicMultiPluginSite();
+  const env = createHarnessTestEnv(t, { site });
+  await env.call({ action: "set_policy", siteScope: SITE_A, actorId: EDITOR_A, plugins: { "my-bakery": "suggest" } });
+  const offered = await env.call({ action: "discover_tools", siteScope: SITE_A, actorId: EDITOR_A });
+  assert.equal(offered.json.discoveredTools.find(x => x.name === "my-bakery__propose_bake_slot").executable, true);
+  env.setSteps([
+    () => fauxAssistantMessage([
+      fauxToolCall("my-bakery__propose_bake_slot", {}), fauxToolCall("my-bakery__read_oven_schedule", {}),
+    ], { stopReason: "toolUse" }),
+    () => fauxAssistantMessage("Here is the schedule."),
+  ]);
+  const { answered } = await env.lookUp(pageTurn(env));
+  assert.deepEqual(answered.lookups.tools, [{ tool: "my-bakery__read_oven_schedule", status: "ok" }]);
+  assert.deepEqual(site.state.toolCalls.map(c => c.name), ["my-bakery__read_oven_schedule"]);
+  assert.doesNotMatch(JSON.stringify(env.requests[0]), /propose_bake_slot/);
+});
+
+test("a page question that fails after dispatch is reported, not handed back to be sent again", async t => {
+  const env = createHarnessTestEnv(t, { site: createRefusingSite() });
+  env.setSteps([() => fauxAssistantMessage("", { stopReason: "error", errorMessage: "private provider detail" })]);
+  const failed = await env.lookUp(pageTurn(env));
+  assert.deepEqual(failed, { answered: { ok: false } });
+  env.setGrantValid(false);
+  const { answered } = await env.lookUp(pageTurn(env, { siteLookups: { siteScope: SITE_A, requestId: "turn_2" } }));
+  assert.equal(answered.status, "failed");
+  assert.equal(answered.reason, "auth");
+  assert.deepEqual(env.db.prepare("SELECT * FROM pi_conv_conversations").all(), []);
+});
+
+test("a cut-off page answer says so", async t => {
+  const env = createHarnessTestEnv(t, { site: createRefusingSite() });
+  env.setSteps([() => fauxAssistantMessage("Two are", { stopReason: "length" })]);
+  const { answered } = await env.lookUp(pageTurn(env));
+  assert.deepEqual([answered.status, answered.reply, answered.lookups], ["truncated", "Two are", { status: "used", tools: [] }]);
 });

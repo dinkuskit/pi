@@ -396,6 +396,15 @@ export function mergePolicies(
   return { defaultMode, plugins, disabledTools };
 }
 
+/** The same access without `suggest`: only tools the site grants as `"read"` stay runnable. */
+export function readOnlyPolicy(policy: PluginAccessPolicy): PluginAccessPolicy {
+  const plugins: Record<string, PluginAccessMode> = Object.create(null);
+  for (const slug of Object.keys(policy.plugins)) {
+    plugins[slug] = readOwnPluginMode(policy.plugins, slug) === "off" ? "off" : "view";
+  }
+  return { ...policy, plugins };
+}
+
 export function effectivePluginMode(plugin: string, policy: PluginAccessPolicy): PluginAccessMode {
   return readOwnPluginMode(policy.plugins, plugin) ?? policy.defaultMode;
 }

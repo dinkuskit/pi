@@ -64,6 +64,7 @@ import {
   isValidToolName,
   mergePolicies,
   parsePolicyInput,
+  readOnlyPolicy,
   sanitizeSingleLine,
   sanitizeToolDescription,
   sanitizeToolOutput,
@@ -80,7 +81,7 @@ import {
   type ToolsDiscoveryStatus,
 } from "./mcp-tools.ts";
 import type { NativePi } from "./native.ts";
-import type { Scope } from "./provider.ts";
+import { rejectionReason, type LookupStatus, type Scope } from "./provider.ts";
 
 const HARNESS_PREFIX = "pi_conv_harness_";
 const EXTENSION_NAME = "emdash-conversations";
@@ -114,6 +115,11 @@ const MAX_STREAM_EVENT_PAYLOAD_BYTES = 4_096;
 const MAX_TEXT_DELTA_CHARS = Math.floor((MAX_STREAM_EVENT_PAYLOAD_BYTES - 16) / 6);
 const DEFAULT_MAX_TURNS = 8;
 const MAX_NAV_HINTS_PER_TURN = 6;
+// The EmDash page waits for its answer and EmDash stops it after 30 seconds.
+const PAGE_DEADLINE_MS = 25_000;
+const PAGE_DISCOVERY_MS = 5_000;
+// Fewer tools than this are offered directly. Inspecting each one first costs a model round.
+const PAGE_DIRECT_TOOLS = 20;
 
 const UTF8_ENCODER = new TextEncoder();
 
@@ -241,6 +247,7 @@ type ActiveTurn = {
   harnessConversationId: ConversationId;
   inFlightTurn: InFlightTurn;
   identity: SiteMcpIdentity;
+  readOnly: boolean;
   models: Models;
   attachmentBlocks: TurnAttachments["blocks"];
   signal: AbortSignal;
@@ -543,13 +550,25 @@ function wrapModelsForStreaming(
   models: Models,
   turnSignal: AbortSignal,
   onTextDelta: (delta: string) => void,
+  onProviderStatus?: (status: number) => void,
 ): Models {
   // Observe the very same iterator Durable consumes. Reading a second copy
   // would steal events; sampling committed partials misses short generations.
   const streamSimple: Models["streamSimple"] = (model, context, options) => {
     const signal = options?.signal ? AbortSignal.any([options.signal, turnSignal]) : turnSignal;
     signal.throwIfAborted();
-    const stream = models.streamSimple(model, context, { ...options, signal });
+    const stream = models.streamSimple(model, context, {
+      ...options, signal,
+      ...(onProviderStatus ? {
+        // Pi's HTTP stream, so every model reports its status here.
+        transport: "sse" as const,
+        fetch: async (url: RequestInfo | URL, init?: RequestInit) => {
+          const response = await (options?.fetch ?? fetch)(url, { ...init, redirect: "manual" });
+          onProviderStatus(response.status);
+          return response;
+        },
+      } : {}),
+    });
     return new Proxy(stream, {
       get(target, prop) {
         if (prop === Symbol.asyncIterator) {
@@ -995,6 +1014,12 @@ export class ConversationsManager {
     };
   }
 
+  /** The live policy for a running turn. A lookup never gains `suggest`, whatever is stored. */
+  private turnPolicy(turn: { identity: SiteMcpIdentity; readOnly: boolean }): PluginAccessPolicy {
+    const { effective } = this.getPolicies(turn.identity.siteScope, turn.identity.actorId);
+    return turn.readOnly ? readOnlyPolicy(effective) : effective;
+  }
+
   private buildExtension(
     discovery: ScopedDiscoveryResult | undefined,
     progressiveDisclosure: boolean,
@@ -1028,7 +1053,7 @@ export class ConversationsManager {
         }
 
         // Recheck live policy from SQLite before disclosing any schema.
-        const { effective: policy } = this.getPolicies(current.identity.siteScope, current.identity.actorId);
+        const policy = this.turnPolicy(current);
         let liveDiscovery = current.discovery;
         if (this.siteMcp) {
           try {
@@ -1183,7 +1208,7 @@ export class ConversationsManager {
         if (current.navigationHints.length + current.navigationFallbacks.length >= MAX_NAV_HINTS_PER_TURN) {
           return { isError: true, output: [{ type: "text", text: "Navigation hint limit reached." }] };
         }
-        const { effective: policy } = this.getPolicies(current.identity.siteScope, current.identity.actorId);
+        const policy = this.turnPolicy(current);
         const verified = await validateAndVerifyNavigationHint({
           raw: args,
           policy,
@@ -1236,10 +1261,7 @@ export class ConversationsManager {
                 return { isError: true, output: [{ type: "text", text: "Tool unavailable." }] };
               }
               // Re-read current persisted policy from SQLite before EVERY call.
-              const { effective: livePolicy } = this.getPolicies(
-                current.identity.siteScope,
-                current.identity.actorId,
-              );
+              const livePolicy = this.turnPolicy(current);
               // Re-discover live tools AND site-owned effect grants from the site
               // to verify the tool is still installed, enabled, and explicitly
               // authorized by the site effect contract under current policy.
@@ -1283,7 +1305,7 @@ export class ConversationsManager {
               // Re-evaluate policy explicitly against the site-verified effect.
               const verifiedEffects: Record<string, "read" | "suggest"> = Object.create(null);
               verifiedEffects[liveToolEntry.tool.name] = liveToolEntry.effect;
-              const { effective } = this.getPolicies(current.identity.siteScope, current.identity.actorId);
+              const effective = this.turnPolicy(current);
               const decision = evaluateToolPolicy(liveToolEntry.tool, effective, verifiedEffects);
               if (current.signal.aborted || !decision.allowed) {
                 current.toolCalls.push({
@@ -1402,7 +1424,7 @@ export class ConversationsManager {
             }
             let plugin = "pi";
             if (!builtinNames.has(call.name)) {
-              const { effective: livePolicy } = this.getPolicies(current.identity.siteScope, current.identity.actorId);
+              const livePolicy = this.turnPolicy(current);
               const liveEntry = current.discovery?.allowedByName.get(call.name);
               if (!liveEntry) return { block: "Tool not permitted." };
               const verifiedEffects: Record<string, "read" | "suggest"> = Object.create(null);
@@ -2295,7 +2317,81 @@ export class ConversationsManager {
     return native.resolveGrant(input);
   }
 
-  private async handleSend(body: Record<string, unknown>, identity: SiteMcpIdentity): Promise<Response> {
+  /**
+   * Answer one question from the Pi Assistant page with the site's read-only tools.
+   *
+   * `skipped` means nothing reached a model, so the caller may answer without
+   * tools instead. After dispatch this always returns `answered`: a question is
+   * never sent twice. The private conversation is deleted before returning, so
+   * the Worker keeps no more of it than it does for an ordinary page prompt.
+   */
+  async lookUp(
+    body: Record<string, unknown>,
+  ): Promise<{ answered: Record<string, unknown> } | { skipped: Exclude<LookupStatus, "used"> }> {
+    if (!this.siteMcp) return { skipped: "not_connected" };
+    const site = isPlainRecord(body.siteLookups) ? body.siteLookups : {};
+    const siteScope = parseIdentityField(site.siteScope);
+    const actorId = parseIdentityField(body.actor);
+    const until = Math.min(typeof body.deadlineAt === "number" ? body.deadlineAt : Infinity, Date.now() + PAGE_DEADLINE_MS);
+    if (!siteScope || !actorId || !(until > Date.now())) return { skipped: "unavailable" };
+    const identity: SiteMcpIdentity = { siteScope, actorId };
+
+    let discovery: ScopedDiscoveryResult;
+    let conversationId: string;
+    try {
+      this.ensureSchema();
+      discovery = await discoverScopedTools(
+        this.siteMcp, identity, this.turnPolicy({ identity, readOnly: true }),
+        AbortSignal.timeout(Math.min(PAGE_DISCOVERY_MS, until - Date.now())),
+      );
+      if (!discovery.allowedTools.length) return { skipped: "none_allowed" };
+      const created = await (await this.handleCreate({ title: "Pi Assistant page" }, identity)).json() as
+        { conversation: ConversationView };
+      conversationId = created.conversation.id;
+    } catch (error) {
+      return { skipped: discoveryFailureStatus(error) };
+    }
+
+    const unconfirmed = { answered: { ok: false } };
+    let rejection: string | undefined;
+    try {
+      const response = await this.handleSend({
+        conversationId, requestId: site.requestId, binding: body.binding, deadlineAt: until,
+        grant: { scope: body.scope, id: body.id, providerId: body.providerId, modelId: body.model },
+        prompt: body.prompt, system: body.system, docsLookup: body.docsLookup, docsVersions: body.docsVersions,
+        progressiveDisclosure: discovery.allowedTools.length > PAGE_DIRECT_TOOLS,
+      }, identity, { discovery, onProviderStatus: status => { rejection = rejectionReason(status); } });
+      const sent = await response.json() as {
+        ok: boolean; error?: string; receipt?: unknown; truncated?: boolean; message?: ConversationMessageView;
+      };
+      const receipt = { ok: true, binding: body.binding, scope: body.scope, id: body.id, model: body.model };
+      const lookups = {
+        status: "used" satisfies LookupStatus,
+        tools: sent.message?.toolCalls?.map(({ tool, status }) => ({ tool, status })) ?? [],
+      };
+      if (sent.ok && sent.message) {
+        return { answered: {
+          ...receipt, lookups, status: sent.truncated ? "truncated" : "completed",
+          reply: sent.message.content, responseModel: sent.message.model,
+        } };
+      }
+      const reason = sent.error === "GRANT_INVALID" ? "auth"
+        // Without a receipt the turn was never admitted, so nothing was sent.
+        : sent.error === "TIMEOUT" ? (sent.receipt ? "lookupTimeout" : "timeout")
+          : sent.error === "MODEL_FAILED" ? rejection : undefined;
+      return reason ? { answered: { ...receipt, lookups, status: "failed", reason } } : unconfirmed;
+    } catch {
+      return unconfirmed;
+    } finally {
+      await this.handleDelete({ conversationId }, identity).catch(() => {});
+    }
+  }
+
+  private async handleSend(
+    body: Record<string, unknown>,
+    identity: SiteMcpIdentity,
+    lookup?: { discovery: ScopedDiscoveryResult; onProviderStatus: (status: number) => void },
+  ): Promise<Response> {
     const conversationId = body.conversationId;
     const requestId = body.requestId;
     const binding = body.binding;
@@ -2538,7 +2634,7 @@ export class ConversationsManager {
       return this.executeTurn({
         convRow, identity, grant, prompt, attachments, docsLookup, progressiveDisclosure, maxTurns, systemExtra,
         knownVersions, resolvedModels: resolvedGrant.models, deadline, inFlightTurn, createdAt: now,
-        userMessagePersisted: asyncMode,
+        userMessagePersisted: asyncMode, lookup,
       });
     }).finally(() => {
       deadline.signal.removeEventListener("abort", onTimeout);
@@ -2583,6 +2679,7 @@ export class ConversationsManager {
     inFlightTurn: InFlightTurn;
     createdAt: number;
     userMessagePersisted: boolean;
+    lookup?: { discovery: ScopedDiscoveryResult; onProviderStatus: (status: number) => void };
   }): Promise<Response> {
     const {
       convRow,
@@ -2600,6 +2697,7 @@ export class ConversationsManager {
       inFlightTurn,
       createdAt,
       userMessagePersisted,
+      lookup,
     } = params;
     const { conversationId, requestId, receiptKey, expiresAt } = inFlightTurn;
 
@@ -2643,10 +2741,10 @@ export class ConversationsManager {
 
       turnSignal.throwIfAborted();
       // Discover live MCP tools and filter through current persisted policy.
-      const { effective: policy } = this.getPolicies(identity.siteScope, identity.actorId);
-      let discovery: ScopedDiscoveryResult | undefined;
+      const policy = this.turnPolicy({ identity, readOnly: lookup !== undefined });
+      let discovery = lookup?.discovery;
       let toolsDiscoveryStatus: ToolsDiscoveryStatus | undefined;
-      if (this.siteMcp) {
+      if (this.siteMcp && !discovery) {
         try {
           discovery = await discoverScopedTools(this.siteMcp, identity, policy, turnSignal);
         } catch (error) {
@@ -2688,12 +2786,14 @@ export class ConversationsManager {
       turnSignal.throwIfAborted();
       const streamingModels = wrapModelsForStreaming(resolvedModels, turnSignal, delta =>
         this.emitTextDeltas(inFlightTurn, delta),
+        lookup?.onProviderStatus,
       );
 
       const activeTurn: ActiveTurn = {
         harnessConversationId: harnessConvId,
         inFlightTurn,
         identity,
+        readOnly: lookup !== undefined,
         models: streamingModels,
         attachmentBlocks: attachments.blocks,
         signal: turnSignal,
@@ -2844,6 +2944,7 @@ export class ConversationsManager {
         receipt,
         message,
         progressiveDisclosure,
+        ...(firstMessage?.role === "assistant" && firstMessage.stopReason === "length" ? { truncated: true } : {}),
         ...(toolsDiscoveryStatus ? { toolsDiscoveryStatus } : {}),
         discoveredPlugins: activeTurn.discovery?.plugins.map(p => ({
           plugin: p.plugin,

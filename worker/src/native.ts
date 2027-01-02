@@ -1,4 +1,4 @@
-import { isClaudeSubscription, isStoreKey, type ProviderView, type Scope } from "./provider";
+import { isClaudeSubscription, isStoreKey, rejectionReason, type ProviderView, type Scope } from "./provider";
 import { appendDocsNotice, formatDocsSystemContext, lookupPublicDocs, parseKnownVersions } from "./docs-lookup";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { registerLazyOAuthFlows } from "@earendil-works/pi-ai/lazy-oauth";
@@ -359,8 +359,7 @@ export class NativePi {
           if (expired()) throw new Error("Turn expired");
           sent = true;
           const response = await fetch(url, { ...init, redirect: "manual" });
-          rejection = response.status === 401 ? "auth" : response.status === 402 ? "billing" :
-            response.status === 403 ? "access" : response.status === 429 ? "limit" : undefined;
+          rejection = rejectionReason(response.status);
           return response;
         },
       });

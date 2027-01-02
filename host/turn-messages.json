@@ -2,6 +2,7 @@
   "failures": {
     "renew": "Pi could not renew your sign-in. The prompt was not sent. Sign out and reconnect under Providers.",
     "timeout": "The prompt was not sent because time ran out. Try again.",
+    "lookupTimeout": "Pi ran out of time while looking things up. Your provider may have charged for this. Ask something narrower.",
     "auth": "Check your sign-in under Providers.",
     "billing": "Check your provider’s billing and usage limits.",
     "access": "Check your access to the selected model.",

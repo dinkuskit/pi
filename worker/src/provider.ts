@@ -44,3 +44,12 @@ export function isStoreKey(provider: string, value: unknown): boolean {
   if (provider === "xai") return /^xai-\S+$/u.test(value);
   return true;
 }
+
+/** Why the page's question was, or was not, answered with the site's read-only tools. */
+export type LookupStatus = "used" | "not_connected" | "none_allowed" | "busy" | "unavailable";
+
+/** A provider response the merchant can act on. Anything else stays unexplained. */
+export function rejectionReason(status: number): string | undefined {
+  return status === 401 ? "auth" : status === 402 ? "billing" :
+    status === 403 ? "access" : status === 429 ? "limit" : undefined;
+}

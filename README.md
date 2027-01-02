@@ -61,7 +61,8 @@ before switching an existing site. Downgrading in place can disconnect other use
 
 ## Verification
 
-A regular prompt gets one text reply. The separate [Pi Durable experiment](https://github.com/dinkuskit/pi/blob/main/worker/README.md#opt-in-durable-read-task-post-durableread-task)
+A regular prompt gets one text reply. An administrator's prompt can also
+[look things up](https://github.com/dinkuskit/pi/blob/main/docs/guide.md#let-pi-look-things-up) with the read-only tools the site allows. The separate [Pi Durable experiment](https://github.com/dinkuskit/pi/blob/main/worker/README.md#opt-in-durable-read-task-post-durableread-task)
 can read a selected field through a trusted site integration.
 
 Repository guides follow `main`. For an installed release, use its [matching tag](https://github.com/dinkuskit/pi/tags).

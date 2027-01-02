@@ -1,26 +1,90 @@
 import type { Block } from "@emdash-cms/blocks/server";
 import type { PluginContext } from "emdash/plugin";
-import { isStoreKey, type ProviderView, type Scope } from "../worker/src/provider.js";
+import { isStoreKey, type LookupStatus, type ProviderView, type Scope } from "../worker/src/provider.js";
 import type { PiDurableConnection } from "./admin.js";
 
 export type Selection = Omit<NonNullable<ProviderView["active"]>, "models"> & { scope: Scope };
+
+/** `outdated`: the Worker answered but predates site lookups. */
+export type Lookups = { status: LookupStatus | "outdated"; tools: Array<{ tool: string; status: string }> };
+
+const LOOKUP_STATUSES = new Set<unknown>(["used", "not_connected", "none_allowed", "busy", "unavailable"]);
+
+export function parseLookups(value: unknown): Lookups {
+  const { status, tools } = (value ?? {}) as { status?: unknown; tools?: unknown };
+  if (!LOOKUP_STATUSES.has(status)) return { status: "outdated", tools: [] };
+  return {
+    status: status as LookupStatus,
+    tools: (Array.isArray(tools) ? tools : []).slice(0, 50).filter(t =>
+      typeof t?.tool === "string" && /^[A-Za-z0-9_.-]{1,128}$/.test(t.tool) && typeof t.status === "string")
+      .map(t => ({ tool: t.tool, status: t.status })),
+  };
+}
+
+const MISSING: Record<Exclude<Lookups["status"], "used">, string> = {
+  not_connected: "The Pi Worker is not connected to this site. An administrator can connect it with the Worker guide.",
+  none_allowed: "This site has not allowed Pi any read-only tools yet.",
+  busy: "The site is busy. Try again shortly.",
+  unavailable: "Pi could not reach this site’s tools.",
+  outdated: "The Pi Worker needs an update before it can look things up.",
+};
+
+/** `r_abc__dinkus_catalog_list` reads as “dinkus catalog list”. */
+const toolNames = (tools: Lookups["tools"]) =>
+  [...new Set(tools.map(({ tool }) => tool.slice(tool.indexOf("__") + 1).replace(/^_/, "").replaceAll("_", " ")))].join(", ");
+
+/** What the merchant should know about the lookups behind one answer. */
+export function lookupNote({ status, tools }: Lookups): string {
+  if (status !== "used") return "Answered without looking anything up. " + MISSING[status];
+  if (!tools.length) return "Answered without looking anything up.";
+  const done = toolNames(tools.filter(t => t.status === "ok"));
+  return [
+    done && `Looked up on this site: ${done}.`,
+    tools.some(t => t.status === "busy") && "The site was busy, so a lookup was skipped. Try again shortly.",
+    tools.some(t => t.status === "denied") && "The site refused a lookup.",
+  ].filter(Boolean).join(" ");
+}
+
+/** Ask what this site lets Pi look up. Sends nothing to an AI provider. */
+export async function checkLookups(
+  ctx: PluginContext, connection: PiDurableConnection, actor: string, siteScope: string,
+): Promise<string> {
+  const response = await postWorker(ctx, connection, "/conversations", {
+    action: "discover_tools", siteScope, actorId: actor, deadlineAt: Date.now() + 10_000,
+  });
+  const result = await response.json() as {
+    ok?: unknown; error?: unknown; configured?: unknown; discoveredTools?: unknown;
+  };
+  if (response.status === 404) return MISSING.outdated;
+  if (result?.ok !== true) return result?.error === "STORE_BUSY" ? MISSING.busy : MISSING.unavailable;
+  if (result.configured !== true) return MISSING.not_connected;
+  const { tools } = parseLookups({ status: "used", tools: (Array.isArray(result.discoveredTools) ? result.discoveredTools : [])
+    .filter(t => t?.executable === true && t.effect === "read").map(t => ({ tool: t.name, status: "ok" })) });
+  return tools.length ? `Pi can look up: ${toolNames(tools)}.` : MISSING.none_allowed;
+}
+
+async function postWorker(ctx: PluginContext, connection: PiDurableConnection, path: string, body: Record<string, unknown>) {
+  const { workerToken, workerUrl } = connection;
+  if (!ctx.http || !workerToken || workerToken === "default") throw new Error("Setup required");
+  const url = new URL(workerUrl);
+  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
+    throw new Error("Invalid Worker URL");
+  }
+  return ctx.http.fetch(workerUrl.replace(/\/+$/, "") + path, {
+    method: "POST", redirect: "manual",
+    headers: { authorization: `Bearer ${workerToken}`, "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
 
 export async function callPi(
   ctx: PluginContext, connection: PiDurableConnection, actor: string, body: Record<string, unknown>,
   scope: Scope = "personal", manageStore = false,
 ) {
-  const { workerToken, workerUrl } = connection;
   const binding = connection.credentialBinding ?? connection.workerBinding;
-  if (!ctx.http || !actor || !binding || !workerToken || workerToken === "default") throw new Error("Setup required");
-  const url = new URL(workerUrl);
-  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
-    throw new Error("Invalid Worker URL");
-  }
-  const response = await ctx.http.fetch(workerUrl.replace(/\/+$/, "") + "/pi", {
-    method: "POST", redirect: "manual",
-    headers: { authorization: `Bearer ${workerToken}`, "content-type": "application/json" },
-    body: JSON.stringify({ ...body, binding, actor, scope, ...(scope === "store" ? { manageStore } : {}) }),
-  });
+  if (!actor || !binding) throw new Error("Setup required");
+  const response = await postWorker(ctx, connection, "/pi",
+    { ...body, binding, actor, scope, ...(scope === "store" ? { manageStore } : {}) });
   if (!response.ok) throw new Error("Worker unavailable");
   const result = await response.json() as Record<string, unknown>;
   if (result?.ok !== true || result.binding !== binding || result.scope !== scope) throw new Error("Worker changed");
