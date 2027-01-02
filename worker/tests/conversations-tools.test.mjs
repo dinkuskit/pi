@@ -12,6 +12,7 @@ import {
   createSiteMcpAdapter,
   effectivePluginMode,
   evaluateToolPolicy,
+  formatCompactCapabilitiesPrompt,
   isValidPluginSlug,
   mergePolicies,
   parsePluginSlug,
@@ -2490,4 +2491,118 @@ test("parsePluginSlug and policy inputs accept EmDash Registry plugin IDs with s
     effect: "read",
     mode: "view",
   });
+});
+
+/** The shipped HTTP adapter against a store that answers `refuse[endpoint]` instead of serving that endpoint. */
+function createRefusingSite() {
+  const site = { refuse: {}, hits: { list: 0, effects: 0, call: 0 } };
+  site.adapter = createSiteMcpAdapter({
+    EMDASH_SITE: {
+      async fetch(url, init) {
+        const rpc = JSON.parse(init.body);
+        const endpoint = url.endsWith("/tool-effects") ? "effects" : rpc.method === "tools/list" ? "list" : "call";
+        site.hits[endpoint] += 1;
+        if (site.refuse[endpoint]) return new Response("refused", { status: site.refuse[endpoint] });
+        if (endpoint === "effects") return Response.json({ ok: true, effects: { shop__list: "read" } });
+        const result = endpoint === "list"
+          ? { tools: [{ name: "shop__list", description: "List products", inputSchema: { type: "object" } }] }
+          : { structuredContent: { products: [] } };
+        return Response.json({ jsonrpc: "2.0", id: rpc.id, result });
+      },
+    },
+  });
+  return site;
+}
+
+const toolEvents = body => body.events
+  .filter(e => e.kind === "tool_start" || e.kind === "tool_done")
+  .map(e => [e.kind, e.payload.tool, e.payload.status]);
+
+for (const { name, refuse, status, done = status } of [
+  { name: "tools/list answers 429", refuse: { list: 429 }, status: "busy" },
+  { name: "only tool-effects answers 429", refuse: { effects: 429 }, status: "busy" },
+  { name: "tools/call answers 429", refuse: { call: 429 }, status: "busy" },
+  { name: "tools/call is forbidden", refuse: { call: 403 }, status: "denied", done: "error" },
+  { name: "the store grants nothing any more", refuse: { effects: 403 }, status: "denied", done: "error" },
+]) {
+  test(`mid-turn, ${name}: the call is "${status}", is not retried, and its tool_start gets a tool_done`, async t => {
+    const site = createRefusingSite();
+    const env = createHarnessTestEnv(t, { site });
+    const { send, poll } = await asyncTurn(env);
+    env.setSteps([
+      () => {
+        Object.assign(site.refuse, refuse);
+        return fauxAssistantMessage([fauxToolCall("shop__list", {})], { stopReason: "toolUse" });
+      },
+      () => fauxAssistantMessage("Answered."),
+    ]);
+    const sent = await env.call({ ...send, async: false, progressiveDisclosure: false });
+    assert.equal(sent.status, 200, JSON.stringify(sent.json));
+    assert.deepEqual(sent.json.message.toolCalls, [{ tool: "shop__list", plugin: "shop", effect: "read", status }]);
+    assert.deepEqual(toolEvents(await poll()), [["tool_start", "shop__list", undefined], ["tool_done", "shop__list", done]]);
+
+    const told = JSON.stringify(env.requests[1].messages.findLast(m => m.role === "toolResult"));
+    if (status === "busy") {
+      assert.match(told, /store is busy.*try again shortly/);
+      assert.doesNotMatch(told, /denied/);
+    } else {
+      assert.match(told, /Tool unavailable or denied/);
+      assert.doesNotMatch(told, /busy/);
+    }
+    // Once to look up the turn's tools, once to recheck before the call, and never again.
+    assert.deepEqual(site.hits, { list: 2, effects: 2, call: refuse.call ? 1 : 0 });
+  });
+}
+
+test("a busy store is named when a tool is inspected, too", async t => {
+  const site = createRefusingSite();
+  const env = createHarnessTestEnv(t, { site });
+  const { send, poll } = await asyncTurn(env);
+  env.setSteps([
+    () => {
+      site.refuse.effects = 429;
+      return fauxAssistantMessage([fauxToolCall("pi_inspect_tool", { tool: "shop__list" })], { stopReason: "toolUse" });
+    },
+    () => fauxAssistantMessage("Answered."),
+  ]);
+  assert.equal((await env.call({ ...send, async: false })).status, 200);
+  assert.match(JSON.stringify(env.requests[1].messages.findLast(m => m.role === "toolResult")), /store is busy/);
+  assert.deepEqual(toolEvents(await poll()), [["tool_start", "pi_inspect_tool", undefined], ["tool_done", "pi_inspect_tool", "busy"]]);
+});
+
+for (const { name, refuse, status, http } of [
+  { name: "tools/list answers 429", refuse: { list: 429 }, status: "busy", http: [503, "STORE_BUSY"] },
+  { name: "only tool-effects answers 429", refuse: { effects: 429 }, status: "busy", http: [503, "STORE_BUSY"] },
+  { name: "tools/list fails", refuse: { list: 500 }, status: "unavailable", http: [502, "DISCOVERY_FAILED"] },
+]) {
+  test(`before a turn, ${name}: neither the model nor the client is told the store has no tools`, async t => {
+    const site = createRefusingSite();
+    const env = createHarnessTestEnv(t, { site });
+    const { request, send, poll } = await asyncTurn(env);
+    Object.assign(site.refuse, refuse);
+
+    const discovered = await env.call({ ...request, action: "discover_tools" });
+    assert.deepEqual([discovered.status, discovered.json.error], http);
+
+    env.setSteps([() => fauxAssistantMessage("Answered.")]);
+    const sent = await env.call({ ...send, async: false });
+    assert.equal(sent.json.toolsDiscoveryStatus, status);
+    // An async sender never sees that response, so the closing event says it as well.
+    assert.equal((await poll()).events.at(-1).payload.toolsDiscoveryStatus, status);
+    const prompt = JSON.stringify(env.requests[0]);
+    assert.match(prompt, status === "busy" ? /store is busy/ : /could not be reached/);
+    assert.match(prompt, /Do not say that the store has no tools/);
+    assert.doesNotMatch(prompt, /none enabled|shop__list/);
+
+    // Nothing sticks: the next turn finds the tools again.
+    site.refuse = {};
+    env.setSteps([() => fauxAssistantMessage("Answered.")]);
+    const next = await env.call({ ...send, async: false, requestId: "next", progressiveDisclosure: false });
+    assert.equal(next.json.toolsDiscoveryStatus, undefined);
+    assert.match(JSON.stringify(env.requests[1]), /shop__list/);
+  });
+}
+
+test("a store that answers and grants nothing is still described as having no enabled tools", () => {
+  assert.match(formatCompactCapabilitiesPrompt(undefined, true), /none enabled/);
 });

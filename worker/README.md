@@ -311,6 +311,13 @@ separate notices. The client does not retry or follow redirects.
   zero call permission; policy, live tool metadata, site-owned effects, and live
   site authorization are rechecked before every tool invocation and across
   restarts.
+- **A busy store is not a denial:** When the store answers `429`, nothing runs
+  and nothing is retried. The model is told that the store is busy and to have the person try
+  again shortly; `toolCalls` and `tool_done` report `status: "busy"`. If the
+  limit is hit while the turn looks up its tools, the turn answers without site tools, and both the
+  `send` response and the `done` event carry `toolsDiscoveryStatus: "busy"`
+  (`"unavailable"` for any other lookup failure). `discover_tools` answers
+  `503 STORE_BUSY`. Refusals keep `"denied"`.
 - **Progressive disclosure:** Compact capability summaries are shown first;
   full tool schemas are loaded on demand via `pi_inspect_tool` (`deferred: true`
   with `control.addTools`), and public docs are loaded on demand via

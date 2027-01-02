@@ -118,7 +118,7 @@ export interface SiteMcpAdapter {
    * Fetch the site-owned, site-enforced effect contract mapping exact wire tool
    * names to verified `"read"` or `"suggest"` effects. Never derived from
    * plugin-controlled MCP annotations or tool names. Missing/unlisted tools
-   * fail closed as `"unknown"`.
+   * fail closed as `"unknown"`. Rejects with `SiteBusyError` on HTTP 429.
    */
   inspectEffects(
     identity: SiteMcpIdentity,
@@ -185,6 +185,27 @@ export interface ScopedDiscoveryResult {
   discoveredTools: DiscoveredToolMetadata[];
   discoveredPluginSlugs: Set<string>;
 }
+
+/**
+ * The store answered HTTP 429. Never a denial: what the caller may use has not
+ * changed, and the store refused the request before doing anything with it.
+ */
+export class SiteBusyError extends Error {
+  constructor() {
+    super("SITE_BUSY");
+    this.name = "SiteBusyError";
+  }
+}
+
+export type ToolsDiscoveryStatus = "busy" | "unavailable";
+
+export function discoveryFailureStatus(error: unknown): ToolsDiscoveryStatus {
+  return error instanceof SiteBusyError ? "busy" : "unavailable";
+}
+
+/** For the model. Without the second sentence it could retry against a store that is already at its limit. */
+export const SITE_BUSY_TOOL_TEXT =
+  "The store is busy, so this was not done. Do not call site tools again in this reply. Tell the person the store is busy and to try again shortly. This is not a permission problem.";
 
 const MODE_RANK: Record<PluginAccessMode, number> = {
   off: 0,
@@ -429,7 +450,11 @@ export async function discoverScopedTools(
 ): Promise<ScopedDiscoveryResult> {
   const [allTools, rawEffects] = await Promise.all([
     discoverTools(params => adapter.listTools(identity, params, signal)),
-    adapter.inspectEffects(identity, signal).catch(() => ({})),
+    adapter.inspectEffects(identity, signal).catch((error: unknown) => {
+      // No grants either way, but a busy store must not read as one that grants nothing.
+      if (error instanceof SiteBusyError) throw error;
+      return {};
+    }),
   ]);
   const siteEffects = parseSiteEffects(rawEffects);
 
@@ -509,7 +534,17 @@ export async function discoverScopedTools(
 export function formatCompactCapabilitiesPrompt(
   discovery: ScopedDiscoveryResult | undefined,
   progressiveDisclosure: boolean,
+  failure?: ToolsDiscoveryStatus,
 ): string {
+  if (failure) {
+    return [
+      failure === "busy"
+        ? "Site MCP tools could not be checked for this reply because the store is busy. If the request needs store data, say the store is busy and to try again shortly."
+        : "Site MCP tools could not be checked for this reply. If the request needs store data, say the store could not be reached just now.",
+      "Do not say that the store has no tools or that they are turned off.",
+      "Do not invent site data or claim to have called a site tool.",
+    ].join("\n");
+  }
   if (!discovery || discovery.plugins.length === 0) {
     return [
       "Available site MCP tools: none enabled for this conversation.",
@@ -927,6 +962,7 @@ export function createSiteMcpAdapter(env: SiteMcpEnv): SiteMcpAdapter | undefine
     });
     if (response.status !== 200) {
       await response.body?.cancel().catch(() => {});
+      if (response.status === 429) throw new SiteBusyError();
       throw new Error(`MCP HTTP ${response.status}`);
     }
     const text = await readBoundedResponseText(response, MAX_MCP_RESPONSE_BYTES, signal);
@@ -951,6 +987,7 @@ export function createSiteMcpAdapter(env: SiteMcpEnv): SiteMcpAdapter | undefine
         });
         if (response.status !== 200) {
           await response.body?.cancel().catch(() => {});
+          if (response.status === 429) throw new SiteBusyError();
           return {};
         }
         const text = await readBoundedResponseText(response, MAX_MCP_RESPONSE_BYTES, signal);
@@ -959,7 +996,8 @@ export function createSiteMcpAdapter(env: SiteMcpEnv): SiteMcpAdapter | undefine
           return {};
         }
         return parseSiteEffects(body.effects);
-      } catch {
+      } catch (error) {
+        if (error instanceof SiteBusyError) throw error;
         return {};
       }
     },
